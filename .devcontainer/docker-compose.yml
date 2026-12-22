@@ -1,0 +1,141 @@
+services:
+  dev:
+    image: tuskdb-devcontainer
+    build:
+      context: ..
+      dockerfile: .devcontainer/Dockerfile
+      args:
+        USER_UID: ${USER_UID:-1000}
+        USER_GID: ${USER_GID:-1000}
+
+    container_name: tuskdb
+    init: true
+
+    working_dir: /workspaces/tuskdb
+
+    # mcp: shared network for standalone MCP servers (created once with
+    # `docker network create mcp`; must exist before this container starts)
+    networks:
+      - default
+      - mcp
+
+    volumes:
+      - ..:/workspaces/tuskdb:cached
+      - dev_history:/home/user/.history
+      - ./starship.toml:/home/user/.config/starship.toml:ro
+      
+      - type: bind
+        source: /mnt/data/devcontainer-cache/huggingface
+        target: /home/user/.cache/huggingface
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: /mnt/data/devcontainer-cache/uv
+        target: /home/user/.cache/uv
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: /mnt/data/devcontainer-cache/pip
+        target: /home/user/.cache/pip
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: /mnt/data/devcontainer-cache/tuskdb/registry
+        target: /home/user/.cargo/registry
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: /mnt/data/devcontainer-cache/tuskdb/git
+        target: /home/user/.cargo/git
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: /mnt/data/devcontainer-cache/tuskdb/target
+        target: /home/user/.cache/cargo-target
+        bind:
+          create_host_path: false
+
+      # Claude Code
+      - type: bind
+        source: /mnt/data/devcontainer-state/claude
+        target: /home/user/.claude
+        bind:
+          create_host_path: false
+
+      - type: bind
+        source: /mnt/data/devcontainer-state/claude.json
+        target: /home/user/.claude.json
+        bind:
+          create_host_path: false
+
+      # Codex
+      - type: bind
+        source: /mnt/data/devcontainer-state/codex
+        target: /home/user/.codex
+        bind:
+          create_host_path: false
+
+      # /tmp on the data disk instead of the host SSD (Chrome profiles,
+      # miniflare, renders, node compile cache). The host folder must exist
+      # with mode 1777 like a normal /tmp; it is not cleared on restart.
+      - type: bind
+        source: /mnt/data/devcontainer-tmp/tuskdb
+        target: /tmp
+        bind:
+          create_host_path: false
+
+    
+
+    # run as the same user defined in Dockerfile
+    user: "${USER_UID:-1000}:${USER_GID:-1000}"
+
+    environment:
+      
+      CARGO_TARGET_DIR: /home/user/.cache/cargo-target
+      HOME: /home/user
+      HF_HOME: /home/user/.cache/huggingface
+      HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY: "1"
+      UV_CACHE_DIR: /home/user/.cache/uv
+      UV_LINK_MODE: copy
+      PIP_CACHE_DIR: /home/user/.cache/pip
+
+      # UV_CACHE_DIR: /home/user/.cache/uv
+      # HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY: "1"
+      # UV_CACHE_DIR: /home/user/.cache/uv
+      # PIP_CACHE_DIR: /home/user/.cache/pip
+      
+
+    command: sleep infinity
+
+    
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: all
+    #           capabilities: [gpu]
+    
+
+    
+
+
+    # optional ports (uncomment if needed)
+    # ports:
+    #   - "3000:3000"
+    #   - "8000:8000"
+
+volumes:
+  dev_history:
+    name: dev_history
+
+networks:
+  mcp:
+    external: true
+
+

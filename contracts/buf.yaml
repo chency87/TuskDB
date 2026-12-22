@@ -1,0 +1,14 @@
+version: v2
+modules:
+  - path: proto
+  - path: vendor
+lint:
+  use:
+    - STANDARD
+  ignore:
+    - vendor
+breaking:
+  use:
+    - FILE
+  ignore:
+    - vendor

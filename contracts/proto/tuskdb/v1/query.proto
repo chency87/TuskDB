@@ -1,0 +1,45 @@
+syntax = "proto3";
+
+package tuskdb.v1;
+
+import "google/api/annotations.proto";
+import "tuskdb/v1/types.proto";
+
+service QueryService {
+  rpc Describe(DescribeRequest) returns (DescribeResponse) {
+    option (google.api.http) = {get: "/v1/describe"};
+  }
+  rpc LookupQuote(LookupQuoteRequest) returns (LookupQuoteResponse) {
+    option (google.api.http) = {
+      post: "/v1/lookup_quote"
+      body: "*"
+    };
+  }
+}
+
+message DescribeRequest {}
+
+message DescribeResponse {
+  uint32 minor_version = 1;
+  repeated string operations = 2;
+  repeated string update_types = 3;
+  repeated string event_types = 4;
+  repeated string error_kinds = 5;
+  repeated string renderers = 6;
+  repeated string access_protocols = 7;
+}
+
+message LookupQuoteRequest {
+  string source = 1;
+  string revision = 2;
+  string quote = 3;
+  optional string representation_id = 4;
+  CommitSelector at = 5;
+  optional string session = 6;
+  CommitSelector min_commit = 7;
+}
+
+message LookupQuoteResponse {
+  CommitRef at = 1;
+  Proposal proposal = 2;
+}

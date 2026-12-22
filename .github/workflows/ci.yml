@@ -1,0 +1,43 @@
+name: CI
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
+      - run: cargo fmt --all --check
+      - run: python3 tools/check-workspace.py
+      # Build without the server's feature selections to catch provider imports.
+      - run: cargo check --locked -p tuskdb-core
+      - run: cargo check --locked -p tuskdb-sim
+      - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --locked --workspace --all-features
+      - run: cargo build --locked --workspace --release
+
+  contracts:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: npx --yes @bufbuild/buf@1.76.0 format --diff --exit-code proto
+      - run: npx --yes @bufbuild/buf@1.76.0 lint
+      - name: Compare contracts with the pull request base
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git cat-file -e "$BASE:contracts/buf.yaml" 2>/dev/null; then
+            git -C .. archive "$BASE" contracts | tar -x -C "$RUNNER_TEMP"
+            npx --yes @bufbuild/buf@1.76.0 breaking --against "$RUNNER_TEMP/contracts"
+          else
+            echo "No contract baseline on the base branch."
+          fi

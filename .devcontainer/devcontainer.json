@@ -1,0 +1,19 @@
+{
+  "name": "TuskDB",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "dev",
+  "workspaceFolder": "/workspaces/tuskdb",
+  "remoteUser": "user",
+  "initializeCommand": "mountpoint -q /mnt/data && mkdir -p /mnt/data/devcontainer-cache/tuskdb/registry /mnt/data/devcontainer-cache/tuskdb/git /mnt/data/devcontainer-cache/tuskdb/target && mkdir -p -m 1777 /mnt/data/devcontainer-tmp/tuskdb",
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer"],
+      "settings": {
+        "rust-analyzer.server.path": "/home/user/.cargo/bin/rust-analyzer",
+        "[rust]": {
+          "editor.defaultFormatter": "rust-lang.rust-analyzer"
+        }
+      }
+    }
+  }
+}

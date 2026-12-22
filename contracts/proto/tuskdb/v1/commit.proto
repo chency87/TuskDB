@@ -1,0 +1,146 @@
+syntax = "proto3";
+
+package tuskdb.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "tuskdb/v1/types.proto";
+
+// Tenant and principal come from the authenticated transport.
+service CommitService {
+  rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse) {
+    option (google.api.http) = {
+      post: "/v1/open_session"
+      body: "*"
+    };
+  }
+  rpc RefreshSession(RefreshSessionRequest) returns (RefreshSessionResponse) {
+    option (google.api.http) = {
+      post: "/v1/refresh_session"
+      body: "*"
+    };
+  }
+  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse) {
+    option (google.api.http) = {
+      post: "/v1/close_session"
+      body: "*"
+    };
+  }
+  rpc Commit(CommitRequest) returns (CommitResponse) {
+    option (google.api.http) = {
+      post: "/v1/commit"
+      body: "*"
+    };
+  }
+}
+
+message OpenSessionRequest {
+  google.protobuf.Duration ttl = 1;
+}
+
+message OpenSessionResponse {
+  string session = 1;
+  CommitRef base = 2;
+  google.protobuf.Timestamp expires_at = 3;
+}
+
+message RefreshSessionRequest {
+  string session = 1;
+}
+
+message RefreshSessionResponse {
+  CommitRef base = 1;
+}
+
+message CloseSessionRequest {
+  string session = 1;
+}
+
+message CloseSessionResponse {}
+
+message CommitRequest {
+  oneof context {
+    string session = 1;
+    CommitSelector base = 2;
+  }
+  repeated Precondition preconditions = 3;
+  repeated Update updates = 4;
+  string message = 5;
+  string idempotency_key = 6;
+}
+
+message EntryAt {
+  EntryRef entry = 1;
+  CommitSelector commit = 2;
+}
+
+message Precondition {
+  oneof condition {
+    EntryAt entry_at = 1;
+    string absent = 2;
+  }
+}
+
+message Update {
+  oneof kind {
+    Put put = 1;
+    SetProperties set_properties = 2;
+    AddRelation add_relation = 3;
+    Cite cite = 4;
+    string remove_relation = 5;
+  }
+}
+
+message Put {
+  oneof target {
+    string entry_id = 1;
+    string slug = 2;
+  }
+  string kind = 3;
+  oneof content {
+    string body = 4;
+    string blob = 5;
+  }
+  repeated BlockRange blocks = 6;
+  google.protobuf.Struct properties = 7;
+  optional string access_label = 8;
+}
+
+message SetProperties {
+  EntryRef entry = 1;
+  google.protobuf.Struct patch = 2;
+}
+
+message AddRelation {
+  string type = 1;
+  EntryRef from = 2;
+  EntryRef to = 3;
+  google.protobuf.Struct properties = 4;
+}
+
+message SourceQuote {
+  string source = 1;
+  string revision = 2;
+  string quote = 3;
+}
+
+message Cite {
+  EntryRef entry = 1;
+  string block = 2;
+  oneof evidence {
+    Proposal proposal = 3;
+    SourceQuote quote = 4;
+    string anchor = 5;
+  }
+}
+
+message CommitResponse {
+  CommitRef commit = 1;
+  repeated string assigned_ids = 2;
+  map<string, string> entries = 3;
+  repeated string anchors = 4;
+  repeated string warnings = 5;
+  repeated string affected_commits = 6;
+}
