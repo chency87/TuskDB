@@ -1,6 +1,6 @@
 # TuskDB: a knowledge substrate for LLM wikis
 
-Dec 21, 2026 · @Boss · Version 4.1, draft
+Dec 22, 2026 · @Boss · Version 5.0, draft
 
 ## Overview
 
@@ -13,13 +13,13 @@ In one sentence: raw files and page text are stored as immutable blobs in object
 | If you want to | Read |
 | --- | --- |
 | Understand why this is needed | The problem |
-| Get the whole design quickly | The design in one page, then Walkthrough |
+| Get the whole design quickly | The design in one page, then the two walkthroughs |
 | Implement or review a part | The reference sections, from Data model to Operations |
-| Understand the file-system ideas behind views | Semantic file system ideas |
+| Understand the file-system ideas behind the entry namespace | Semantic file system ideas |
 | Judge the choices and the risks | Key design decisions, Related work, Drawbacks and open questions |
 | Know what is built first, and what is left to the upper layer | Version 1 and later |
 
-One example runs through the whole document: a battery report from a company called Northwind, and the wiki pages agents write from it.
+Two questions run through Acme’s wiki. [Which claims depend on an old Northwind report?](#walkthrough-the-northwind-report-end-to-end) [Which of Northwind’s partners develops LFP batteries?](#walkthrough-finding-northwinds-battery-partners) The first takes us back through revisions and citations. The second takes us across the relationships between pages using ordinary file commands.
 
 ## The problem
 
@@ -70,8 +70,8 @@ Each failure points to one requirement. The rest of the document refers to them 
 
 The design rests on three ideas.
 
-1. **Two stores, each the single truth for its part.** S3 holds bytes: raw files, page text and text extracted from files. Bytes are never changed in place; each version is a new entry named by its content hash. A transactional database, the metadata layer, holds everything else and is the only place a change becomes real. The database is reached through a provider interface, so which database is a choice: SQLite is the default provider, one file per tenant, inside a single TuskDB binary; PostgreSQL is the provider for deployments that need replicas and failover; and any other database, such as DuckDB, can be added as a provider that passes the same conformance suite.
-2. **Everything an agent reads is assembled or rebuilt.** Files, folders, search results and graph queries are produced from the two stores, so they can always be regenerated, and at the same commit they agree.
+1. **Two stores, each the single truth for its part.** S3 holds bytes: raw files, page text and text extracted from files. Bytes are never changed in place; each distinct byte sequence has a blob named by its content hash. A transactional database, the metadata layer, holds everything else and is the only place a change becomes real. The database is reached through a provider interface, so which database is a choice: SQLite is the default provider, one file per tenant, inside a single TuskDB binary; PostgreSQL is the provider for deployments that need replicas and failover; and any other database, such as DuckDB, can be added as a provider that passes the same conformance suite.
+2. **Query and edit the wiki through paths.** A property describes a page. A relation connects it to another page. Combine conditions with `/` to select pages, then follow a relation to read the linked pages. Every path to a page shares its ID and history. Structured clients submit the same steps. Search indexes can be rebuilt and report their own progress.
 3. **Applications maintain the knowledge.** TuskDB detects write conflicts, checks quotes against stored representations and reports changes to recorded dependencies. Applications decide whether a claim still holds and whether to act.
 
 ![The metadata layer is the commit point; storage holds content; the rest is rebuilt](images/01-architecture.png)
@@ -98,9 +98,11 @@ Reads come in through the access protocols at the top (the file tree, MCP, HTTP 
 | Session | One unit of an agent’s work; its edits stay invisible until committed. | Session `s-17` of the ingest agent |
 | Commit | One transaction that applies a set of changes, all or none. | c43 (September summary), c50 (November update) |
 | Precondition | A condition a commit states; if it no longer holds, the commit is refused. | “The summary is still as I read it at c43” |
-| Projection | A derived index rebuilt from the change feed. | Vector index, text search, view cache |
-| View | A set of entries selected by a structured query. A file client can browse it as a read-only directory. | `/views/outgoing/works_with/northwind-energy/` |
-| Principal | A person or service that acts; agents act with a principal’s permissions. | Bo; `ingest-agent` |
+| Projection | A derived index rebuilt from the change feed. | Vector index, text search, query cache |
+| Entry namespace | A file tree derived from one ordered entry query. The application chooses how to group its members. | `/entries/energy/batteries/` |
+| Filter | Keep members satisfying a condition. | Companies that develop solid-state batteries |
+| Follow | Replace members with their distinct readable neighbors. | Technologies developed by those companies |
+| Principal | A person or service that acts; agents act with a principal’s permissions. | Bob; `ingest-agent` |
 | Access label | A tenant-registered label on every entry; a reader needs a grant on it. | `internal`, `confidential` |
 
 Kinds such as Entity, Concept and Summary, and relation types such as `works_with`, are defined by the wiki product built on TuskDB and registered as tenant schemas. TuskDB itself defines only the `Source` interface, because mapping knowledge to raw files is its own capability.
@@ -113,11 +115,13 @@ Kinds such as Entity, Concept and Summary, and relation types such as `works_wit
 | Check citations, conflicts and preconditions | Run the ingestion pipeline, open or process raw files, or tune answers to questions |
 | Keep history and list everything that cites a source | Judge the quality of pages |
 | Re-check anchors against new representations and report affected blocks | Schedule reviews or decide which claims to revise, invalidate, reconcile or remove |
-| Serve files, views, search, the S3 API and MCP tools | Target compatibility with a particular editor such as Obsidian |
+| Serve files, entry queries, search, the S3 API and MCP tools | Target compatibility with a particular editor such as Obsidian |
 
 ## Walkthrough: the Northwind report end to end
 
 This replays the four-month story on TuskDB, one step at a time, and shows what is stored or returned at each step. Every failure from the story is avoided, and the steps that answer a failure name the requirement they meet.
+
+![The Northwind report changes from 450 to 500 Wh/kg. The wiki keeps the old claim at c49 until an agent updates the page at c50.](images/northwind.svg)
 
 ### Step 1. September 14: the report arrives
 
@@ -179,7 +183,7 @@ Acme’s wiki tracks the latest target. Its gardener agent reads both revisions 
 
 ### Step 6. Late November: a wrong merge, undone (R3)
 
-After adding the alias “Northwind” at c51, an agent merges `northwind-bank` into `northwind-energy` (c52). The merge is a redirect plus a move, never a rewrite of history: `ent_nb` becomes a redirect to `ent_nw`, and its relations, aliases and slug move to `ent_nw` in the same commit, so links to `northwind-bank` and views of `northwind-energy` both find them. When the mistake is found, reverting c52 restores both entries exactly (c53), and TuskDB lists any commits after c52 that touched `ent_nw`, so a writer can reassign facts that belong to the bank.
+After adding the alias “Northwind” at c51, an agent merges `northwind-bank` into `northwind-energy` (c52). The merge is a redirect plus a move, never a rewrite of history: `ent_nb` becomes a redirect to `ent_nw`, and its relations, aliases and slug move to `ent_nw` in the same commit, so links to `northwind-bank` and queries about `northwind-energy` both find them. When the mistake is found, reverting c52 restores both entries exactly (c53), and TuskDB lists any commits after c52 that touched `ent_nw`, so a writer can reassign facts that belong to the bank.
 
 ### Step 7. Reading the result
 
@@ -187,8 +191,8 @@ Agents and tools read the same data through several access protocols:
 
 ```
 $ cat /entries/northwind-battery-roadmap.md            # page with fields rendered on top
-$ ls  /views/outgoing/works_with/northwind-energy/outgoing/develops/solid-state-battery/
-factorial-energy.md   quantumscape.md                    # a folder whose path is a query
+$ ls  /@c49/entries/system:cited_source_id=src_9f/system:anchor_status=fuzzy/
+northwind-battery-roadmap.md                            # the same citation satisfies both filters
 search("Northwind energy density target")               # ranked: roadmap b7, src_9f r2 page 4
 ```
 
@@ -204,12 +208,114 @@ history at c43 → "450 Wh/kg cells by 2028", anchor A1 on r1
 
 For the deletion request, TuskDB lists everything recorded against `src_9f`: blobs a1b2 and c3d4, their representations and any embeddings, anchors A1 and A7, and the summary page. It makes the bytes and the extracted text unreadable, redacts the anchors and deletes unshared representation embeddings, and its source.erased event names the summary page so a writer can rewrite or remove it. A writer then rewrites the page, and a redaction order for its earlier versions removes the September text, so it can no longer be read at c43.
 
+## Walkthrough: finding Northwind’s battery partners
+
+Which of Northwind’s partners develops lithium iron phosphate (LFP) batteries? Which technology do the partners share? An analyst at Acme knows where to find the battery topic. She can answer both questions without knowing the partners’ names.
+
+### Start with a topic and find the partners
+
+Acme groups pages by domain and then by topic. The wiki stores the domain as a property and links each page to its topics. Both use the same `field=value/` syntax. With Acme’s [field names and layout](05%20TuskDB%20interface%20specification.md#entry-namespace), `domain=energy/topic=batteries/` shortens to `energy/batteries/`. Use the wiki at `c53` so every command sees the same relationships.
+
+```console
+$ cd /@c53/entries/energy/
+$ ls -F
+batteries/  batteries.md  northwind-energy.md  transport/  transport.md
+$ cd batteries/
+$ ls
+factorial-energy.md  lfp-battery.md  quantumscape.md  solid-state-battery.md
+$ cd works_with=northwind-energy/
+$ ls
+factorial-energy.md  quantumscape.md
+```
+
+`batteries.md` describes the topic. `batteries/` lists the entries linked to it. Adding `works_with=northwind-energy` keeps the two entries that also work with Northwind. Every condition so far applies to the same entry.
+
+![At c53, Factorial Energy develops LFP and solid-state batteries. QuantumScape develops solid-state batteries.](images/partners.svg)
+
+### Find the technology that distinguishes the partners
+
+The analyst wants to know which partners develop LFP batteries. She can use `ls .fields/develops/` to discover the available choices. She then tries each condition in the partner directory.
+
+```console
+$ ls .fields/develops/
+develops  develops=lfp-battery  develops=solid-state-battery
+$ ls develops=lfp-battery/
+factorial-energy.md
+$ ls develops=solid-state-battery/
+factorial-energy.md  quantumscape.md
+```
+
+Read `works_with=northwind-energy/develops=lfp-battery/` as “works with Northwind **and** develops LFP”. Both conditions must hold for the same company. The analyst could have entered them in either order.
+
+**Factorial Energy develops LFP. Both partners develop solid-state batteries.** The two answers explain why TuskDB combines [semantic and logic file system ideas](#semantic-file-system-ideas). A semantic file system (SFS) lets the analyst discover every visible value of `develops`. A logic file system (LISFS) suggests values that select a nonempty proper subset. Showing only those suggestions here would hide the technology the partners share.
+
+The condition files under `.fields/develops/` and the [HTTP and MCP listings](05%20TuskDB%20interface%20specification.md#entry-queries) report the same counts and narrowing flags.
+
+| Value | Matching partners | `narrows` |
+| --- | --- | --- |
+| `lfp-battery` | 1 of 2 | `true` |
+| `solid-state-battery` | 2 of 2 | `false` |
+
+### Read the technology pages
+
+What else does the LFP developer work on? The analyst keeps the condition and adds one more component.
+
+```console
+$ ls develops=lfp-battery/develops/
+lfp-battery.md  solid-state-battery.md
+$ ls develops/
+lfp-battery.md  solid-state-battery.md
+$ grep '^# ' develops/lfp-battery.md
+# Lithium iron phosphate batteries
+```
+
+The first query follows all of Factorial’s `develops` links. The second follows links from both partners. They happen to reach the same technologies in this wiki.
+
+The three `develops` links lead to two distinct pages. TuskDB checks that the requested page is reachable from a selected partner before opening it. A text property such as `domain` supplies values only. Even if a page is called `energy.md`, storing the word `energy` creates no link.
+
+The analyst can keep going. Acme names the reverse of `develops` `developed_by`. From the partners, `ls develops/developed_by=quantumscape/` asks which of their technologies QuantumScape develops. The answer is `solid-state-battery.md`.
+
+### Change one relationship
+
+Suppose a writer corrects the wiki by removing QuantumScape’s `develops` link to solid-state batteries. The [SQLite experiment](research_notes/namespace.md#evidence-and-remaining-checks) and [workflow W6](07%20TuskDB%20system%20test%20design.md#w6-read-paths-agree-st-w6) call this change `c54`. Here is what a fresh lookup under each snapshot returns from the partner directory.
+
+| Relative path | `c53` | `c54` |
+| --- | --- | --- |
+| `develops=solid-state-battery/` | Factorial Energy, QuantumScape | Factorial Energy |
+| Files in `develops/` | LFP, solid-state | LFP, solid-state |
+
+Solid-state now narrows the partner list. The technology page still appears because Factorial Energy links to it. QuantumScape remains a Northwind partner and its page still appears under both `energy/batteries/` and `energy/transport/`.
+
+### One entry under many parents
+
+Acme records two topic links for QuantumScape. Like a semantic file system, TuskDB lets the same file appear in several directories. At a given snapshot all three paths below resolve to one entry ID and one version.
+
+```text
+/entries/energy/batteries/quantumscape.md ─┐
+/entries/energy/transport/quantumscape.md ─┼─ QuantumScape (one entry ID)
+/entries/quantumscape.md ──────────────────┘
+```
+
+To find pages in both topics, use `ls /entries/topic=batteries/topic=transport/`. It lists `quantumscape.md` once. One link satisfies the first condition and another satisfies the second. Reversing them produces the same result. From either path `..` removes the condition the reader entered last.
+
+The parents can themselves be entities. Suppose two companies, Acme and Northwind, jointly own a lab. For this example the application registers a relation from lab to owner and adds `owned_by` to the file options as a short name for `outgoing:owned_by`. A reader can open either `/entries/owned_by=acme/shared-lab.md` or `/entries/owned_by=northwind-energy/shared-lab.md`. The database stores one lab entry and two links. A query across both owners returns the lab once.
+
+The [SQLite experiment](research_notes/namespace.md#evidence-and-remaining-checks) checks the same rule with 100 parents. Removing one link and hiding another parent leaves 98 visible parent paths to one child.
+
+| Action on the live wiki | What readers see |
+| --- | --- |
+| Save QuantumScape through Batteries | A fresh read through Transport shows the same new version. An older draft opened through Transport conflicts on save |
+| Remove only the Batteries topic link | QuantumScape leaves that directory. The Transport path and direct path still work. Earlier snapshots retain the old grouping subject to current access |
+| Add a third topic link | The page appears in another directory. Its body, citations and version history stay with the original ID |
+
+An export that needs each page once uses `query` with `select: entries`. A recursive file walk can visit several paths to the same page.
+
 ## Design principles
 
 1. **TuskDB maintains record integrity.** It preserves identity, provenance and version history, checks writes and reports changes to recorded dependencies. It can trace a block back to a source only when a writer records the citation.
 2. **Knowledge maintenance belongs to the application.** Applications judge whether claims are true, sources are trustworthy or entries describe the same entity. They decide whether and when to review, rewrite, invalidate, reconcile or remove knowledge. They make changes through the same interfaces as any other writer.
 3. **Agents and people are both principals.** An agent acts with the permissions of the person or service it works for, through a narrower credential.
-4. **One home per fact.** Each field has exactly one authoritative home; files, views and indexes are derived and can be rebuilt.
+4. **One home per fact.** Each field has exactly one authoritative home; files, directories and indexes are derived and can be rebuilt.
 5. **Portable by construction.** Storage is reached through four operations (get, put, delete, list), so TuskDB runs on S3, R2, MinIO or GCS.
 6. **Mechanism over policy.** TuskDB offers preconditions, events and statuses; writers choose how strict to be.
 7. **Applications and operators set policy.** TuskDB enforces access labels, executes redaction orders and provides consistent backups. Applications choose labels and identify versions to redact. Operators schedule backups and set retention periods.
@@ -249,20 +355,22 @@ A full `put` without `blocks` leaves the entry with no addressable blocks. Whole
 
 ### Relations
 
-A relation type has two named sides and a strength. `works_with` has the same name on both sides; `develops` reads as “developed by” from the other end, so one stored edge answers both directions.
+A relation type has a forward name, an optional inverse display name and a strength. One edge answers both directions. For symmetric `works_with` either endpoint can be the starting point. To follow `develops` backwards, use `incoming:develops/`. Acme explicitly maps `developed_by` to this direction in its file options.
 
 | Strength | Meaning on delete of the target | Use |
 | --- | --- | --- |
-| Strong | Delete is refused while the relation exists | `about`, citations |
+| Strong | Delete is refused while the relation exists | `about` |
 | Weak | Relation becomes dangling and is reported | Loose `see also` links |
+
+Citations have separate derivation edges from blocks to source anchors. Their state depends on the [cited block](#addressing-text-within-an-entry).
 
 Link syntax in a body, such as `[[northwind-energy]]`, is never interpreted by TuskDB. An upper-layer writer that wants `mentions` relations reads the body and commits them like any other write.
 
 ### Identity
 
 - **Permanent IDs.** An entry’s ID never changes; slugs and titles can.
-- **Aliases.** “Northwind” resolves to `ent_nw`. Aliases are unique per namespace, enforced by a database constraint.
-- **Merge as redirect.** Merging ent\_nb into ent\_nw records a redirect for ent\_nb’s ID and moves its relations, aliases and slug to ent\_nw in the same commit, so every name and every view finds the surviving entry. A moved relation that would repeat one the surviving entry already has, or join it to itself, is closed instead. Merges are undone by reverting the commit. Two concurrent merges of the same entry conflict: the second is rolled back.
+- **Aliases.** “Northwind” resolves to `ent_nw`. Aliases are unique in the tenant’s shared slug and alias namespace, checked under the tenant head lock and backed by unique indexes.
+- **Merge as redirect.** Merging ent\_nb into ent\_nw records a redirect for ent\_nb’s ID and moves its relations, aliases and slug to ent\_nw in the same commit, so every name and every relation filter on that name finds the surviving entry. A moved relation that would repeat one the surviving entry already has, or join it to itself, is closed instead. Merges are undone by reverting the commit. Two concurrent merges of the same entry conflict: the second is rolled back.
 - **Split (later).** Splitting an entry returns the list of referrers; reassigning them is the writer’s decision.
 - **Soft identity is the tenant’s.** To record that two entries describe the same thing without merging them, a tenant registers a relation type such as `same_as`; TuskDB stores it like any other relation and gives it no meaning of its own.
 - **Redirect history** is part of the API, so a client can tell that a slug it holds was merged or renamed.
@@ -314,7 +422,7 @@ cite(…, quote: "target 450 Wh/kg cells by 2028")
 
 `cite` is a convenience over two steps, as the system architecture describes: `lookup_quote` on the query service finds the quote and returns a proposal (source, revision, representation ID and selectors), and the commit re-checks that proposal before it writes the anchor. If more than one passage or representation matches, the writer must choose a proposal. The engine never chooses between matches.
 
-**A citation belongs to the text it was made for.** The derivation edge records the normalized text hash when the writer cites `b7`. Moving the same text under that ID keeps the citation current. A change to the normalized text makes it stale. Removing the ID from the map drops the citation even if the words remain in the body. Both edits commit successfully. The feed emits `citation.stale` or `citation.dropped`, and the corresponding views list the affected entries once each. The events identify individual blocks.
+**A citation belongs to the text it was made for.** The derivation edge records the normalized text hash when the writer cites `b7`. Moving the same text under that ID keeps the citation current. A change to the normalized text makes it stale. Removing the ID from the map drops the citation even if the words remain in the body. Both edits commit successfully. The feed emits `citation.stale` or `citation.dropped`, and the corresponding status directories list the affected entries once each. The events identify individual blocks.
 
 Restoring the ID restores the citation as current if the text matches the cited hash and stale otherwise. A writer can confirm new text with `cite` once the ID exists. A writer can also remove the edge with `uncite` while the ID is absent.
 
@@ -334,7 +442,7 @@ The default is capture on ingest: a snapshot blob is stored, so anchors stay rep
 
 ## Files and frontmatter
 
-Files are an access protocol, not storage: each file is assembled on read from the metadata layer and S3, and what a write means depends on the kind of file. Frontmatter (the YAML block between two `---` lines at the top of a markdown file) carries an entry’s fields so a plain text file is self-contained. The layout takes the Open Knowledge Format as a reference; nothing in TuskDB’s core depends on it.
+Files are an access protocol, not storage: each file is assembled on read from the metadata layer and S3, and what a write means depends on the kind of file. Frontmatter (the YAML block between two `---` lines at the top of a markdown file) carries an entry’s fields so a plain text file is self-contained. The file format takes the Open Knowledge Format as a reference; nothing in TuskDB’s core depends on it.
 
 ### The file tree for the example
 
@@ -343,8 +451,10 @@ Files are an access protocol, not storage: each file is assembled on read from t
 /sources/src_9f.md                                       source card
 /sources/src_9f/r2/representations/pdf-text/3/7e1c.md    text extracted from r2
 /entries/northwind-battery-roadmap.md                    knowledge entry (Summary)
-/entries/northwind-energy.md                             knowledge entry (Entity)
-/views/outgoing/about/northwind-energy/                  entries about Northwind, as read-only files
+/entries/energy/northwind-energy.md                       knowledge entry (Entity)
+/entries/energy/batteries.md                              knowledge entry (Concept)
+/entries/energy/batteries/                                entries grouped by topic
+/entries/outgoing:about=northwind-energy/                entries about Northwind
 /history/northwind-energy/c44.md                         the entry as of c44; one file per commit that changed it
 /search/northwind energy density target/                 ranked results for a question, as files
 /.tuskdb/session                                         the mount’s session and the commit it reads at
@@ -384,14 +494,14 @@ Northwind targets 500 Wh/kg cells by 2029.[^s1] ^b7
 | Raw file | New bytes at the same origin create a new revision (r3). Nothing is overwritten. |
 | Source card | Observed and computed sections are read-only. The same property rules apply as for other entries |
 | Derived file | The path includes producer, version and the full configuration hash (shortened to `7e1c` in examples). Creating a file inserts the representation for that revision. A different configuration has a different path |
-| Knowledge entry | The file codec translates marked paragraphs into a body and block map. Removing a marker drops the corresponding ID. A file that cannot preserve the stored map is read-only, and the core API remains available. |
+| Knowledge entry | An editor can save a live member through any matching path. The file codec translates marked paragraphs into a body and block map. Removing a marker drops the corresponding ID. A file that cannot preserve the stored map is read-only, and the core API remains available. |
 
 ### Frontmatter modes for knowledge entries
 
 The codec keeps application properties in `properties`. Relations, citations and the entry’s kind have separate fields. For example, `properties.about` and `outgoing.about` can coexist without changing how a writer names either field.
 
 - **Read-only (default).** A save ignores header edits with a warning. The body and its block map remain editable.
-- **Patch (opt-in per client).** Only supplied keys in `properties` become a `set-properties` merge patch. Missing keys remain unchanged. Kind, computed fields and relations are read-only. Editing them fails with `read_only`. A file save cannot accidentally remove an unseen relation.
+- **Patch (opt-in per client).** Apply the supplied `properties` keys as a merge patch against the original read. Send the resulting properties with the body and map in `put`. Missing keys remain unchanged. Kind, computed fields and relations are read-only. Editing them fails with `read_only`. A file save cannot accidentally remove an unseen relation.
 
 Writers change relations through `add-relation` and `remove-relation`. The file adapter translates new citation footnotes into `cite`. If the quote is ambiguous, select a proposal through the core API. Removing a citation requires `uncite`. See the [file contract](05%20TuskDB%20interface%20specification.md#10-access-protocols).
 
@@ -427,68 +537,59 @@ Updates: put (body and optional block map), set-properties, set-label, move, del
 
 ### Visibility
 
-A commit is durable once it commits; each read path shows it once its replica or projection has applied it, and the client library sends the latest commit it has seen with every read, so a client’s reads never go back in time. Every read accepts `min_commit`, so a writer can read its own writes from any access protocol, waiting for slower projections if needed. There are no branches: workstreams share the tenant’s one history, isolated by sessions and given their own slices by views. Review before a change lands is the upper layer’s workflow: it keeps the proposed updates, shows them to a reviewer, and commits them with `entry-at` checks on the versions the reviewer saw; if anything changed meanwhile, the commit is rolled back.
+A commit is durable once it commits; each read path shows it once its replica or projection has applied it, and the client library sends the latest commit it has seen with every read, so a client’s reads never go back in time. Every read accepts `min_commit`, so a writer can read its own writes from any access protocol, waiting for slower projections if needed. There are no branches: workstreams share the tenant’s one history, isolated by sessions and given their own selections by entry queries. Review before a change lands is the upper layer’s workflow: it keeps the proposed updates, shows them to a reviewer, and commits them with `entry-at` checks on the versions the reviewer saw; if anything changed meanwhile, the commit is rolled back.
 
 ## Read and query operations
 
-Six ways to read share one engine: similarity search finds starting points, views and graph queries return exact sets, and the change feed tells writers what moved. Every read except search can be pinned to a commit; search reports the commit its index reflects.
+Entry queries return exact sets at a snapshot. Graph reads retain edges, ranked search reports index progress, and the change feed tells writers what changed.
 
 | Operation | Answers | Exact or ranked | Example |
 | --- | --- | --- | --- |
 | `read`, `resolve` | One entry, by ID, slug or alias, following redirects | Exact | `resolve(name: "Northwind")` → `ent_nw` |
-| Views | Entries matching fixed values on one unknown | Exact, with counts | `/views/outgoing/works_with/northwind-energy/outgoing/develops/solid-state-battery/` |
+| `query` | Entries, fields, counted values or directory children after filters and relation hops | Exact | `/entries/energy/batteries/develops/` |
 | Graph query | Patterns with several unknowns, multi-hop paths | Exact | Partners that develop the same technology as each other |
 | Search | Entries and blocks that match a text query, or that lie nearest a query vector the caller supplies | Ranked (BM25 over stored text; similarity over the embeddings the upper layer inserted) | `search(text: “solid state cells”)` → `solid-state-battery`, ranked first |
 | Change feed | Commits and mechanical events since a cursor | Exact | `source.revised`, `anchor.status_changed`, `upstream_changed` |
-| History | Any entry or view at any commit; one entry’s commits | Exact | `/@c43/entries/northwind-battery-roadmap.md`, `/history/northwind-energy/` |
+| History | Any entry or entry selection at any commit; one entry’s commits | Exact | `/@c43/entries/northwind-battery-roadmap.md`, `/history/northwind-energy/` |
 
-### Views
+### Entry queries
 
-A view selects entries by exact conditions. Applications can submit a structured `ViewQuery` directly. File clients can build the same query one directory at a time. For example, start with the companies working with Northwind and find out what they develop.
+An `EntryQuery` starts with visible live entries. A filter retains matches. A follow step returns distinct readable neighbors. The same query service handles an empty sequence, a directory listing, a named member and a chain of relation steps. Applications choose grouping fields for ordinary browsing. Stored facts determine membership.
 
-```sh
-$ cd /views/outgoing/works_with/northwind-energy/
-$ ls -F outgoing/develops/
-lfp-battery/   solid-state-battery/
-$ cd outgoing/develops/solid-state-battery/
-$ ls
-factorial-energy.md   quantumscape.md
-```
-
-Each file opens the same entry version as its counterpart under `/entries/` at that snapshot. The view is read-only. A writer edits the canonical entry or submits a commit. The [navigation walkthrough](#idea-1-the-path-is-the-query) shows how a client discovers these fields.
+A file can occur under several topics. Opening any occurrence reads the same entry ID and version at that snapshot. A save of an editable member goes to that ID with the version the writer saw. The [partner walkthrough](#walkthrough-finding-northwinds-battery-partners) shows both operations.
 
 ### S3 gateway (later)
 
-An S3 client can list a complete view prefix with `ListObjectsV2` and read its members with `GetObject`. The gateway translates the prefix into the same query as the file adapter.
+The gateway starts read-only. `ListObjectsV2` uses the same layout and query for complete entry directory prefixes. `GetObject` checks membership before reading. Continuation tokens preserve the snapshot, layout and access checks.
 
 ```sh
-aws s3 ls s3://tuskdb/views/kind/Entity/outgoing/develops/solid-state-battery/
+aws s3 ls s3://tuskdb/entries/energy/batteries/develops=solid-state-battery/
 ```
 
-Continuation tokens preserve the listing snapshot and visibility checks. Writes under `views/` are refused. For a writable entry an ETag names its version and the last commit that changed its rendering. A PUT with If-Match checks the ETag and becomes a single-entry commit with `entry-at`. Multi-entry changes use the commit API.
+When writes are available, replacement requires an ETag covering the ID, version and rendered bytes. The gateway checks membership and the ETag at a fresh head and commits with `entry-at` and `head-at`. Use the commit API for multi-entry changes.
 
 ### MCP tools
 
-`open_session`, `refresh_session`, `close_session`, `put_blob`, `search`, `read`, `list`, `view`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured view query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
+`open_session`, `refresh_session`, `close_session`, `put_blob`, `search`, `read`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured entry query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
 
 ### Search as infrastructure
 
 - TuskDB computes no embedding. The upper layer computes vectors with its own model and inserts them with `put-embeddings`, each for a block, a whole entry or a span of a representation, in an embedding space the tenant registered: a name, a dimension and a distance.
 - TuskDB stores the vectors and computes similarity, as a vector database does: `search` takes a query vector and a space and returns the nearest targets. A text query is answered by the text index. TuskDB cannot turn text into a vector, so a caller that wants both sends both, and the two rankings are fused.
-- A vector is bound to the text it was computed from. When a block’s normalized text changes, its old vector is no longer served. `/views/system/missing_embedding/<space>/` lists entries missing a current vector in that space for any mapped block, or for the whole body when there are no mapped blocks. Entries without bodies and spans of representations are outside this view. A new model uses a new space.
+- A vector is bound to the text it was computed from. When a block’s normalized text changes, its old vector is no longer served. `/entries/system:missing_embedding=<space>/` lists entries missing a current vector in that space for any mapped block, or for the whole body when there are no mapped blocks. Entries without bodies and spans of representations are outside this selection. A new model uses a new space.
 - Permission filtering happens inside the vector search, never after the top-k cut.
 - Results report the commit they reflect.
 
 ## Semantic file system ideas
 
-We take four ideas from semantic file systems (SFS) and implement each with a concrete mechanism over S3 and the metadata layer. The table is the summary; the subsections show each mechanism on the Northwind data.
+TuskDB combines field and value navigation from semantic file systems (SFS) with the distinction between matching entries and useful refinements from [A Logic File System](https://www.usenix.org/legacy/publications/library/proceedings/usenix03/tech/full_papers/padioleau/padioleau_html/main.html) (LISFS). A path can also follow an edge to change the subject. The [namespace study](research_notes/namespace.md) compares the models and tests them on Northwind.
 
 | SFS idea | In an SFS | What we build | Where in this design |
 | --- | --- | --- | --- |
-| 1. The path is the query | `ls /sfs/author:/Northwind/` lists matching files | A field directory lists values. Entering a value adds an equality filter to a `ViewQuery` | Read and query operations |
+| 1. The path is the query | `ls /sfs/author:/Northwind/` lists matching files | Field discovery lists conditions. A condition keeps matching entries. A bare relation leads to its targets | Read and query operations |
 | 2. Organize without moving files | Files stay where they are; directories hold symlinks | Content-addressed blobs that never move; all paths are virtual | The design in one page, Files and frontmatter |
 | 3. Transducers per file type | A program per file type extracts attributes | The place for what a transducer produces: representations and properties on each representation, inserted by the upper layer’s extractors and labelled by producer and version. TuskDB runs no transducer itself | Sources and raw-file mapping, Operations |
-| 4. Directories computed when opened | A directory shows the index’s current answer | Each view listing uses a snapshot. A historical prefix selects a commit explicitly | Read and query operations |
+| 4. Directories computed when opened | A directory shows the index’s current answer | Each listing uses a snapshot. A historical prefix selects a commit explicitly | Read and query operations |
 
 ### What a semantic file system is
 
@@ -512,68 +613,47 @@ The email has a different field and value, so this listing misses it. TuskDB can
 
 ### The mapping at a glance
 
-![Each SFS idea maps to one part of TuskDB; identity, anchors and commits are new](images/01-sfs-mapping.png)
-
-*semantic file system ideas mapped to the substrate*
-
-Each SFS part on the left becomes the part on the right. The bottom row has no SFS counterpart; it is what makes R1–R5 possible.
+![SFS field navigation, LISFS refinements and relation traversal in one namespace](images/01-sfs-mapping.png)
 
 ### Idea 1. The path is the query
 
-**A field directory lists values. A value directory lists matching entries.** To refine a result, open another field relative to that directory. Each value selected narrows the same set of entries.
+| Question | Path component | What it reads | Result |
+| --- | --- | --- | --- |
+| Which entries are in energy? | `domain=energy/` | A scalar property on each entry | Entries with that value |
+| Which partners develop LFP? | `develops=lfp-battery/` | A link to the LFP entry | Matching partners |
+| What do the partners develop? | `develops/` | All visible links of that type | Distinct technology entries |
 
-Suppose an agent has never seen Acme’s schema. It can start at the root, inspect the kinds it can read and discover which fields are available for entities. The sample uses Acme’s registered spelling `Entity` and shows a selection of the fields returned. The paths below use a reader who can see both companies.
+A condition is one component. Slashes between conditions mean AND. A bare relation changes the subject of subsequent conditions. A scalar property has no destination. The [namespace study](research_notes/namespace.md) explains which rules come from LISFS and which are TuskDB choices.
 
-```sh
-$ cd /views/
-$ ls -F
-extracted/   incoming/   kind/   outgoing/   property/   system/
-$ ls -F kind/
-Concept/   Entity/   Source/   Summary/
-$ cd kind/Entity/
-$ ls .fields/
-outgoing.develops   outgoing.works_with   property.country   system.access_label
-$ cat .fields/outgoing.develops
-outgoing/develops/
-$ ls -F outgoing/develops/
-lfp-battery/   solid-state-battery/
-$ cd outgoing/develops/solid-state-battery/
-$ ls
-factorial-energy.md   quantumscape.md
-$ cd outgoing/works_with/northwind-energy/
-$ ls
-factorial-energy.md   quantumscape.md
-```
+Read the [analyst’s query for technology pages](#read-the-technology-pages) from left to right. The first two components use Acme’s layout. The others name their fields explicitly.
 
-Both companies work with Northwind, so the last condition keeps both. A reader can go back with `cd ..` to inspect the other partner values. A plain `ls` shows the result files. Use `ls -a` to discover `.fields/`. Further namespace directories are available through explicit lookup only, so recursive walkers reach a finite set of files.
-
-| Relative path | Selection |
+| Path component after `/@c53/entries/` | Effect on the selection |
 | --- | --- |
-| `kind/Entity/` | Entries of the tenant’s Entity kind |
-| `property/country/Canada/` | Entries whose own `country` property is the string `Canada` |
-| `outgoing/develops/solid-state-battery/` | Entries with an outgoing `develops` relation to the battery |
-| `incoming/develops/quantumscape/` | Entries reached by following QuantumScape’s outgoing `develops` relations |
-| `extracted/author/Northwind%20Energy/` | Sources with that author on a representation of their latest revision |
-| `system/cited_source_id/src_9f/system/anchor_status/fuzzy/` | Entries with a fuzzy comparison for a citation of this particular source |
+| `energy/` | Keep entries with domain `energy` |
+| `batteries/` | Keep entries linked to `batteries` by `in_topic` |
+| `works_with=northwind-energy/` | Keep Northwind’s partners in that topic |
+| `develops/` | Return the distinct technologies those partners develop |
 
-Use `property` for application fields. Both `outgoing` and `incoming` take the registered relation name. The direction is relative to each entry in the result. For example, QuantumScape develops the battery, so the outgoing view lists QuantumScape and the incoming view lists the battery. TuskDB defines `system` and checks the stored relationships. For instance, a fuzzy anchor on a different source cannot satisfy the last query. A source awaiting its first comparison on a new revision contributes no match status for that revision. A view lists each matching entry once. Use `provenance` to inspect individual citations.
+An entry with no visible grouping value stays accessible as a file at the current level. With no layout, a listing simply pages members. Use `ls .fields/` to discover fields at the current selection. After `energy/` the domain is fixed, so `domain` drops out of discovery. A relation can still have other targets. For example, after `topic=batteries/` a reader can still add `topic=transport/`. Ordinary recursive walks skip discovery.
 
-**The same query through the API.** At c53, the directory `/@c53/views/kind/Entity/outgoing/develops/solid-state-battery/` and this `view` request return the same two entries.
+Use `..` to retrace the path. Following `develops` in reverse can bring in other developers of the same technologies, including companies outside the original topic.
+
+**The same request through the API.** To request only the technology entries in `develops/`, a client sends these four steps. The [values query](05%20TuskDB%20interface%20specification.md#entry-queries) supplies the conditions and counts in `.fields/develops/`.
 
 ```json
 {
   "at": "c53",
-  "filters": [
-    {"namespace": "kind", "value": "Entity"},
-    {"namespace": "outgoing", "name": "develops", "value": "solid-state-battery"}
+  "steps": [
+    {"filter": {"namespace": "property", "name": "domain", "value": "energy"}},
+    {"filter": {"namespace": "outgoing", "name": "in_topic", "value": "batteries"}},
+    {"filter": {"namespace": "outgoing", "name": "works_with", "value": "northwind-energy"}},
+    {"follow": {"direction": "outgoing", "name": "develops"}}
   ],
   "select": "entries"
 }
 ```
 
-The file adapter constructs this request. The query service binds names and redirects at c53, checks current access to both ends of each relation and compiles the filters into one SQL statement per page. It canonicalizes equivalent filters internally while preserving the directory order the caller chose.
-
-The same engine lists available fields or groups by an unused field. For example, `outgoing/develops/` under the Northwind partner directory yields one partner for `lfp-battery` and two for `solid-state-battery`. Counts describe distinct readable entries and travel as structured metadata. Mounted directories expose the names alone. See [View queries](05%20TuskDB%20interface%20specification.md#view-queries) for the request and [Navigating a view](05%20TuskDB%20interface%20specification.md#navigating-a-view) for the path grammar.
+The file codec expands the ordinary names to the same predicates as `property:domain=energy/outgoing:in_topic=batteries/`. The service binds names and redirects at the snapshot, checks access on every edge and emits one parameterized statement per selection page. It normalizes filters only between hops. See [Entry queries](05%20TuskDB%20interface%20specification.md#entry-queries) and [Entry namespace](05%20TuskDB%20interface%20specification.md#entry-namespace).
 
 **Search folders.** An SFS also answers content queries through paths, because its transducers index the words of each file. TuskDB’s counterpart is `/search/<question>/`, answered by the text index, ranked by BM25, instead of an exact word match:
 
@@ -583,7 +663,7 @@ $ ls "/search/northwind energy density target/"
 $ cat "/search/northwind energy density target/.hits"     # per result: block, score, and the commit indexed
 ```
 
-The numeric prefix is the rank. The rest of the filename uses the entry slug, here `northwind-battery-report` for source `src_9f`. A listing keeps its ranked IDs and versions. If a later lookup finds a different slug at that rank it returns `not_found`. A search folder is read-only, filtered by the reader’s permissions inside the search, limited to the top 20 results, and reports the commit its index reflects. Under `/@<commit>/` it is refused, because the indexes hold only the current state. It is kept apart from `/views/` on purpose: a view is an exact set with counts, a search folder is a ranked guess, and one path never mixes the two. A path carries words, not a vector, so a search folder uses the text index only; similarity over inserted embeddings is the `search` operation with a query vector.
+The numeric prefix is the rank. The rest of the filename uses the entry slug, here `northwind-battery-report` for source `src_9f`. A listing keeps its ranked IDs and versions. If a later lookup finds a different slug at that rank it returns `not_found`. A search folder is read-only, filtered by the reader’s permissions inside the search, limited to the top 20 results, and reports the commit its index reflects. Under `/@<commit>/` it is refused, because the indexes hold only the current state. Entry queries return exact results at a snapshot. Ranked folders keep their index watermarks. A path carries words, not a vector, so a search folder uses the text index only; similarity over inserted embeddings is the `search` operation with a query vector.
 
 ### Idea 2: organize without moving files → content-addressed storage
 
@@ -593,7 +673,7 @@ In S3, bytes are stored once under their hash and never moved. Every name a pers
 | --- | --- |
 | `/entries/northwind-energy.md` | Entry `ent_nw` (metadata rows) + body blob `blobs/sha256/3f/a9…` |
 | `/raw/reports/northwind-battery-2026.pdf` | Source `src_9f`, current revision r2 → blob `blobs/sha256/c3/d4…` |
-| `/views/outgoing/works_with/northwind-energy/` | A query, not stored at all |
+| `/entries/works_with=northwind-energy/` | A selection computed from relations |
 
 So reorganizing never touches S3. Renaming Northwind Energy to Northwind Energy Inc. is one transaction: the slug changes, the old slug becomes an alias, and every link still resolves. In a plain folder on S3 the same rename would copy and delete each S3 object (S3 has no rename) and break every page that linked to the old path.
 
@@ -604,14 +684,14 @@ In an SFS the file system runs a transducer for each file type. TuskDB runs none
 - a **representation** blob, such as the extracted text with page positions;
 - **extracted properties**, stored in the representation’s `extracted` object, such as `extracted.title: NW-BATT-ROADMAP_final_v3`.
 
-Extracted properties are kept apart from properties that writers commit. When a person sets `title: Northwind battery report`, inserting a new representation updates `extracted.title` only. Use `/views/extracted/author/Northwind%20Energy/` for the extracted author or `/views/outgoing/about/northwind-energy/` for the relationship a writer recorded.
+Extracted properties are kept apart from properties that writers commit. When a person sets `title: Northwind battery report`, inserting a new representation updates `extracted.title` only. Use `/entries/extracted:author=Northwind%20Energy/` for the extracted author or `/entries/outgoing:about=northwind-energy/` for the relationship a writer recorded.
 
-### Idea 4: directories computed when opened → views computed at a commit
+### Idea 4: directories computed when opened → queries evaluated at a commit
 
-An SFS directory shows whatever the index holds at that moment. A view uses the session snapshot or the latest applied commit outside a session. A prefix of `/@<commit>/` selects that commit explicitly.
+An SFS directory shows whatever the index holds at that moment. Each entry query uses the session snapshot or the latest applied commit outside a session. A prefix of `/@<commit>/` selects that commit explicitly.
 
 ```
-$ ls /@c43/views/system/cited_source_id/src_9f/        # what cited the report in September
+$ ls /@c43/entries/system:cited_source_id=src_9f/        # what cited the report in September
 northwind-battery-roadmap.md
 ```
 
@@ -626,11 +706,11 @@ One entry’s past is browsable the same way. `/history/northwind-energy/` lists
 | `follow` (default) | To the latest commit, whenever no file is open for writing | People, and agents that want current pages |
 | `pinned` (later) | Only when the client writes to `/.tuskdb/refresh`, or after a conflict | A long task that must read one consistent state |
 
-Each save is one commit by that session, and it carries `entry-at` for the version of the entry the file was last read at. So a save never overwrites a change the writer did not see, even when the session’s base moved on while the file was open in an editor. A conflict fails the close; the editor still holds the text. An editor’s temporary files are kept by the mount and never committed, and a save that changes nothing commits nothing. A change that must land in several entries at once uses the commit API.
+Each changed save is one commit by that session, and it carries `entry-at` for the version of the entry the file was last read at. So a save never overwrites a change the writer did not see, even when the session’s base moved on while the file was open in an editor. A conflict fails the close; the editor still holds the text. An editor’s temporary files are kept by the mount and never committed, and a save that changes nothing commits nothing. A change that must land in several entries at once uses the commit API.
 
 ### Writing through the file system
 
-Writers save files under `/entries/`. All view directories and their member files are read-only. A save of `/entries/<slug>.md` becomes one commit, and the file protocol translates what the file says into updates, so an agent that has only file tools can still write a cited page.
+Writers can edit a live, losslessly rendered member at any depth. Removing a `develops` edge can change a fresh listing without changing the open page. An authorized save still addresses the original ID and version. A writer cannot move a file between query results to change its relationships. Use explicit updates to reclassify entries. See [file saves](05%20TuskDB%20interface%20specification.md#file-saves). An explicit create supplies slug, kind and properties. File creation supports an unfiltered selection or matching kind and property filters. Rename and delete require an unfiltered live selection. Use `commit` for other cases.
 
 ```
 $ cat >> /entries/northwind-battery-roadmap.md
@@ -645,12 +725,12 @@ $                             # on close, one commit: put + cite(b8, src_9f, r2,
 | The body | The file codec removes the paragraph markers and citation markup, computes ranges in the resulting UTF-8 bytes and sends `put(body, blocks)` |
 | A footnote definition `[^x]: <source>/<revision> "<quote>"`, referenced from a block | `cite` for that block, checked like any other; the definition line is not stored |
 | A footnote reference that TuskDB rendered, such as `[^s1]` | Nothing: rendered citations are not stored in the body, so copying or losing one changes nothing. Labels of the form `s1`, `s2` are reserved for them |
-| Frontmatter | Ignored by default. In patch mode, only `properties` can change |
+| Frontmatter | For a new entry, supply kind and properties. For an existing entry, header edits are ignored by default. In patch mode only `properties` can change |
 | A cited block missing from the file | The save lands and the citation is recorded as dropped; removing it for good is an `uncite` through the commit API |
 
 The translation lives in the file protocol, not in the core: the commit engine still never reads meaning out of a body, and a citation asked for in a file passes the same quote check as one sent through MCP. Files can add checked citations but never remove them, for the same reason a file write can never delete a relation.
 
-**The file system does not need a mount.** Many agent sandboxes cannot mount a file system, so the file tree is first a set of paths with a codec, and a mount is one way to reach it. MCP and HTTP serve the same tree through `ls`, `read_file` and `write_file`: the same paths, the same rendered files, and a `write_file` goes through the same codec as a save, footnote citations included. The FUSE mount (NFS on macOS) is built on those calls and adds nothing they lack.
+**The file system does not need a mount.** Many agent sandboxes cannot mount a file system, so the file tree is first a set of paths with a codec, and a mount is one way to reach it. MCP and HTTP serve the same tree through `ls`, `read_file` and `write_file`: the same paths, the same rendered files, and a `write_file` replacement carries the original `read_file` binding through the same codec, footnote citations included. The FUSE mount (NFS on macOS) is built on those calls and adds nothing they lack.
 
 ### What we do not take, and what we add
 
@@ -659,26 +739,26 @@ The translation lives in the file protocol, not in the core: the commit engine s
 | Attributes stored on the files themselves | They are lost on copy, zip, git and S3 upload | All fields live in the metadata layer |
 | Identity by string match | “Northwind” and “cto@northwind.com” never meet | Permanent IDs, aliases and merges |
 | Whole-file answers | Claims need passages | Blocks and anchors |
-| Writable directories by default | `rm` or `mv` in a query folder is ambiguous | Views and search folders are read-only; a file under `/entries/` is writable, and each save is translated into a commit, citations included |
+| Inferring facts from file moves | A path can include computed citation status or several relation hops | Edit existing files by ID. Change classifications explicitly |
 | Content queries by exact word match | “solid state cells” and “solid-state battery” never meet | Search folders ranked by BM25 over tokenized text; matches by meaning through `search` with a query vector |
-| Directories that change between two listings | A long task reads a mix of states | A mount is a session, and each listing is a snapshot at its base; `pinned` mode (later) holds one snapshot for a long task |
-| An index that silently lags | Answers must be reproducible | Views pinned to commits; history kept |
+| Directories that change within one listing | A long task reads a mix of states | A mount is a session, and each listing is a snapshot at its base; `pinned` mode (later) holds one snapshot for a long task |
+| An index that silently lags | Answers must be reproducible | Queries pinned to commits; history kept |
 
-Views answer questions about one set of entries with fixed filters, such as “entities that develop solid-state batteries”. Questions with several unknowns go to graph queries, and questions in open wording go to search, which has a path of its own, `/search/`.
+Use `query` for distinct entries, `graph` for edges and intermediate nodes, and `search` for ranked matches. Only ranked text search uses `/search/`.
 
 ## Permissions
 
-Grants apply to a tenant, to one kind of entry or to one access label, and every derived surface applies one rule: a relation is visible only if both of its ends are visible to the reader. Counts, rendered frontmatter, views, search results and S3 listings are computed per principal.
+Grants apply to a tenant, to one kind of entry or to one access label, and every derived surface applies one rule: a relation is visible only if both of its ends are visible to the reader. Counts, rendered frontmatter, directory children, search results and S3 listings are computed per principal.
 
 ### Identity model
 
 | Record | What it is | Example |
 | --- | --- | --- |
-| Principal | A person or a service | Bo; `ingest-agent` |
+| Principal | A person or a service | Bob; `ingest-agent` |
 | Credential | A key or token scoped down from a principal’s rights | `ingest-agent` may write Summary and Source entries, read everything |
 | Session | One unit of work under one credential | Session `s-17` of `ingest-agent` |
 
-An agent acting for Bo uses a credential scoped from Bo’s rights, so it can never read or write more than Bo.
+An agent acting for Bob uses a credential scoped from Bob’s rights, so it can never read or write more than Bob.
 
 ### Access labels
 
@@ -686,20 +766,20 @@ Every entry, sources included, carries one access label from a small set the ten
 
 - A source gets its label at capture, from the capture call, or the label `default`. An entry gets its label from `put` and changes it with `set-label`.
 - A citation is derived data and follows the both-ends rule: a reader who cannot read the source sees neither the quote nor the source of that citation.
-- Which labels may quote which is the upper layer’s rule to apply: it sees the label of the page and of the source when it cites. TuskDB keeps the two apart for readers, and `/views/system/cited_source_id/<source>/system/access_label/<label>/` lists the pages with one label that cite a source.
+- Which labels may quote which is the upper layer’s rule to apply: it sees the label of the page and of the source when it cites. TuskDB keeps the two apart for readers, and `/entries/system:cited_source_id=<source>/system:access_label=<label>/` lists the pages with one label that cite a source.
 - A read at a past commit, or under `/history/`, is authorized against the entry’s current label, whatever label that version had. So relabelling applies to the whole history of a page: a stricter label closes it and a looser one opens it. Which label a page should carry, and what a relabelling exposes, is the upper layer’s decision; redaction removes old versions that must not follow.
 
 ### The derived-data rule in the example
 
-Bo may read entries labelled `internal` but not `confidential`, and in this example Factorial Energy has been relabelled `confidential`.
+Bob (`bob`) may read entries labelled `internal` but not `confidential`. Suppose Factorial Energy is relabelled `confidential` after `c53`. Even when Bob revisits `c53`, current permissions apply.
 
 | Surface | Without the rule | With the rule |
 | --- | --- | --- |
-| Structured value listing for `/views/outgoing/works_with/northwind-energy/outgoing/develops/` | `solid-state-battery` has count 2 despite only one visible partner | `solid-state-battery` has count 1 and `lfp-battery` is absent |
-| Northwind’s rendered `works_with:` | Lists `factorial-energy` | Lists only `quantumscape` |
+| Condition counts in `/entries/works_with=northwind-energy/.fields/develops/` | `develops=solid-state-battery` counts both partners | `develops=solid-state-battery` counts one partner and `develops=lfp-battery` is absent |
+| Northwind’s `outgoing.works_with` in the file header | Lists both partners | Lists only `quantumscape` |
 | Search top-k | Hidden hits removed after ranking: 2 results instead of 10 | Filtered inside the search: 10 visible results |
 
-A future view cache must distinguish tenant, normalized query and selection, snapshot and effective access. A relabel, grant change, redaction or erasure can invalidate even a historical result. Recheck visibility before reuse.
+A future query cache must distinguish tenant, normalized steps, remaining action budgets, selection options, snapshot and effective access. Cached file listings also depend on the layout and short names. A relabel, grant change, redaction or erasure can invalidate even a historical result. Recheck visibility before reuse.
 
 ## Operations
 
@@ -748,7 +828,7 @@ Each decision below trades simplicity for one of the requirements R1–R5. The t
 | Frontmatter on write | Read-only by default, patch on request | Read-write, where a missing key deletes | Agents rewriting a page would silently delete relations and citations |
 | Merges | A redirect for the merged ID, with its relations, aliases and slug moved in the same commit; undone by revert | Rewriting the links inside page bodies | A wrong merge must be reversible (R3) |
 | Judging meaning | Left to writers; TuskDB emits events and statuses | An LLM inside TuskDB decides contradictions and merges | Keeps TuskDB predictable and auditable; any pipeline can be the judge |
-| Querying | Views, graph queries and similarity search side by side | Only one of them | Views give exact, safe answers; graph queries give expressive ones; search finds starting points from vague questions |
+| Querying | One entry namespace with filters and traversal | Separate browse and query trees | Clients can refine any selection and save the member they opened. Graph reads retain edges and search ranks matches |
 
 **Why now.** Agents now run long sessions that update hundreds of pages. Content-addressed blobs need nothing from storage beyond get, put, delete and list, so the bytes can live in any S3-compatible store while a commodity transactional database provides the commit point. MCP gives agents one way to reach tools.
 
@@ -759,7 +839,9 @@ Each capability exists somewhere already; no single system found combines span-l
 | Work | What it does | What we take | What it lacks for our goals |
 | --- | --- | --- | --- |
 | Karpathy LLM Wiki; [microsoft/llmwiki](https://github.com/microsoft/llmwiki) | Markdown pages (entities, concepts, sources) maintained by an LLM | Page-based knowledge; ingest, query, lint loop | Lock files, append-only updates, one-way links, provenance per page only |
-| Semantic file systems (Gifford 1991) | Transducers extract attributes; virtual directories are queries | A place for what transducers produce; views as path queries | The prototype used file links and had no transactional history |
+| Semantic file systems (Gifford 1991) | Transducers extract attributes; virtual directories are queries | A place for what transducers produce; field and value navigation | The prototype used file links and had no transactional history |
+| [LISFS](https://www.usenix.org/legacy/publications/library/proceedings/usenix03/tech/full_papers/padioleau/padioleau_html/main.html) | Paths express conditions, listings suggest useful refinements | Keep ungrouped members visible and distinguish narrowing values | TuskDB retains shared values for discovery and leaves taxonomies to applications |
+| [Sparklis](https://ceur-ws.org/Vol-1272/paper_39.pdf) | Guided changes of query focus | Follow relations to a new subject | TuskDB exposes bounded steps and snapshot reads |
 | [Plan 9 wikifs](https://plan9.io/magic/man2html/4/wikifs) (Bell Labs) | A wiki served as a 9P file server: pages are numbered and named through a map, every version is kept, writes are whole pages checked against the version the writer started from | Files as a view of a store that is not files; stable numbers with names that resolve to them; optimistic whole-page writes; history browsable as directories | History per page, not per commit; no sources, citations, relations or queries; authors are client-supplied text |
 | Open Knowledge Format (OKF) | Markdown + YAML exchange format with `type`, `sources`, `generated` | A reference for the shape of rendered files; the core does not depend on it | No storage, query or access control by design |
 | Sanity Content Lake | Schema-less store, immutable IDs, transactions with revision checks | Preconditions on revisions; weak and strong references | Not built for sources, anchors or knowledge kinds |
@@ -790,9 +872,10 @@ TuskDB is the trust layer for knowledge that agents write: traceable, consistent
 
 1. **Every cited claim traces to the exact passage in the exact source revision.** Every quote is checked to be in its source when the citation is made, and source changes flag affected blocks automatically. Whether the quote supports the claim stays the writer’s judgment.
 2. **Many writers, one consistent knowledge base.** Atomic multi-entry commits, explicit conflicts, safe retries.
-3. **Identity that survives renames, aliases and merges.** Links, views and citations keep resolving.
+3. **Identity that survives renames, aliases and merges.** Links, queries and citations keep resolving.
 4. **Full history, audit and erasure.** What the knowledge base said at any commit, who changed it, which source it relied on, and deletion that lists everything that cited the source.
-5. **Open and portable.** Files, views, S3 API and MCP; any S3-compatible store; any ingestion pipeline.
+5. **Open and portable.** File and entry queries through HTTP and MCP, a FUSE mount and a choice of ingestion pipeline. The S3 gateway comes later.
+6. **Find and edit connected pages with file commands.** An agent can select partners that develop LFP, follow their links to other technologies and edit a shared page with a version check. At a historical commit the same path shows the earlier relationships, subject to current permissions and redactions.
 
 In the running example, one auditor question is answered by points 1 and 4: block `b7` → commit c50 by `gardener-agent` → anchor A7 (exact, page 4) → raw PDF r2 → the earlier claim at c43, citing r1.
 
@@ -802,7 +885,7 @@ In the running example, one auditor question is answered by points 1 and 4: bloc
 | --- | --- | --- |
 | Enterprise platform teams building a shared company brain | Primary | Safe concurrent writers (2), identity (3) |
 | Regulated organizations: finance, pharma, legal | High-value subsegment | Provenance (1), audit and erasure (4) |
-| Builders of memory, wiki and knowledge-base products | Adoption channel, through an open-source core that runs as one binary with SQLite | Openness (5) and 1–4 as infrastructure they need not build |
+| Builders of memory, wiki and knowledge-base products | Adoption channel, through an open-source core that runs as one binary with SQLite | File-based navigation (6), openness (5) and 1–4 as infrastructure they need not build |
 | Individuals and small teams | Not a target | Markdown in git plus a vector index is simpler and enough |
 
 ### Claims to avoid
@@ -823,9 +906,9 @@ Each concern below is assigned to one side of the boundary with the upper layer.
 
 | Concern | Kind | TuskDB’s part | The upper layer’s part |
 | --- | --- | --- | --- |
-| A cited block’s normalized text changes | Mechanical | Mark the citation stale, emit `citation.stale`, list it under `/views/system/citation_state/stale/` | Decide whether the source still supports the new text; cite again or uncite |
-| A rewrite drops a cited block | Mechanical | Let the commit land; mark the citation dropped, emit `citation.dropped`, list it under `/views/system/citation_state/dropped/` | Restore the block, or uncite |
-| A changed source leaves a citation with only approximate matches | Judgment about the evidence | Save the candidates and scores, list the entry under `/views/system/anchor_status/fuzzy/` and preserve the original citation | Keep the original citation, review the claim, cite a new passage or uncite |
+| A cited block’s normalized text changes | Mechanical | Mark the citation stale, emit `citation.stale`, list it under `/entries/system:citation_state=stale/` | Decide whether the source still supports the new text; cite again or uncite |
+| A rewrite drops a cited block | Mechanical | Let the commit land; mark the citation dropped, emit `citation.dropped`, list it under `/entries/system:citation_state=dropped/` | Restore the block, or uncite |
+| A changed source leaves a citation with only approximate matches | Judgment about the evidence | Save the candidates and scores, list the entry under `/entries/system:anchor_status=fuzzy/` and preserve the original citation | Keep the original citation, review the claim, cite a new passage or uncite |
 | A claim may be outdated or disputed | Application policy | Store, version and query application-defined properties such as `review_status` | Define the possible values, decide when to set them and run any review |
 | A quote supports the claim it is attached to | Judgment | Check that the quote is in the source | Check that it supports the claim |
 | A source is erased and pages were written from it | Judgment: what counts as derived | List every entry and block that cited it; redact the versions an order names | Rewrite the live pages; decide which versions go |
@@ -847,7 +930,8 @@ TuskDB’s side of every area is an interface and a record. The decisions about 
 
 | Area | TuskDB provides | The upper layer or the operator manages |
 | --- | --- | --- |
-| Citations | `cite` and `uncite`; the states current, stale and dropped; anchor statuses with their candidates; the views and events that list them | Whether a quote supports a claim; when to cite again, uncite or restore a block |
+| Citations | `cite` and `uncite`; the states current, stale and dropped; anchor statuses with their candidates; the queries and events that list them | Whether a quote supports a claim; when to cite again, uncite or restore a block |
+| Organization | Group visible entries, refine selections, follow relations, check membership and save by ID | Choose layout fields, decide what belongs under each topic and maintain classifications |
 | Conflicts | Detection, and an exact report of what conflicted | Retrying, merging text, keeping drafts |
 | Identity | Aliases, merge and revert | Deciding that two entries are the same; reviewing merges |
 | Sources | `capture`, revisions that are never overwritten, re-anchoring | What to capture, and when to capture it again |
@@ -867,8 +951,8 @@ TuskDB’s side of every area is an interface and a record. The decisions about 
 | Writing | Commits, sessions, conflict detection, idempotency; put with an optional block map, set-properties, set-label, move, delete, relations, aliases, merge, cite, uncite, put-representation, put-embeddings, revert; `entry-at` and `absent` | put-block and remove-block, if the measured conflict rate on shared pages is high; rejected submissions; `head-at`; split |
 | Citations | `cite` by quote or proposal, normalization, stale and dropped citations, re-anchoring with saved candidates, `upstream_changed` | Several matcher versions side by side; citing a block of another entry, so impact follows page-to-page derivation, if upper layers write pages from pages |
 | Sources | Capture with snapshots; `put-representation` for content the upper layer extracted | Reference-only capture |
-| Reading | read, resolve, structured views with field and value discovery, history, provenance, the change feed, text search, registered embedding spaces and similarity search over inserted embeddings, graph reads to depth 4 as recursive queries | A graph engine, a view cache |
-| File system | The file tree over MCP and HTTP (`ls`, `read_file`, `write_file`) and as a mount; a mount as a session, footnote citations, search folders, `/@<commit>/`, `/history/` | Pinned mounts; one commit over several files; the S3 gateway, read-only first |
+| Reading | read, resolve, entry queries with fields, counts, grouping, up to eight filters and four hops, history, provenance, the change feed, text search, registered embedding spaces and similarity search over inserted embeddings, graph reads to depth 4 as recursive queries | A graph engine, a query cache |
+| File system | The file tree over MCP and HTTP (`ls`, `read_file`, `write_file`) and as a mount; a session per mount, configurable layouts and editing through member paths, footnote citations, search folders, `/@<commit>/`, `/history/` | Pinned mounts; one commit over several files; the S3 gateway, read-only first |
 | Operations | The `backup` operation and restore; garbage collection; one rate limit per tenant | Nothing planned |
 | Protocols | HTTP/JSON generated from the contracts, MCP, the file mount | gRPC between units, the SQL endpoint, the Kafka copy of the feed |
 | Access | Principals, scoped credentials, grants on tenants, kinds and labels, the current label applied to every read | Grants on single entries |
@@ -886,7 +970,7 @@ The most serious risks are silent ones: identity mistakes that later commits bui
 | --- | --- | --- | --- |
 | Identity mistakes are costly to undo | First-class identity; merges are redirects | Merges reviewed by the upper layer before they are committed; revert, with the list of later commits that touched the surviving entry | Unmerging after later commits needs writer judgment |
 | Permissions leak through derived data | Relations, counts and vectors span entries | Both-ends rule; per-principal counts; filtering inside search | Weaker caching; every surface must apply the rule |
-| The metadata layer is the bottleneck and the real dependency | It is the commit point | Smaller commits; system commits batched; read replicas for views; group commit later, only if measurements call for it | Without it, S3 holds only unnamed blobs |
+| The metadata layer is the bottleneck and the real dependency | It is the commit point | Smaller commits; system commits batched; read replicas for queries; group commit later, only if measurements call for it | Without it, S3 holds only unnamed blobs |
 | Read paths disagree right after a commit | Asynchronous projections | `min_commit`; results report their commit | Waiting costs latency |
 | Lineage and anchors are approximate | TuskDB sees text, not meaning | Declared edges through `cite`; anchor statuses with saved candidates | Uses of a source that no one cites are invisible; a fuzzy status only lists candidates, and choosing among them is the writer’s work |
 | Backup and erasure span two stores | Immutable, content-addressed blobs | GC tied to backup retention; erased blobs are retired at once and deleted after the backup retention delay; per-blob keys are optional | By default erased bytes stay in backups until the retention delay passes; with keys turned on, a key table that must be durable yet keep no old copies |
@@ -895,6 +979,6 @@ The most serious risks are silent ones: identity mistakes that later commits bui
 
 ### Open questions
 
-- **Valid time.** Graphiti records when a fact was true in the world, not only when it was written. Should relations carry first-class `valid_from` and `valid_to` that views and history understand?
+- **Valid time.** Graphiti records when a fact was true in the world, not only when it was written. Should relations carry first-class `valid_from` and `valid_to` that queries and history understand?
 - **Graph projection.** Which engine serves multi-hop graph queries, and how far may it lag the commit log?
-- **Per-principal caching.** Is caching by permission class enough, or do views need per-principal materialization?
+- **Per-principal caching.** Is caching by permission class enough, or do queries need per-principal materialization?

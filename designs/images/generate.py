@@ -114,7 +114,7 @@ def msg(f, lanes, a, b, y, label, reply=False, accent=False, side=None):
 # ---------------------------------------------------------------- 01 architecture
 f = Fig("01-architecture", 790, "The metadata layer is the commit point; storage holds content; the rest is rebuilt")
 xs = [42, 364, 686, 1008]
-top = [("File tree and views", "rendered on read", "plain"), ("MCP tools", "search, read, commit", "plain"),
+top = [("Entry namespace", "rendered on read", "plain"), ("MCP tools", "query, read, commit", "plain"),
        ("HTTP API", "sessions, commits", "plain"), ("S3 gateway (later)", "ListObjects, GetObject", "dashed")]
 for x, (t, s, k) in zip(xs, top):
     f.box(x, 98, 292, 100, t, [s], k)
@@ -131,7 +131,7 @@ f.arrow([(178, 440), (178, 518), (1154, 518)], head=False, label="change feed", 
 for x in xs:
     f.arrow([(x + 146, 518), (x + 146, 562)])
 bot = [("Text index", "BM25 on entries and blocks", "plain"), ("Vector index", "inserted embeddings", "plain"),
-       ("Graph engine (later)", "multi-hop queries", "dashed"), ("View cache (later)", "query, snapshot, access", "dashed")]
+       ("Graph engine (later)", "multi-hop queries", "dashed"), ("Query cache (later)", "query, snapshot, access", "dashed")]
 for x, (t, s, k) in zip(xs, bot):
     f.box(x, 566, 292, 100, t, [s], k)
 f.foot(714, ["The metadata layer commits changes. Indexes rebuild from a snapshot and the feed. Dashed boxes come later.",
@@ -139,23 +139,24 @@ f.foot(714, ["The metadata layer commits changes. Indexes rebuild from a snapsho
 f.save()
 
 # ---------------------------------------------------------------- 01 sfs mapping
-f = Fig("01-sfs-mapping", 960, "How TuskDB maps virtual directories to structured views")
-f.text(307, 104, "Semantic file system (Gifford, 1991)", 20, SUB, "bold", "middle")
+f = Fig("01-sfs-mapping", 960, "One entry namespace for browsing and querying")
+f.text(307, 104, "Navigation ideas", 20, SUB, "bold", "middle")
 f.text(1035, 104, "TuskDB", 20, SUB, "bold", "middle")
-rows = [("Transducers", "one per file type, extract attributes", "Inserted representations", "extracted by the upper layer, labelled by producer"),
-        ("Attribute index", "field:value to files, rebuilt from content", "Metadata layer", "authoritative: extracted plus committed"),
-        ("Virtual directories", "the path is the query", "Field and value directories", "/views/outgoing/develops/solid-state-battery/"),
-        ("Symlinks to real files", "files never move", "Entries by permanent ID", "blobs by hash; all paths are virtual"),
-        ("Directories computed when opened", "the index’s current answer", "Views at a snapshot", "one ViewQuery for files, MCP and HTTP")]
+rows = [("SFS field directories", "list every observed value", "Inspect available conditions", ".fields/develops/"),
+        ("LISFS conjunction", "combine conditions on the same entry", "Require both topics", "topic=batteries/topic=transport/"),
+        ("LISFS refinements", "suggest properties that narrow a set", "Keep one of two partners", "develops=lfp-battery/"),
+        ("LISFS directory listings", "group files and show uncovered members", "The application chooses grouping fields", "energy/batteries/ and unclassified files"),
+        ("Relation traversal", "change the subject of the query", "List technology pages", "develops/")]
 y = 128
 for a, b, c, d in rows:
     f.box(42, y, 530, 100, a, [b])
     f.box(770, y, 530, 100, c, [d])
     f.arrow([(572, y + 50), (766, y + 50)])
     y += 128
-f.box(42, y, 530, 100, None, ["no equivalent"], "dashed", tcolor=SUB)
-f.box(770, y, 530, 100, "Added beyond SFS", ["identity, anchors, commits, history"], "accent")
-f.foot(y + 152, ["A field lists values. Selecting a value narrows the entries. Open .fields/ to discover further filters."])
+f.box(42, y, 530, 100, "Any path or structured request", ["one ordered sequence of filters and hops"])
+f.box(770, y, 530, 100, "One snapshot per request", ["open by ID and save against the version read"], "accent")
+f.arrow([(572, y + 50), (766, y + 50)])
+f.foot(y + 152, ["A filter keeps matching entries. A hop follows a relation and returns distinct neighbors."])
 f.save()
 
 # ---------------------------------------------------------------- 02 system context
@@ -191,7 +192,7 @@ f.arrow([(236, 154), (236, 222)], label="writes", lpos=(252, 198))
 f.arrow([(1106, 154), (1106, 222)], label="reads", lpos=(1122, 198))
 f.box(42, 226, 390, 98, "Commit engine", ["capture, sessions, commit"], "accent")
 f.box(502, 226, 340, 98, "Policy", ["in-process library"])
-f.box(912, 226, 388, 98, "Query service", ["views, search, quote lookup"])
+f.box(912, 226, 388, 98, "Query service", ["entry queries, search, quotes"])
 f.arrow([(434, 275), (500, 275)], dash="short", head=False)
 f.arrow([(844, 275), (910, 275)], dash="short", head=False)
 f.box(42, 438, 336, 98, "Metadata DB", ["rows and change feed"])
@@ -335,7 +336,7 @@ cols = [255, 517, 779, 1041]
 for x, t in zip(cols, ("API", "Application", "Domain", "Provider traits")):
     f.text(x + 123, 326, t, 20, INK, "bold", "middle")
 mm = [("Commit engine", 170, [["api"], ["sessions", "pipeline", "capture", "anchors, admin", "maintenance"], ["updates (handlers)", "identity", "citations"], ["MetadataStore", "BlobStore", "CatalogReader", "KeyManager (optional)"]]),
-      ("Query service", 224, [["api"], ["resolve", "snapshot", "render", "views, search", "graph, quotes", "history", "system (sys schema)"], None, ["SnapshotStore", "BlobStore", "ProjectionReader"]]),
+      ("Query service", 224, [["api"], ["resolve", "snapshot", "render", "entries, search", "graph, quotes", "history", "system (sys schema)"], None, ["SnapshotStore", "BlobStore", "ProjectionReader"]]),
       ("Feed publisher", 118, [["api (subscribe, ack,", "cursor)"], ["relay", "cursors"], [], ["OutboxReader", "CursorStore", "FeedSink (backend)"]]),
       ("Re-anchoring\nworker", 114, [[], ["runner"], ["match"], ["core API client"]]),
       ("Projection\nbuilders", 90, [[], ["runner"], [], ["Projection (backend)"]]),
@@ -361,7 +362,7 @@ yb = y - 14
 f.arrow([(640, yb), (640, yb + 28)])
 f.arrow([(902, yb), (902, yb + 28)])
 y = yb + 32
-f.box(42, y, 1258, 92, "Common library: pure, no I/O", ["model, preconditions, anchoring, blocks, view, policy, schema, addressing"], "accent", align="left")
+f.box(42, y, 1258, 92, "Common library: pure, no I/O", ["model, preconditions, anchoring, blocks, query, policy, schema, addressing"], "accent", align="left")
 f.box(42, y + 106, 1258, 70, None, ["Contracts include the public API, private RPCs, feed events and SQL schemas."], "muted", lsize=21)
 f.box(42, y + 190, 1258, 92, "Providers and backends: implement provider traits", ["SQLite, PostgreSQL, local files or S3, Kafka copy of the feed, projection engines, keys, identity"], align="left")
 cy, ch = ys["Commit engine"]

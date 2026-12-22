@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="294" viewBox="0 0 900 294"
+     role="img" aria-labelledby="title description">
+  <title id="title">Which battery technologies do Northwind’s partners develop?</title>
+  <desc id="description">
+    In the example wiki at c53, Factorial Energy develops LFP and solid-state batteries.
+    QuantumScape develops solid-state batteries. Selecting LFP leaves one partner.
+    Selecting solid-state keeps both. Following the three links yields two technology pages.
+  </desc>
+  <style>
+    text { font: 18px Arial, sans-serif; fill: #45586f; text-anchor: middle }
+    .heading { font-weight: bold; font-size: 21px; fill: #142c44 }
+    .partner { font-weight: bold; font-size: 22px; fill: #2856a3 }
+    .technology { font-weight: bold; font-size: 22px; fill: #00695c }
+    .relation { font: 18px monospace }
+  </style>
+  <rect width="900" height="294" rx="16" fill="#f6f8fb"/>
+  <text class="heading" x="153" y="44">Northwind’s partners</text>
+  <text class="relation" x="363" y="44">develops</text>
+  <text class="heading" x="574" y="44">Technology</text>
+  <text class="heading" x="795" y="44">Matches</text>
+  <path d="M28 65H872" stroke="#d6dee7"/>
+  <g fill="#e4edfc">
+    <rect x="28" y="92" width="250" height="66" rx="10"/>
+    <rect x="28" y="198" width="250" height="66" rx="10"/>
+  </g>
+  <text class="partner" x="153" y="133">Factorial Energy</text>
+  <text class="partner" x="153" y="239">QuantumScape</text>
+  <g stroke="#506782" stroke-width="2.5" fill="none" stroke-linejoin="round">
+    <path d="M278 113H441m-11 -8 11 8 -11 8"/>
+    <path d="M278 137C354 137 361 219 441 219m-11 -8 11 8 -11 8"/>
+    <path d="M278 243H441m-11 -8 11 8 -11 8"/>
+  </g>
+  <g fill="#d9f1ec">
+    <rect x="450" y="92" width="248" height="66" rx="10"/>
+    <rect x="450" y="198" width="248" height="66" rx="10"/>
+  </g>
+  <text class="technology" x="574" y="133">LFP batteries</text>
+  <text class="technology" x="574" y="239">Solid-state batteries</text>
+  <text class="heading" x="795" y="121">1 of 2</text>
+  <text x="795" y="147">Narrows the list</text>
+  <text class="heading" x="795" y="227">2 of 2</text>
+  <text x="795" y="253">Keeps both</text>
+</svg>

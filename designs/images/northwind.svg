@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="392" viewBox="0 0 900 392"
+     role="img" aria-labelledby="title description">
+  <title id="title">How the Northwind wiki tracks a revised battery target</title>
+  <desc id="description">
+    At c43, wiki block b7 cites page 4 of report r1. At c49, TuskDB flags b7 because
+    the quote has changed in r2. The wiki still says 450 Wh/kg by 2028. At c50, an
+    agent updates the target to 500 Wh/kg by 2029 and cites page 4 of r2.
+  </desc>
+  <style>
+    text { font: 18px Arial, sans-serif; fill: #45586f; text-anchor: middle }
+    .heading { font-size: 21px; font-weight: bold; fill: #142c44 }
+    .commit { font: bold 18px monospace }
+    .target { font-size: 23px; fill: #142c44 }
+    .old { font-weight: bold; fill: #2856a3 }
+    .new { font-weight: bold; fill: #00695c }
+    .alert { font-weight: bold; fill: #914100 }
+  </style>
+  <rect width="900" height="392" rx="16" fill="#f6f8fb"/>
+  <text class="heading" x="84" y="45">Commit</text>
+  <text class="heading" x="296" y="45">Northwind report</text>
+  <text class="heading" x="746" y="45">Wiki block b7</text>
+  <path d="M28 66H872" stroke="#d6dee7"/>
+  <rect x="16" y="177" width="868" height="98" rx="10" fill="#fff1d8"/>
+  <path d="M36 121V331" stroke="#9eafc2" stroke-width="2"/>
+  <g fill="#304962">
+    <circle cx="36" cy="121" r="6"/>
+    <circle cx="36" cy="226" r="6" fill="#b85209"/>
+    <circle cx="36" cy="331" r="6"/>
+  </g>
+
+  <g transform="translate(0 121)">
+    <text class="commit" x="84" y="6">c43</text>
+    <text class="old" x="296" y="-12">September · r1</text>
+    <text class="target" x="296" y="21"><tspan class="old">450</tspan> Wh/kg by 2028</text>
+    <text x="521" y="-9">Cites page 4</text>
+    <path d="M600 9H442m10 -8l-10 8 10 8" fill="none" stroke="#2856a3" stroke-width="2.5"/>
+    <text class="old" x="746" y="-12">Agent writes b7</text>
+    <text class="target" x="746" y="21"><tspan class="old">450</tspan> Wh/kg by 2028</text>
+  </g>
+  <g transform="translate(0 226)">
+    <text class="commit alert" x="84" y="6">c49</text>
+    <text class="new" x="296" y="-12">November · r2</text>
+    <text class="target" x="296" y="21"><tspan class="new">500</tspan> Wh/kg by 2029</text>
+    <text class="alert" x="521" y="-9">TuskDB flags b7</text>
+    <g fill="none" stroke="#b85209" stroke-width="2.5">
+      <path d="M442 9H600" stroke-dasharray="6 5"/>
+      <path d="M590 1l10 8 -10 8"/>
+    </g>
+    <text class="old" x="746" y="-12">Still cites r1</text>
+    <text class="target" x="746" y="21"><tspan class="old">450</tspan> Wh/kg by 2028</text>
+  </g>
+  <g transform="translate(0 331)">
+    <text class="commit" x="84" y="6">c50</text>
+    <text class="new" x="296" y="-12">November · r2</text>
+    <text class="target" x="296" y="21"><tspan class="new">500</tspan> Wh/kg by 2029</text>
+    <text x="521" y="-9">Cites page 4</text>
+    <path d="M600 9H442m10 -8l-10 8 10 8" fill="none" stroke="#00695c" stroke-width="2.5"/>
+    <text class="new" x="746" y="-12">Agent updates b7</text>
+    <text class="target" x="746" y="21"><tspan class="new">500</tspan> Wh/kg by 2029</text>
+  </g>
+</svg>

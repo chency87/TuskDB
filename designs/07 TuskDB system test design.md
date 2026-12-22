@@ -1,6 +1,6 @@
 # TuskDB: system test design
 
-Dec 21, 2026 · @Boss · Version 4.1, draft
+Dec 22, 2026 · @Boss · Version 5.0, draft
 
 **Scope.** This document covers the full design. Version 1 is released on the invariant checkers, the property tests and the workflow scenarios in simulation and on the single binary; the TLA+ models, the Jepsen runs and the staging environment belong to the distributed deployment (design overview, Version 1 and later). Steps and cases marked (later) are not part of the version 1 gate.
 
@@ -12,7 +12,7 @@ TuskDB is correct when every requirement (R1–R5) and every invariant (I1–I9)
 | --- | --- |
 | Document | TuskDB: system test design |
 | Standard | ISO/IEC/IEEE 29119-3, test documentation (test plan, test design and test case content) |
-| Version | 4.1, draft |
+| Version | 5.0, draft |
 | Companion documents | [Design overview](01%20TuskDB%20design%20overview.md) (R1–R5), [System architecture](02%20TuskDB%20system%20architecture.md) (I1–I9, verification methods), [Components and modules](03%20TuskDB%20components%20and%20modules.md) (test seams, conformance suites), [Data design](04%20TuskDB%20data%20design%20IEEE%201016.md) (tables, constraints, lifecycles) |
 
 A change to any requirement, invariant, table or contract in a companion document adds or changes a test here in the same review; section 10 lists which test covers what.
@@ -23,7 +23,7 @@ A system test passes only when its expected result holds and all nine invariant 
 
 | Level | What it proves | Runs against | Main tools |
 | --- | --- | --- | --- |
-| L1 Unit and property | Pure logic gives the same answer everywhere: anchoring, preconditions, view queries, path encoding, policy | common-\* crates | Property-based tests |
+| L1 Unit and property | Pure logic gives the same answer everywhere: anchoring, preconditions, entry queries, path encoding, policy | common-\* crates | Property-based tests |
 | L2 Component and conformance | Each service is right with in-memory providers; each backend meets its trait | One service; one backend | Conformance suites, anchoring corpus |
 | L3 Contract | Core API, feed events and published SQL schemas stay compatible | contracts/ | Protocol Buffers breaking-change check, SQL schema diff |
 | L4 System workflow | Each end-to-end workflow (section 3) gives its expected result and keeps I1–I9 | Whole data plane, in simulation, on the single binary and on staging | Workflow scenarios (section 6), invariant checkers |
@@ -56,7 +56,7 @@ Read the figure top down: the test driver acts as the upper layer, writes go thr
 | W3 Concurrent writers | Sessions race on the same entries; conflicts roll back; retries are idempotent | Commit engine, metadata DB |
 | W4 Source update and impact | A new revision re-anchors citations and flags blocks whose anchors no longer match exactly | Re-anchoring worker, feed, commit engine |
 | W5 Identity | Aliases, merge as redirect, revert, cycle and strong-relation rules | Commit engine |
-| W6 Read paths agree | Files, views, search and history give one consistent, permission-filtered answer, and saves through the file tree commit like any write | Query service, policy, projections, file adapters, commit engine |
+| W6 Read paths agree | File paths and entry queries agree at one snapshot. History uses the requested commit and search reports index progress. All enforce current access. File saves use the commit engine | Query service, policy, projections, file adapters, commit engine |
 | W7 Change feed consumers | Consumers subscribe, resume, fall behind and resynchronize, before and after the Kafka copy is added | Feed publisher, outbox, Kafka copy |
 | W8 Erasure, collection and restore | Erasing sources, collecting garbage blobs, restoring a backup | Commit engine, storage, projections; keys where turned on |
 
@@ -83,15 +83,17 @@ The harness has five parts, all outside TuskDB and all using client-rs, as an up
 
 | Kind of data | Fixture | Why it is there |
 | --- | --- | --- |
-| Kind schemas | Entity v1 (property country), Concept v1, Summary v1 and Source v1, mode enforce | Schema validation and kind-version tests |
-| Relation types | works\_with (symmetric), develops (weak); about (strong); mentions (weak) | Strong-relation and view tests |
+| Kind schemas | Entity v1 (properties country and domain), Concept v1 (property domain), Summary v1 (including optional text property `develops`) and Source v1, mode enforce | Schema validation and kind-version tests |
+| Relation types | works\_with (symmetric), develops (weak); about (strong); mentions and in_topic (weak) | Strong-relation and namespace tests |
 | Principals | extractor-agent (may read sources and write representations, nothing else), embedder-agent (may read entries and write embeddings), ingest-agent, gardener-agent, alice (person), bob (no grant on the access label confidential), the process:\* system principals | Authorship, delegation and permission tests |
 | Source src\_9f | northwind-battery-2026.pdf; r1 page 4 reads “target 450 Wh/kg cells by 2028”; r2 page 4 reads “target 500 Wh/kg cells by 2029” | Citation, re-anchoring and erasure tests |
 | Source src\_b7 | Same bytes as src\_9f r1, captured from a different origin | Shared-blob erasure test |
 | Representations | The text and layout of each revision as pre-extracted fixtures, inserted by extractor-agent | TuskDB extracts nothing, so the tests supply the text |
 | Embedding space | test-space: 8 dimensions, cosine; the vectors are fixtures inserted by embedder-agent | TuskDB computes no embedding, so the tests supply the vectors |
-| Entries | northwind-energy (ent\_nw), northwind-bank (ent\_nb), solid-state-battery and lfp-battery (Concept), factorial-energy and quantumscape (Entity with country values), plus one entry labelled confidential | Identity, views and permission tests |
-| Relations | factorial-energy and quantumscape works\_with northwind-energy; both develop solid-state-battery; factorial-energy develops lfp-battery | View and graph tests |
+| Entries | northwind-energy (ent\_nw), northwind-bank (ent\_nb), solid-state-battery and lfp-battery (Concept), factorial-energy and quantumscape (Entity with country values), plus one entry labelled confidential | Identity, entry queries and permission tests |
+| Relations | factorial-energy and quantumscape works\_with northwind-energy; both develop solid-state-battery; factorial-energy develops lfp-battery | Entry query and graph tests |
+| Short field names | Pin the [Acme file options](05%20TuskDB%20interface%20specification.md#entry-namespace) including `domain`, `topic`, `works_with`, `develops` and `developed_by` | Same bindings for every reader |
+| Namespace layout | `property.domain` then `outgoing.in_topic`. Give Northwind Energy, both partners, both technologies and the concepts `batteries` and `transport` domain `energy`. Link both partners and technologies to `batteries` with `in_topic`. Link QuantumScape also to `transport`. Leave `notes` (Summary) unclassified and give it the scalar `properties.develops` = `lfp-battery` | Mixed kinds, repeated membership, fallback files and field discovery |
 | Access labels | default, internal and confidential | Permission tests |
 
 Schemas, relation types, principals, labels, the embedding space, entries, relations and src\_b7 are loaded at commits c1–c40, so the scenarios in section 6 start at c40, as in the design overview’s running example. The src\_9f files, their pre-extracted text and the vectors are fixture files that the scenarios capture and insert.
@@ -181,7 +183,7 @@ Checkers: I1, I2, I7.
 | 1 | ingest-agent: open\_session() | Session s-17, base c42 |
 | 2 | lookup\_quote(src\_9f, r1, “target 450 Wh/kg cells by 2028”) | A proposal naming `src_9f`, r1, `rep_42` and the quote’s selectors on page 4 |
 | 3 | put\_blob(body); commit: put northwind-battery-roadmap (Summary) with `b7` at `[0, 42)`, about → northwind-energy, cite b7 with the proposal | c43; one entry version from\_seq 43; anchor A1 exact on r1; derivation edge (roadmap, b7, A1); outbox seq 43 |
-| 4 | Read the entry via the core API, /entries/northwind-battery-roadmap.md and /views/outgoing/about/northwind-energy/ with min\_commit c43 | The core read returns the sentence and map. The file shows `^b7` with its citation; the view lists the roadmap |
+| 4 | Read the entry via the core API, /entries/northwind-battery-roadmap.md and /entries/outgoing:about=northwind-energy/ with min\_commit c43 | The core read returns the sentence and map. The file shows `^b7` with its citation; the directory lists the roadmap |
 
 Run each variation on a separate copy of the fixture. Start rejected creations at c42 and edits at c43. The stored sentence is `Northwind targets 450 Wh/kg cells by 2028.` with no marker or trailing newline.
 
@@ -194,8 +196,8 @@ Run each variation on a separate copy of the fixture. Start rejected creations a
 - Retry the original request with the same key but a different map. Expect `idempotency_mismatch`. With a fresh key and current base, changing the range alone writes a new version and emits `entry.updated`. A range that selects different normalized text makes the citation stale.
 - Keep the normalized text equal while changing the amount of whitespace. Offsets follow the new bytes and the citation stays current.
 - Properties break the Summary schema in enforce mode: 422 schema\_violation naming the field.
-- A later put changes the normalized text of `b7` and keeps the ID: the commit lands, the edge to A1 is stale, and a citation.stale event names the block; /views/system/citation_state/stale/ lists the roadmap; citing A1 for b7 again makes the edge current and empties that view.
-- Omit `blocks` or send `[]` on a full put with the same blob. The citation becomes dropped, emits `citation.dropped` and appears in `/views/system/citation_state/dropped/`. Restore the ID with the original hash for `citation.current`, or with different text for `citation.stale`. Separately, uncite the dropped edge while the map is empty. Whole-entry search and embeddings continue to work.
+- A later put changes the normalized text of `b7` and keeps the ID: the commit lands, the edge to A1 is stale, and a citation.stale event names the block; /entries/system:citation_state=stale/ lists the roadmap; citing A1 for b7 again makes the edge current and empties that selection.
+- Omit `blocks` or send `[]` on a full put with the same blob. The citation becomes dropped, emits `citation.dropped` and appears in `/entries/system:citation_state=dropped/`. Restore the ID with the original hash for `citation.current`, or with different text for `citation.stale`. Separately, uncite the dropped edge while the map is empty. Whole-entry search and embeddings continue to work.
 - The quote differs from the representation only by a ligature, a line-end hyphen or white space: found, anchor exact.
 - A cite with source, revision and quote instead of a proposal, and a put with its body inline: one commit, the same rows as the two-step form.
 - An entry labelled internal cites a source labelled confidential: the commit lands; bob, who may not read the source, sees the paragraph without its citation.
@@ -232,8 +234,8 @@ Checkers: I2, I3 (Elle and the write-conflict query), I4 and a check that every 
 | 1 | capture new bytes c3d4 at the same origin | c47: revision r2 of src\_9f; r1 unchanged |
 | 2 | extractor-agent inserts the representation of c3d4, labelled pdf-text@3 | c48: representation of c3d4 |
 | 3 | Re-anchoring checks A1 against r2 | c49: anchor status (A1, r2, fuzzy, matcher version recorded), with the candidate passage on page 4 saved with its score and A1 itself still on r1; events anchor.status\_changed and upstream\_changed(northwind-battery-roadmap b7) |
-| 4 | Before the gardener acts, read the roadmap and its provenance at c49. List `/@c49/views/system/cited_source_id/src_9f/system/anchor_status/fuzzy/` | The roadmap appears once. Its c43 body, block map and properties are unchanged. The citation to A1 on r1 remains `current`. The c49 feed item contains no `entry.updated`, `citation.stale` or `citation.dropped` for the roadmap. |
-| 5 | gardener-agent, subscribed to upstream\_changed, puts the sentence “Northwind targets 500 Wh/kg cells by 2029.” with `b7` at `[0, 42)`, cites r2 and uncites A1 | c50; anchor A7 exact on r2; the edge to A1 is closed, so /views/system/citation_state/stale/ does not list the roadmap |
+| 4 | Before the gardener acts, read the roadmap and its provenance at c49. List `/@c49/entries/system:cited_source_id=src_9f/system:anchor_status=fuzzy/` | The roadmap appears once. Its c43 body, block map and properties are unchanged. The citation to A1 on r1 remains `current`. The c49 feed item contains no `entry.updated`, `citation.stale` or `citation.dropped` for the roadmap. |
+| 5 | gardener-agent, subscribed to upstream\_changed, puts the sentence “Northwind targets 500 Wh/kg cells by 2029.” with `b7` at `[0, 42)`, cites r2 and uncites A1 | c50; anchor A7 exact on r2; the edge to A1 is closed, so /entries/system:citation_state=stale/ does not list the roadmap |
 | 6 | Read /@c43/entries/northwind-battery-roadmap.md | The text and citation exactly as committed at c43 |
 
 On a separate copy at c46, capture a revision that changes the surrounding text but keeps A1’s quote intact. Insert its representation and let re-anchoring finish. Expect `source.revised`, an exact match and no `upstream_changed` for `b7`. With no application write, the roadmap and its citation stay unchanged.
@@ -265,44 +267,57 @@ Checkers: I5, I6.
 
 | Step | Call | Expected |
 | --- | --- | --- |
-| 1 | At c53 list `/views/outgoing/works_with/northwind-energy/outgoing/develops/` through FUSE, MCP and HTTP. Compare with structured `view` and `explain`. Later compare the S3 gateway and equivalent PostgreSQL query | All list `lfp-battery/` and `solid-state-battery/`. Structured counts are 1 and 2. Each page uses one compiled statement. Mounted names contain no counts |
-| 2 | /@c43/entries/northwind-battery-roadmap.md after c53 | Byte-identical to the file read at c43 |
-| 3 | Commit c54, then search(“solid state cells”, min\_commit c54) | The answer reports a commit ≥ c54; it waits for the projection, up to the deadline |
-| 4 | bob lists `/views/kind/Entity/` and requests the corresponding structured view. Later, repeat in SQL | Neither the confidential entry nor any count or relation that includes it appears |
-| 5 | ls /history/northwind-energy/ after c54, through FUSE (later also the S3 gateway) | Exactly the commits whose versioned rows changed the entry, in seq order, including those made under a merged-in name; each file byte-identical to the entry read at that commit |
+| 1 | At c53 list `/entries/energy/batteries/works_with=northwind-energy/develops/` through FUSE, MCP and HTTP. Compare with structured `query` and `explain`. Later compare the S3 gateway and equivalent PostgreSQL query | The two files `lfp-battery.md` and `solid-state-battery.md` agree with the structured follow result. The corresponding `.fields/develops/` listing in the partner directory reports condition counts 1 and 2. Only LFP narrows the result. Each page uses one compiled statement. Mounted names contain no counts |
+| 2 | /@c43/entries/northwind-battery-roadmap.md after c53 | With unchanged visibility, byte-identical to the file read at c43 |
+| 3 | At c54 remove only QuantumScape’s `develops` link to solid-state. Run `search` for “solid state cells” with `min_commit` c54 | The search waits for its indexes up to the deadline and reports `indexed_through` at least c54 on success |
+| 4 | bob lists `/entries/kind=Entity/` and requests the corresponding structured entry query. Later, repeat in SQL | Neither the confidential entry nor any count or relation that includes it appears |
+| 5 | Compare `/history/northwind-energy/` with `history` at c52 and after c54 through FUSE (later also the S3 gateway) | At c52 include earlier bank commits. After the revert the bank has separate history. The API returns newest first. Compare filenames by commit, independent of shell sort order. Each visible file matches its historical rendering under current access, erasure and redaction rules |
 | 6 | ls “/search/solid state cells/” through FUSE, and search with the same text through MCP | The same entries in the same order, named by rank; bob’s listing holds nothing he may not read; the folder is read-only, and refused under /@c43/ |
 | 7 | Through a mount, append a paragraph ending ^b8 with a footnote definition that quotes page 4 of src\_9f r2, and save | One commit by the mount’s session with put and cite; the anchor is exact; the map includes `b8` and the stored body contains neither the marker nor the citation markup; the file read back shows the citation as a rendered footnote. A definition whose quote is not in r2 fails the close with quote\_not\_found and writes nothing. Saving the file without the cited ^b8 paragraph lands and records the citation as dropped |
-| 8 | (Later) A pinned mount lists /views/kind/Entity/ before and after another session commits a new entity, then writes to /.tuskdb/refresh | The two listings are identical; after the refresh the new entity appears. A follow mount shows it at the next listing |
+| 8 | (Later) A pinned mount lists /entries/kind=Entity/ before and after another session commits a new entity, then writes to /.tuskdb/refresh | The two listings are identical; after the refresh the new entity appears. A follow mount shows it at the next listing |
 | 9 | Through a mount, read northwind-energy.md; another session commits a change to it; list a directory, so the mount’s session moves on; then save the file | The close fails with a conflict that names the other commit: the save carried entry-at on the version that was read |
 | 10 | Save an entry from an editor that writes a temporary file and renames it over the original, and from one that writes the file twice | One commit with put in each case; no new entry, no move, no empty commit |
 | 11 | Steps 6, 7 and 9 again through MCP and HTTP ls, read\_file and write\_file, with no mount | The same results |
 | 12 | embedder-agent commits put-embeddings for the blocks of the roadmap in test-space; search with a query vector in that space | The nearest blocks in order of distance, filtered by the reader’s grants inside the search; a vector of the wrong dimension is refused |
-| 13 | A put changes the normalized text of `b7` | The old vector of b7 is no longer returned by search, and /views/system/missing_embedding/test-space/ lists the roadmap until a new vector is inserted |
+| 13 | A put changes the normalized text of `b7` | The old vector of b7 is no longer returned by search, and /entries/system:missing_embedding=test-space/ lists the roadmap until a new vector is inserted |
 | 14 | Start again after step 12. Save the file unchanged, then remove only the `^b7` marker and save again | First save makes no commit. The second changes the map and drops that ID’s citations even if the body blob is identical. Its block vector is no longer served. |
 | 15 | Store a range inside a sentence via the core API and attempt to edit through each file interface | The file is read-only. A write returns `read_only` without changing the map. Direct calls preserve and can edit the range. |
 | 16 | Write the same two paragraphs via a direct map and via Markdown markers in separate fixtures | Body bytes, map, computed hashes and citation targets agree. Include multibyte text, front matter and rendered footnotes. |
 
 Steps 7 to 16 run on a copy of the tenant taken at c54, so W7 and W8 continue from c54.
 
-**W6 view cases.** Run each case on a fresh copy at c53. Compare the file codec and the [structured contract](05%20TuskDB%20interface%20specification.md#view-queries) against expected IDs and counts computed from the fixture. Exercise the mount and the MCP and HTTP file calls.
+**W6 namespace cases.** Run each case on a fresh copy at c53. Compare the file codec and the [structured contract](05%20TuskDB%20interface%20specification.md#entry-queries) against expected IDs and counts computed from the fixture. Exercise the mount and the MCP and HTTP file calls.
 
 | Case | Action and expected result |
 | --- | --- |
-| Walk the tree | List `/views/` and `kind/`. Enter `Entity/`. Read `.fields/outgoing.develops`, follow `outgoing/develops/` and enter each returned name unchanged. The LFP directory lists only Factorial, the solid-state directory both partners. `..` returns to the field directory. A plain `ls` shows only entry files. `ls -a` also shows `.fields/`. Recursive enumeration terminates |
-| Open a member | Under the LFP directory, Factorial’s bytes match `/@c53/entries/factorial-energy.md`. Guessing `quantumscape.md` there gives `not_found` even for a reader of that entry. Save, move, link and delete fail with `read_only` |
-| Direction and binding | `/views/incoming/develops/quantumscape/` lists only `solid-state-battery.md`. Equivalent orders of filters and the alias `Northwind` bind to the same result as the corresponding slug at c53. At c43 that alias has yet to be added. For either order, `..` follows the path as entered |
+| Layout and coverage | Compare `/entries/energy/batteries/` with `/entries/property:domain=energy/outgoing:in_topic=batteries/` and the same filters reordered. Each lists Factorial, QuantumScape and the two technology files. Verify `batteries.md` beside `batteries/`, the same QuantumScape ID under transport and `notes.md` at the root. Empty layout lists all members. Hiding the batteries concept removes both its page and the topic name from the energy listing. Members without any visible grouping value remain files |
+| Walk the tree | From the battery topic, enter `works_with=northwind-energy/`. List `.fields/develops/`. Try `develops=lfp-battery/` and `develops/` separately. LFP lists only Factorial (count 1, `narrows: true`). Solid-state lists both partners (count 2, `narrows: false`). Open `develops/lfp-battery.md` and verify its concept ID. `develops/developed_by=quantumscape/` lists only `solid-state-battery.md`. `..` returns via the entered path. Recursive enumeration terminates even with cycles |
+| Correct a relation | Replay the [partner walkthrough](01%20TuskDB%20design%20overview.md#change-one-relationship). Apply the c54 correction from step 3. The solid-state filter now selects only Factorial (count 1, `narrows: true`). Both partners and both followed technologies remain visible. The same filter at c53 still selects both partners |
+| Preserve scope | Add a Northwind partner outside the topic with a third technology. Global traversal finds it. Topic traversal excludes it. Filtering Entity before following develops returns technologies, filtering Entity after that hop returns none in this fixture. Reuse the same relation after a hop. A reverse hop may expand the set |
+| Open a member | Under the LFP result, Factorial’s bytes match `/@c53/entries/factorial-energy.md` at c53. Opening QuantumScape there gives `not_found` even to a reader of the entry. The historical path refuses writes |
+| Replace via two paths | Open QuantumScape under both topics. Replace through one path with a temporary rename. Expect one version and intact block IDs. Saving the other draft conflicts. Repeat via `read_file` and `write_file`. Missing or mismatched binding gives `invalid_update` |
+| Membership changes | Remove the develops relation after opening a company through that filter. A fresh lookup fails there. An authorized edit on the unchanged original ID still succeeds and leaves the edge absent. Repeat with revocation, deletion, redirect and slug reuse. No save reaches a new owner. Patch a grouping property and verify the new listing |
+| Explicit intent | Create with matching supplied kind and properties in a property group. An inconsistent description gives `invalid_update`. Creation requiring a relation or hop, filtered delete or move, links and edits to descriptors give `read_only`. Verify explicit rename and delete by ID in the unfiltered selection. No path alone asserts a fact |
+| Gateway (later) | Check prefix pagination with the same layout and snapshot, then change access. Refuse stale ETags after a changed rendering or slug reuse. A successful conditional replacement changes only the original ID |
+| Direction and binding | `/entries/incoming:develops=quantumscape/` lists only `solid-state-battery.md`. Equivalent orders of filters and the alias `Northwind` bind to the same result as the corresponding slug at c53. At c43 that alias has yet to be added. For either order, `..` follows the path as entered |
+| Short names | At the root, `develops=lfp-battery/` selects Factorial. `property:develops=lfp-battery/` selects only `notes.md`. Hiding all targets never switches `develops` to the property. A group named `develops` lists as `%64evelops/`. A relation target named `topic` gives the condition `develops=topic` and the file `develops/topic.md`. A scalar value matching a slug creates no link. Reject duplicate mappings and a changed continuation map |
+| Discovery scope | At `works_with=northwind-energy/`, `.fields/domain/` lists only `domain=energy` (count 2, `narrows: false`). After adding that condition, omit `domain`. Keep `works_with` eligible. After `develops/`, offer `domain` on the technologies again. Ordinary listings omit `.fields` and recursive discovery stops at descriptor files |
+| Conjunction | Both orders of `topic=batteries/topic=transport/` list only QuantumScape. The first condition alone lists all four battery members without regrouping by domain. Repeat an identical condition and verify unchanged membership. Hide one topic and expect no intersection. Test aliases binding to one target before deduplication |
+| Traversal boundary | `develops=lfp-battery/develops/` returns both technologies. Swapping the two steps tests the technologies for LFP development and returns none. `domain/` cannot traverse a scalar. Reject `develops/lfp-battery/` as an unbound positional value after traversal |
+| Relation paging | With page size one, enumerate the traversal descriptor then both conditions without gaps. Compare each action to a typed query. Exhaust hops or filters separately and check remaining actions. After both, omit the field. A guessed unrelated or hidden target file gives `not_found` |
+| Many parents | Register `parent_of` and link 100 parent entities to one child entity. Read through every parent and the direct path. Verify one child ID, one history, count 100 and one target before paging. Save once and verify one new child version across paths. Remove one link, then hide another parent. Check the two paths separately, surviving paths, historical visibility and distinct export. Remove every remaining parent link and verify direct access to the same child. No membership change copies or deletes the child |
 | Field isolation | Give a property and a relation the same name, and add a property called `access_label`. Check `property`, `outgoing` and `system` independently. Reverse the endpoints of `works_with` in a second insert and verify it cannot duplicate the symmetric edge. Check that both traversal directions still find it. Two extracted conditions matching different representations of one revision yield no entry |
-| Citation scope | Give one page an exact citation of A and a fuzzy comparison for B. `/views/system/cited_source_id/src_9f/system/anchor_status/fuzzy/` (A is `src_9f`) excludes it. Add two fuzzy citations of A and count the page once. Capture a newer revision of A. While unchecked and then when exact, the earlier fuzzy comparisons no longer qualify. A historical query before capture still finds them |
-| Visibility | Relabel Factorial confidential. For bob, the solid-state count becomes 1 and LFP disappears, including in historical listings. Check field discovery, direct opens, alias resolution, counts and `explain` for disclosures. Unknown and unreadable relation targets both give empty listings |
-| Paging | With page size 1, add a new matching entry between pages. The original listing stays fixed and the next listing sees the change. Changing filters, restoring, revoking a relevant grant, relabelling or redacting an entry invalidates the old cursor. Recheck after warming a cache when available |
-| File namespaces | Round-trip properties named `kind`, `outgoing`, `about` and `citations` alongside an `about` relation. Patch `properties.about` and verify the relation survives. Reject duplicate YAML keys and edits to the computed relation list. Test field names containing dots, slashes, `.fields` and `system`. A property named `.fields` must be listed as `%2Efields`, separate from the discovery directory. Case and Unicode variants must stay distinct or fail explicitly on an incompatible mount |
+| Citation scope | Give one page an exact citation of A and a fuzzy comparison for B. `/entries/system:cited_source_id=src_9f/system:anchor_status=fuzzy/` (A is `src_9f`) excludes it. Add two fuzzy citations of A and count the page once. Capture a newer revision of A. While unchecked and then when exact, the earlier fuzzy comparisons no longer qualify. A historical query before capture still finds them |
+| Visibility | Relabel Factorial confidential. For bob, the solid-state count becomes 1 and LFP disappears from the partner value listing, including in historical listings. Check field discovery, direct opens, alias resolution, counts and `explain` for disclosures. Unknown and unreadable relation targets both give empty listings |
+| Paging | With page size 1, add a new matching entry between pages. The original listing stays fixed and the next listing sees the change. Page across a group/file boundary. Changing steps, selection, layout or ordering, restoring, revoking a relevant grant, relabelling or redacting an entry invalidates the old cursor. Recheck after warming a cache when available |
+| File namespaces | Round-trip properties named `kind`, `outgoing`, `about` and `citations` alongside an `about` relation. Patch `properties.about` and verify the relation survives. Reject duplicate YAML keys and edits to the computed relation list. Test field names containing dots, slashes, `.fields` and `system`. A property named `.fields` must be listed as `property:%2Efields`, separate from the discovery directory. A group value `report.md` appears as `report%2Emd/` beside `report.md`. Escape a colon inside a field name as `%3A`. Case and Unicode variants must stay distinct or fail explicitly on an incompatible mount |
 | Representation names | For one input, insert outputs under the same producer and version with different configuration hashes. Both files and IDs must remain distinct. Test a producer containing `@` or `/`. A quote shared by both outputs gives `ambiguous_quote` until a unique proposal is chosen. Reject a proposal pointing to an unrelated revision |
-| Encoding and limits | Round-trip `R/D`, `%2F`, `a=b`, Unicode, empty string, dots, booleans and the distinct values `"2026"` and `2026`. Reject malformed escapes, unknown namespaces and repeated filters with `invalid_query`. A ninth filter or page size 101 gives `too_large`. A timeout returns no partial counts |
+| Encoding and limits | Round-trip `R/D`, `%2F`, `a=b`, Unicode, empty string, dots, booleans and the distinct values `"2026"` and `2026`. Reject malformed escapes, multiple raw equals signs, unknown namespaces and conflicting non-relation values within one run with `invalid_query`. A literal equals sign in data uses `%3D`. Compare one `domain=energy` condition with eight copies. Membership agrees, but only the first listing groups by topic. Reject cursor reuse between them with `invalid_cursor`, including after caching. A ninth filter or layout field, fifth hop or page size 101 gives `too_large`. At each bound test that the other action remains available within its own budget. A timeout returns no partial counts |
 | Ranking | Change the index between a search listing and a new lookup. A changed rank and slug pairing fails instead of opening a different entry. An already opened file retains its version subject to current visibility |
 
 Freeze a session listing, then commit and refresh that session. Continue paging the original snapshot with its original overlay. Delay a replica and revoke a grant on the primary. A subsequent read, search, open or feed batch must wait or fail until it can enforce the revocation. Repeat for a relabel and redaction. Hold one search index below `min_commit` while the other catches up. Expect `not_yet_applied` on timeout.
 
-Checkers: I4, I8, I9.
+Checkers: I3, I4, I5, I8, I9.
 
 ### W7 Change feed consumers (ST-W7)
 
@@ -347,7 +362,7 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | Primary fails over during a commit | Inside the transaction | That commit either committed once or not at all; seq has no gap | I2, I3 |
 | Primary fails right after its local flush, before the standby confirms | Between the primary’s flush and the standby’s acknowledgement | The commit was never acknowledged, and no replica or consumer saw it, because they replicate from the standby; the retry with the same idempotency key commits it once | I2, I3 |
 | Replica lags | Read path | Reads with min\_commit wait or time out; none returns an older commit than asked | I8 |
-| Object storage unavailable | Storage provider | Metadata reads, views and SQL work; captures and new bodies fail cleanly; no row names a missing blob | I1 |
+| Object storage unavailable | Storage provider | Metadata reads, queries and SQL work; captures and new bodies fail cleanly; no row names a missing blob | I1 |
 | Feed publisher or relay dies | Mid-stream | Consumers resume from their cursors; Kafka gets no gap after the relay restarts | I2 |
 | Projection builder dies or is wiped | Mid-apply | It resumes from its verified sequence and commit ID, or rebuilds; answers match a fresh rebuild | I8 |
 | The re-anchoring worker dies or falls behind | Mid-run | Anchors keep their last status; the worker resumes from its feed cursor and each status commits once; commits and reads continue | I2 |
@@ -379,7 +394,7 @@ These run on every change, before any system test, and catch most faults where t
 | Projection conformance | Replay a map-only edit with a shared blob. Check that moved or removed block hits and vectors match a snapshot rebuild. Applying a commit twice equals applying it once; incremental apply equals a rebuild at the same commit | Drift between a live index and a rebuild (I8) |
 | KeyManager conformance (where keys are turned on) | A destroyed key can never decrypt again, including from cached handles; the key table is replicated and keeps no old copies | Erasure that leaves data readable |
 | Anchoring corpus | A fixed corpus of representations and revised representations runs through the matcher twice; statuses and candidates are identical both times, and equal to the approved ones for that matcher version | A matcher change that alters a status without a new version |
-| View plan regression | The generated SQL and the database plan for a fixed corpus of structured views and equivalent directory requests match the approved ones, for SQLite and for PostgreSQL; every scan carries the permission predicate | A compiled query that drops the permission predicate; a plan that stops using the relation index |
+| Entry query plan regression | The generated SQL and the database plan for a fixed corpus of structured entry queries and equivalent directory requests match the approved ones, for SQLite and for PostgreSQL; every scan carries the permission predicate | A compiled query that drops the permission predicate; a plan that stops using the relation index |
 | Contract compatibility | Protocol Buffers breaking-change check on the core API and feed events; schema diff on kb\_v1 and sys\_v1 | A field removed or retyped within a major version |
 | Composition roots | Each deployment unit starts with its production providers against disposable PostgreSQL, MinIO and Kafka; the single binary starts with SQLite and the local file system | Wiring and configuration errors before release |
 
@@ -405,6 +420,7 @@ These run on every change, before any system test, and catch most faults where t
 
 | Measure | Method | Pass mark |
 | --- | --- | --- |
+| Namespace pages | Measure first-page, direct member open and full walk separately on uneven and multi-valued layouts. Compare short paths and explicit steps under identical snapshots and grants | Equal membership and counts, bounded traversal, one selection statement per page. Report latency and duplicate appearances separately |
 | Commit ceiling per tenant | Concurrency 1 to 512 on one tenant, on SQLite and on PostgreSQL; lock hold time p50 and p99; the measurements that decide whether group commit is ever needed | Measured and recorded; the sizing’s 4 commits per second sustained with 500 open sessions |
 | Pooling | 500 sessions through 8 adapter instances | At most 64 primary connections in use |
 | Rate limit | One tenant exceeds the deployment’s rate limit while another reads | The first gets rate\_limited with a retry-after hint; the second’s latency stays within its target |
@@ -424,19 +440,19 @@ Every requirement and invariant is covered by at least one workflow test and one
 | Item | Workflow tests | Other tests |
 | --- | --- | --- |
 | R1 Traceable claims | W2, W3, W4, W6, W8 | Common-library properties; I4 checker |
-| R2 Safe concurrent writing | W3, W5 step 3 | Elle; TLA+ commit protocol; fault matrix |
-| R3 Stable identity | W5 | I5 checker; merge-then-revert property test |
+| R2 Safe concurrent writing | W3, W5 step 3, W6 member saves | Elle; TLA+ commit protocol; fault matrix |
+| R3 Stable identity | W5, W6 namespace cases | I5 checker; merge-then-revert property test |
 | R4 Versioned sources and impact | W1, W4 | I7 checker |
-| R5 History, audit and erasure | W4 step 6, W6 step 2, W8 | BlobStore conformance (delete); later: TLA+ erasure model, KeyManager conformance |
+| R5 History, audit and erasure | W4 step 6, W6 steps 2 and 5, W8 | BlobStore conformance (delete); later: TLA+ erasure model, KeyManager conformance |
 | I1 Referenced blobs exist | W1, W8 | TLA+ collection model; BlobStore conformance; fault matrix |
 | I2 Change feed complete and ordered | W1–W4, W7 | Metadata store conformance (the outbox in commit order); later: TLA+ commit protocol, FeedSink conformance |
-| I3 Head moves only through valid commits | W3, W5 step 3 | Elle; write-conflict query |
+| I3 Head moves only through valid commits | W3, W5 step 3, W6 member saves | Elle; write-conflict query |
 | I4 Citations true when made | W2, W3, W4, W6, W8 | Common-library properties |
-| I5 Names unambiguous | W5 | I5 checker |
+| I5 Names unambiguous | W5, W6 namespace cases | I5 checker |
 | I6 No dangling strong relations | W5 | I6 checker |
 | I7 Revisions append-only | W1, W4, W8 | I7 checker |
 | I8 Projections equal a replay | W2, W6, W7, W8 | Projection conformance |
-| I9 No unauthorized disclosure | W6 step 4 | Security cases; permission matrix; view plan regression |
+| I9 No unauthorized disclosure | W6 step 4 and visibility cases | Security cases; permission matrix; entry query plan regression |
 
 **Entry criteria for system tests.** Levels L1–L3 pass; for the distributed deployment, the TLA+ model of any changed protocol is checked; the Northwind corpus loads through the core API with all checkers clean.
 

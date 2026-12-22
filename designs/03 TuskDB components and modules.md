@@ -1,6 +1,6 @@
 # TuskDB: components and modules
 
-Dec 21, 2026 · @Boss · Version 4.1, draft
+Dec 22, 2026 · @Boss · Version 5.0, draft
 
 **Scope.** This document describes the full design. Version 1 builds the part the design overview lists (Version 1 and later), and starts with fewer crates than section 9 shows; section 9 gives that layout.
 
@@ -11,7 +11,7 @@ This document fixes the internal structure of every TuskDB component: its layers
 | Field | Value |
 | --- | --- |
 | Standard | IEEE 1016-2009: composition, logical, dependency and interface viewpoints |
-| Version | 4.1, draft |
+| Version | 5.0, draft |
 | Implementation language | Rust for core services, adapters, and backends; TypeScript only for a frontend. Contracts are language-neutral, so clients in any language can use them |
 | Builds on | [System architecture](02%20TuskDB%20system%20architecture.md) (components and deployment units) |
 | Feeds into | [Data design](04%20TuskDB%20data%20design%20IEEE%201016.md) (persistence behind the storage provider traits); the API specification (contracts named here) |
@@ -39,7 +39,7 @@ Every core service has the same five layers. The domain sits in the middle and p
 | Layer | Holds | Depends on | Never |
 | --- | --- | --- | --- |
 | API | Decoding and encoding of core API calls; admission control; for adapters, protocol codecs | Application | Contains a business rule |
-| Application | Use cases: the commit pipeline, session handling, re-anchoring and projection runners, view execution | Domain, common library, provider traits | Calls a database, bucket or broker directly |
+| Application | Use cases: the commit pipeline, session handling, re-anchoring and projection runners, entry query execution | Domain, common library, provider traits | Calls a database, bucket or broker directly |
 | Domain | Rules of this component: update handlers, identity, citations, re-anchoring | Common library | Performs I/O |
 | Provider traits | Traits the application needs: its own (`MetadataStore`, `SnapshotStore`) and backend traits (`BlobStore`, `FeedSink`, `KeyManager`) | Common library types | Contains an implementation |
 | Providers | Implementations for one technology: SQLite and PostgreSQL stores and in-memory versions, and backends such as S3, Kafka or a key service | The trait they implement | Are called except through their trait |
@@ -56,8 +56,8 @@ Logic that two components must apply identically lives once, in the common libra
 | `common.preconditions` | Preconditions (`entry-at`, `absent`; `head-at` later) as composable predicates over a snapshot | Commit engine (evaluates); the serialized form is defined in contracts | A writer and the engine must agree on what each precondition means |
 | `common.anchoring` | Text normalization, selector resolution and quote matching, with an algorithm version | Query service (`lookup_quote`), commit engine (re-check), re-anchoring worker | The proposal, the check in the commit and later re-anchoring must give the same result |
 | `common.blocks` | Validate unique IDs and ordered, disjoint UTF-8 byte ranges. Slice before applying `common.anchoring` normalization and SHA-256. | Commit engine, query service and projection builders | Readers, citations and indexes must agree on which bytes a block names. |
-| `common.view` | Structured filter and selection types, shape validation and canonicalization of bound queries | Query service | The same query has one meaning across protocols. Directory syntax belongs to the file codec |
-| `common.policy` | Permission evaluation, including the both-ends rule for derived data and the filter attached to every scan of a view | Commit engine, query service | Reads and writes must apply one policy |
+| `common.query` | `EntryQuery`, filter and follow steps, layout and selection types, validation, limits and normalization within runs | Query service | The codec builds the wire request using contracts. The service validates the domain form |
+| `common.policy` | Permission evaluation, including the both-ends rule for derived data and the filter attached to every scan and hop | Commit engine, query service | Reads and writes must apply one policy |
 | `common.schema` | Validation of properties against a registered kind schema, per mode (off, warn, enforce) | Commit engine, control plane | A schema accepted at registration must validate the same way at commit |
 | `common.addressing` | Content hashing, blob key layout, tenant prefixes | Commit engine, query service | Every component must compute the same key for the same bytes |
 
@@ -73,7 +73,7 @@ Logic that two components must apply identically lives once, in the common libra
 
 | Contract | Defines | Format | Versioning |
 | --- | --- | --- | --- |
-| Core API | Every operation clients may call (open\_session, put\_blob, commit, capture, read, list, view, search, explain, lookup\_quote, provenance, history, subscribe…), with request, response and error schemas | Protocol Buffers and gRPC; the public HTTP API and its OpenAPI description are generated by gRPC-JSON transcoding | Semantic version; additive within a major version |
+| Core API | Every operation clients may call (open\_session, put\_blob, commit, capture, read, query, search, explain, lookup\_quote, provenance, history, subscribe…), with request, response and error schemas | Protocol Buffers and gRPC; the public HTTP API and its OpenAPI description are generated by gRPC-JSON transcoding | Semantic version; additive within a major version |
 | Private RPCs | `CommitCatalog` for the control plane, `ListAnchorInputs` and `CommitAnchorStatus` for the re-anchoring worker. Restricted to their service identities | Protocol Buffers in `tuskdb.internal.v1` | Released with the services |
 | Feed events | The canonical change events (entry.updated, source.revised, anchor.status\_changed, upstream\_changed, source.erased, catalog.changed and others). Every consumer, internal or upper-layer, reads this form; HTTP clients receive it as JSON through transcoding | Protocol Buffers | Semantic version per event type |
 | Published SQL schemas | Knowledge tables and columns (`kb_v1`) and system tables (`sys_v1`), readable through the SQL endpoint | SQL DDL | Versioned schema name |
@@ -124,9 +124,9 @@ Stages before the transaction (authorization, schema validation, checking block 
 | Application | query.resolve | Slug, alias and redirect resolution at a commit | Domain service |
 | Application | query.snapshot | Reads rows through the provider’s snapshot reads (a read transaction on SQLite, a replica on PostgreSQL) as of a commit, or as of a session’s base plus its own commits | Repository, snapshot read |
 | Application | query.render | Prepare the authorized body, versioned block map, properties and visible citations for the requested format. The file codec handles paragraph markers and footnotes. | Strategy, one renderer per format |
-| Application | query.views | Binds `ViewQuery` at a snapshot, compiles and pages entries, fields or counted values. `explain` describes the same authorized plan | Query compiler |
+| Application | query.entries | Binds `EntryQuery`, compiles one authorized statement per page of entries, fields, values or children. `explain` uses the same plan | Query compiler |
 | Application | query.search | Sends a text query to the text projection and a query vector to the vector projection, and fuses the rankings when a caller sends both. It embeds nothing | Strategy (engines), strategy (fusion) |
-| Application | query.graph | Runs graph reads to depth 4 as recursive queries on the metadata store; against a graph projection later | Facade |
+| Application | query.graph | Shares authorized edge scans with query.entries and returns nodes and edges for graph reads to depth 4 as recursive queries on the metadata store; against a graph projection later | Facade |
 | Application | query.quotes | Resolves an authorized source revision and returns a unique representation and passage as a citation proposal (lookup\_quote); serves provenance by block or anchor and the private `ListAnchorInputs` scan | Domain service over common.anchoring |
 | Application | query.system | Serves the `sys_v1` tables from catalog and operations rows | Read-only facade |
 | Application | query.history | Commit ranges or one entry’s commits, including relation, alias and citation changes, and later its rejected submissions; serves the /history/\<slug>/ listings of the file and S3 protocols | Repository, snapshot read |
@@ -134,14 +134,13 @@ Stages before the transaction (authorization, schema validation, checking block 
 
 **Current access.** Before reading on a replica, wait for the primary position sampled for this request. Apply current policy, labels, erasure and redaction to the selected snapshot. Feed delivery and search use the same current checks. Document 06 specifies how to wait and fail safely.
 
-**View pipeline.** For `/views/outgoing/works_with/northwind-energy/outgoing/develops/` at c44 the caller wants the values of `develops` among Northwind’s partners.
+**Entry query pipeline.** At c53, Acme’s `/entries/energy/batteries/works_with=northwind-energy/develops/` lists technologies among the selected partners.
 
-1. **Translate.** The file codec maps the completed relation to a filter and the last field to `select: values`. A structured client supplies the [same filters and grouping](05%20TuskDB%20interface%20specification.md#view-queries) directly.
-2. **Bind.** Validate the query shape and limits. Resolve relation names, aliases and redirects at c44. Attach current visibility checks to every scan. An unknown tenant field or hidden target produces an empty result. Normalize the bound filters for reuse, retaining the selection and grouping field.
-3. **Compile.** Emit one parameterized statement per page in the provider’s dialect. For this query, join the two relations on the partner ID and group by the technology ID. Count distinct readable partners per readable technology. For citation predicates, correlate on one derivation edge and anchor. For extracted properties, correlate on one representation. Apply the same rules when finding available fields or counting values.
-4. **Execute.** Let the database plan the statement. Order and page the result at the selected snapshot. The adapter presents each technology as a child directory. Opening one changes the grouping field into another filter and selects entries.
-
-`explain` uses the same binding and compilation steps. It removes any plan details that could disclose hidden rows. Regression tests compare the underlying statements and plans for SQLite and PostgreSQL.
+1. **Translate.** The codec expands two grouping fields and `works_with=northwind-energy` into three conditions. The bare `develops` adds a traversal. Replacing it with `develops=lfp-battery` would add a fourth condition on the companies. The pinned short names determine which field is meant even when no matching entries are visible. A structured client supplies [the same steps](05%20TuskDB%20interface%20specification.md#entry-queries).
+2. **Bind.** Resolve names, aliases and redirects at one snapshot. Group consecutive filters by subject. Check the eight-filter and four-hop budgets before collapsing duplicates and normalizing each run. An unknown tenant field or hidden target yields an empty match.
+3. **Compile.** Attach policy to every scan. Correlate citation predicates on one edge and anchor and extracted fields on one representation. A hop joins the current IDs to authorized edges, selects the opposite endpoints and deduplicates. Use those IDs as the next input.
+4. **Select.** Count distinct visible partners per technology before paging. Preserve shared values and report whether each narrows the selection. For grouped children combine visible groups with members lacking a visible grouping value. For a file, restrict the final set to its live slug and read the ID in the same snapshot.
+5. **Page.** Preserve the normalized steps, remaining budgets, selection, ordering, layout, snapshot and effective access. File cursors also pin short names. `explain` strips details that could expose hidden rows. Test SQLite and PostgreSQL plans with equivalent structured and file requests.
 
 **System tables.** `query.system` serves `sys_v1`, TuskDB’s counterpart of PostgreSQL’s `pg_stat_activity` and DuckDB’s `duckdb_extensions()`: `sys_v1.settings`, `sys_v1.sessions`, `sys_v1.feed_lag` and, later, `sys_v1.rejections`. Each reads rows the metadata store already holds (settings, session rows, and consumer checkpoints against the outbox), so it needs no call to another service and reports current operational state. Session and cursor rows have no historical versions. Reject `at` on those tables. Each is filtered by the reader’s grants. State that exists only inside one process, such as how full a connection pool is, is exported as metrics instead.
 
@@ -193,7 +192,7 @@ For an entry update, the runner fetches the body reference and map at the event�
 
 ### 4.7 Adapters
 
-Every adapter has two modules: a protocol codec (FUSE operations, S3 requests, MCP tools, HTTP routes, SQL wire messages) and a core API client. The codec is an anti-corruption layer: it maps protocol semantics (a POSIX rename, an S3 `If-Match`) onto core operations and never adds rules of its own. The shared file codec translates `/views/` paths, including `.fields/`, into structured queries. In patch mode only the `properties` mapping is writable in front matter. For entry files it converts `^id` paragraph markers to and from the `blocks` array, measures UTF-8 byte ranges after stripping file syntax, renders citations as footnotes, translates footnote definitions into `cite` updates. It serves `/search/` folders through `search` and keeps the mount’s session. The SQL adapter serves `kb_v1` and `sys_v1` read-only; HTTP and MCP carry `explain` like any other read. When a body and map cannot round-trip through Markdown, the codec exposes a read-only file. Structured calls bypass the codec.
+Every adapter has two modules: a protocol codec (FUSE operations, S3 requests, MCP tools, HTTP routes, SQL wire messages) and a core API client. The codec is an anti-corruption layer: it maps protocol semantics (a POSIX rename, an S3 `If-Match`) onto core operations and never adds rules of its own. The shared file codec translates `/entries/` paths, including `.fields/`, equality conditions and relation traversal, into typed entry queries. It keeps the original read binding through temporary-file replacement, validates create intent and never infers relation updates from path changes. In patch mode only the `properties` mapping is writable in front matter. For entry files it converts `^id` paragraph markers to and from the `blocks` array, measures UTF-8 byte ranges after stripping file syntax, renders citations as footnotes, translates footnote definitions into `cite` updates. It serves `/search/` folders through `search` and keeps the mount’s session. The SQL adapter serves `kb_v1` and `sys_v1` read-only; HTTP and MCP carry `explain` like any other read. When a body and map cannot round-trip through Markdown, the codec exposes a read-only file. Structured calls bypass the codec.
 
 ### 4.8 Admission and pooling
 
@@ -222,12 +221,12 @@ Each pattern is used where it decouples something that is expected to change. A 
 | Repository and unit of work | MetadataStore, SnapshotStore | Domain rules from SQL; the transaction boundary from the handlers | All updates of c41 commit or roll back together |
 | Transactional outbox | Commit pipeline, feed.relay | Commit success from event delivery | c41 is delivered even if the relay was down |
 | Strategy | Renderers, search engines and fusion, log-system sink | Algorithms chosen by configuration from the code that uses them | Replacing the built-in text index with OpenSearch |
-| Query compiler | query.views | Logical filters and selection from provider SQL | `view` can group Northwind’s partners by the technologies they develop |
+| Query compiler | query.entries | Separate ordered steps and selection from provider SQL | `query` can group Northwind’s partners by the technologies they develop |
 | Template method | reanchor.runner, projection.runner | The fixed read, apply and checkpoint protocol from the work inside it | A new projection only implements the apply step |
 | Layered configuration | control.settings | Where a setting is set from where it is read | Acme changes `capture.source_kind` without a redeploy; `blob.location` is deployment configuration, which no tenant can see or set |
 | Lease | Sessions, feed leadership | Liveness from correctness: a dead holder loses its lease | An abandoned session expires and its pending blobs are collected |
 | Idempotent receiver | Projection runner, re-anchoring worker, feed consumers | At-least-once delivery from exactly-once effect | Applying c41 twice leaves the index as after once |
-| Anti-corruption layer | Every adapter and API module | Protocol semantics from the domain model | An S3 If-Match maps to an entry-at precondition |
+| Anti-corruption layer | Every adapter and API module | Protocol semantics from the domain model | An S3 If-Match maps to rendering validation plus `entry-at` and `head-at` |
 | Bulkhead and circuit breaker | Feed streams, admission, projection builders | One failing dependency from everything else | A slow projection store stalls only its own projection builder |
 | Composition root | One per deployment unit | Wiring and configuration from all other code | The same commit code runs on SQLite in the single binary, on PostgreSQL in the distributed deployment and on in-memory stores in simulation |
 
@@ -252,7 +251,7 @@ PostgreSQL shows the first model: a table access method is trusted code that the
 | --- | --- | --- | --- | --- |
 | BlobStore | `put_if_absent`, `get`, `head`, `delete`, `list` | Read-after-write for a key it has acknowledged; content returned exactly as put; no partially written blob ever visible | A local file system (the default of the single binary); S3-compatible storage | R2, MinIO, GCS, a database (section 6.3) |
 | FeedSink | publish(events) | Durable once publish returns; publishing the same commit ID again is harmless; a tenant’s events stay in order within one partition | Kafka | Other log systems, such as Redpanda or Pulsar |
-| Projection | Both report `checkpoint`. Builders use `apply` and `rebuild`. Readers use `query` | Idempotent apply; can rebuild from a snapshot, subsequent events and referenced data (I8) | Text index, vector index; a view cache later | OpenSearch, a vector database, a graph engine |
+| Projection | Both report `checkpoint`. Builders use `apply` and `rebuild`. Readers use `query` | Idempotent apply; can rebuild from a snapshot, subsequent events and referenced data (I8) | Text index, vector index; a query cache later | OpenSearch, a vector database, a graph engine |
 | KeyManager | Optional, off by default (below). data\_key(raw blob), destroy(raw blob): envelope encryption with one data key per raw blob, shared by the blobs derived from it; keys are never stored in the metadata database | A destroyed key can never decrypt again | A cloud key service for the tenant’s key, with a key table of wrapped data keys (below) | HashiCorp Vault, hardware security modules |
 | Authenticator | verify(credential) → principal, scope | Never widens a scope | OIDC, API keys | Enterprise identity providers |
 
@@ -303,7 +302,7 @@ The suite is the whole contract. A provider must give:
 7. A serialized retry check for committed and unchanged write results under the same tenant lock.
 8. Current visibility even when the requested data snapshot is old or the serving replica is delayed.
 
-A provider also declares capabilities, as a blob backend does: whether it offers read replicas, synchronous replication, access from several processes at once, and which SQL dialect the view compiler emits for it. The composition root refuses a deployment that needs a capability its provider lacks; the distributed deployment, for example, needs a provider that several processes can open.
+A provider also declares capabilities, as a blob backend does: whether it offers read replicas, synchronous replication, access from several processes at once, and which SQL dialect the entry query compiler emits for it. The composition root refuses a deployment that needs a capability its provider lacks; the distributed deployment, for example, needs a provider that several processes can open.
 
 The table compares the two database providers the plan builds. A DuckDB provider would sit beside SQLite as an embedded provider; whether its transactions and indexes meet the six rules is for the suite to show.
 
@@ -389,6 +388,7 @@ The rules below are checked by the build: a change that adds a forbidden depende
 | Built-in renderers | The trait they implement in `query-traits`, `common-model`, format libraries | Any store; any other service crate |
 | Composition root | Everything in its own unit | Nothing depends on it |
 | `client-rs` | `contracts` | Any core crate |
+| File codec | `contracts` for typed steps, field descriptors and file bindings | Core implementation, policy or store access |
 | Adapters (FUSE, S3, MCP, HTTP, SQL) | Their codec, `client-rs`, `contracts` | Any core crate; any store library |
 | `simulation` | Every application crate, `providers-memory` | Production providers; nothing depends on it |
 
@@ -405,8 +405,8 @@ Provider traits double as test seams: each has an in-memory provider, so the who
 | In-memory MetadataStore, BlobStore, OutboxReader, FeedSink | Deterministic simulation of all services with injected crashes, delays and reordering; any failing seed replays exactly | Ordering and recovery bugs behind I1–I3 |
 | Backend and metadata-store conformance suites | Every backend of a trait, and every metadata-store provider, runs the same suite, fault cases included | A sink that reorders a shard; a blob store that shows a partial write; a provider that shows half a commit |
 | Anchoring corpus | A fixed corpus of representations and revised representations runs through the matcher | A matcher change that alters a status without a new matcher version |
-| Pure common-library modules | Property-based tests on block maps, anchoring, preconditions, view queries and policy | A quote found by lookup\_quote but rejected by the commit check; a view that leaks a hidden entry |
-| View plans | The generated SQL and the database’s plan for a fixed corpus of structured queries are compared with approved ones, as databases keep regression suites of query plans | A compiled statement without the permission predicate; a plan that stops using the relation index |
+| Pure common-library modules | Property-based tests on block maps, anchoring, preconditions, entry queries and policy | A quote found by lookup\_quote but rejected by the commit check; a query that leaks a hidden entry |
+| Entry query plans | The generated SQL and the database’s plan for a fixed corpus of structured queries are compared with approved ones, as databases keep regression suites of query plans | A compiled statement without the permission predicate; a plan that stops using the relation index |
 | Contract schemas | Compatibility checks between the old and new version of each contract | A field removed within a major version |
 | Composition roots | Start-up tests that wire each deployment unit with production providers against disposable instances | Misconfiguration before release |
 
@@ -429,7 +429,7 @@ contracts/
   sql/                         published schemas kb_v1 and sys_v1
   contracts-rs/                generated Rust types, gRPC stubs, HTTP transcoding
 common/                        pure, no I/O
-  common-model/  common-preconditions/  common-anchoring/  common-view/
+  common-model/  common-preconditions/  common-anchoring/  common-query/
   common-policy/  common-schema/  common-addressing/  common-blocks/
 backend-traits/                one crate per backend trait: trait, conformance suite, shared stages
   blob-trait/  feed-trait/  projection-trait/  keys-trait/  auth-trait/
@@ -458,7 +458,7 @@ providers/                     the only crates that may hold metadata-store cred
   providers-memory/            in-memory versions of every trait, for tests and simulation
 backends/                      each enabled by a Cargo feature of a composition root
   blob-s3/  blob-localfs/  blob-postgres/  feed-kafka/
-  projection-text-index/  projection-vector-index/  projection-view-cache/  keys-kms/  keys-local/  auth-oidc/  auth-apikey/
+  projection-text-index/  projection-vector-index/  projection-query-cache/  keys-kms/  keys-local/  auth-oidc/  auth-apikey/
 renderers/                     built-in renderers, used by the query service
   markdown/  json/
 client/
@@ -478,7 +478,7 @@ Outside the workspace
 
 ```text
 tuskdb-contracts     proto, generated types, the HTTP/JSON mapping
-tuskdb-common        model, preconditions, anchoring, blocks, view, policy, schema, addressing (pure, no I/O)
+tuskdb-common        model, preconditions, anchoring, blocks, query, policy, schema, addressing (pure, no I/O)
 tuskdb-core          commit, query, feed, re-anchoring, projection (with the text and vector indexes) and control, each with its domain and application modules; the built-in renderers
 tuskdb-store         the store traits, the SQLite provider, the in-memory provider, the conformance suite
 tuskdb-blob          BlobStore, its stages, the local file system and S3 backends
@@ -509,7 +509,7 @@ The dependency rules of section 7 hold between these modules exactly as between 
 - Embeddings are computed by the upper layer and committed with put-embeddings. TuskDB stores them and computes similarity, and the vector index is a projection of the committed vectors (2026-12-21, replacing the decision of 2026-12-20 that the vector projection computes them).
 - System commits are batched: a capture call commits up to 1,000 files (2026-12-20).
 - Collection of pending blobs, deletion of retired blobs after the backup retention delay, and key destruction where a KeyManager is configured run in commit.maintenance, in the commit-engine unit, which alone holds database, storage and key credentials (2026-12-20).
-- File adapters translate field and value directories into structured views. The database plans the SQL for each read-only view. Graph traversal stays an API operation (2026-12-21).
+- Layouts, explicit filters and bounded relation steps use one entry compiler. Editable members save by ID and version through the commit engine. `graph` returns the actual edges (2026-12-22).
 - Configuration has two levels: deployment configuration and tenant settings (2026-12-20).
 - Soft identity such as `same_as` is a relation type a tenant registers, not a TuskDB concept (2026-12-20).
 - Anchor statuses record the matcher version (the version of common.anchoring) that produced them, as representations record their producer version (2026-12-20).

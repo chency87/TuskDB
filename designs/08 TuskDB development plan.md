@@ -1,43 +1,44 @@
 # TuskDB: development plan
 
-Dec 21, 2026 · @Boss · Version 4.1, draft
+Dec 22, 2026 · @Boss · Version 5.0, draft
 
 TuskDB is built in two stages. Version 1 is the core the design overview lists (Version 1 and later): a single binary on SQLite, estimated at about 102 person-weeks, which is about eight months for three engineers. The full scope follows it, with PostgreSQL, the units deployed apart and every access protocol. The full-scope plan in the second half of this document is indicative: it sizes that scope at 50 weeks for a team of 12 to 14, and its weeks and dates are re-estimated once version 1 has been measured.
 
 ## Version 1 plan
 
-The estimates are judgments, good to about half as much again either way. They are replaced by measured progress as the areas finish.
+The estimates include the shared entry query and file codec within the existing read and adapter packages. They are judgments, good to about half as much again either way. They are replaced by measured progress as the areas finish.
 
 | Area | Delivers | Person-weeks |
 | --- | --- | --- |
-| Contracts and common library | The contracts with their HTTP/JSON mapping; block map validation and hashing, anchoring with normalization, structured view requests, policy | 10 |
+| Contracts and common library | The contracts with their HTTP/JSON mapping; block map validation and hashing, anchoring with normalization, entry query steps, selections and layouts, policy | 10 |
 | Commit engine on SQLite | Pipeline, sessions, conflict keys, idempotency, the version 1 updates | 12 |
 | Citations | cite by quote or proposal, stale citations, provenance | 5 |
 | Sources | capture, revisions, put-representation, the re-anchoring worker, upstream\_changed | 8 |
 | Identity | Aliases, merge, revert | 6 |
-| Reads | read, resolve, rendering, view filtering and discovery, history | 10 |
+| Reads | read, resolve, rendering, filtering, traversal, grouping and discovery, history | 10 |
 | Feed and search | subscribe and cursors; the text index; put-embeddings and the similarity index over inserted vectors | 8 |
 | Access and catalog | Principals, credentials, grants, labels, kind schemas, relation types, embedding spaces, tenant settings, the rate limit per tenant | 8 |
 | Erasure and collection | Retire and delete, redaction, blob collection | 5 |
-| HTTP and MCP | The two network protocols and shared file codec for view navigation | 5 |
-| File mount | The mount’s session, Markdown marker and footnote translation, search folders | 8 |
+| HTTP and MCP | The two network protocols and shared file codec for namespace navigation and bound saves | 5 |
+| File mount | The mount’s session, read bindings and editor replacement, Markdown marker and footnote translation, search folders | 8 |
 | Verification | Checkers, property tests, workflows W1 to W8, a seeded simulation of the commit path | 12 |
 | Operations | Packaging, backup and restore, metrics | 5 |
 | Total |  | 102 |
 
 | Milestone | Reached when | About |
 | --- | --- | --- |
-| First slice | A connector captures a PDF, an extractor from the upper layer inserts its text, and an agent writes a cited page with a block map through MCP and reads it back through both a structured view and its directory path; W2 and W3 pass | 35 to 40 person-weeks: three months for three engineers |
+| First slice | A connector captures a PDF, an extractor from the upper layer inserts its text, and an agent writes a cited page with a block map through MCP and reads it back through `query` plus `read` and through its directory path. W2 and W3 pass for these interfaces | 35 to 40 person-weeks: three months for three engineers |
 | Version 1 | The version 1 parts of W1 to W8 pass on the single binary with every checker clean | 102 person-weeks: eight months for three engineers |
 
-**Measurements at the first slice.** Six numbers from a real ingest agent on real documents decide what is built next:
+**Measurements at the first slice.** Run these seven checks to decide which areas need further work.
 
 1. How often `cite` succeeds on real PDFs, with the text the upper layer’s extractor inserts.
 2. How often commits conflict on shared pages, which decides put-block.
 3. Tokens per ingested source, against a plain-markdown wiki.
 4. How many citations a revised source marks fuzzy or orphaned that a person judges unchanged.
 5. Commit latency while a bulk import shares the tenant’s write lock with cursor acknowledgements, session opens and blob records. Measure range validation and hashing separately from time waiting for the SQLite writer. If writer contention misses the workload target, compare DuckDB on the same trace and provider conformance tests before changing the default.
-6. Give agents an unfamiliar schema and the same permissions. Ask them to discover a field, narrow a result and open a cited entry. Compare filesystem calls (`ls`, `read_file`) with structured `view` and `read`, then test ranked search separately. Record task success, calls, tokens and elapsed time for each interface on the same corpus and snapshot. For search, hold the indexed commit fixed.
+6. Give agents an unfamiliar schema and the same permissions. Ask them to open a topic, discover a field, narrow a result, open a related page and edit a cited entry that appears under two parents. Ask for companies developing LFP, then for all technologies those companies develop. Record wrong result types and repeated edits of the same ID separately. Compare filesystem calls (`ls`, `read_file`, `write_file`) with structured `query`, `read` and `commit`, then test ranked search separately. Record task success, calls, tokens and elapsed time for each interface on the same corpus and snapshot. For search, hold the indexed commit fixed.
+7. Replay the [namespace experiment](research_notes/namespace.md) against the real codec and query service as part of W6. Compare grouped listings, full membership, direct opens and the actions offered before and after each hop. Include repeated filters at the limit and the c53–c54 relationship change. Verify a partner outside the topic never contributes a target, then exercise changed access, stale saves and editor replacement. Measure page cost and traversal fan-out independently.
 
 ## Full-scope plan (indicative)
 
@@ -65,7 +66,7 @@ Planning assumptions, to be confirmed:
 | Start | Monday 4 January 2027 | Every date moves by the same amount |
 | Team | 1 tech lead, 1 project manager, 10 engineers, rising to 12 by July | Phases 2 to 5 stretch roughly in proportion; phases 0, 1 and 6 barely change |
 | Language | Rust for every unit; TypeScript only for a frontend, if one is built | — |
-| Design baseline | The seven other design documents as of 21 December 2026 | A design change goes through change control (How the project is run) |
+| Design baseline | Documents 01–07, draft revision 5.0 of 22 December 2026 | A design change goes through change control (How the project is run) |
 | Calendar | 5-day weeks; 2 weeks a year lost to holidays, spread across phases | — |
 
 ### Work breakdown
@@ -79,7 +80,7 @@ The work splits into 9 workstreams and 28 work packages. Each package ends in cr
 | 1.3 | Traits and memory providers | Trait crates of internal-interfaces section 4, providers-memory, a conformance suite per trait | Commit | 6 |
 | 1.4 | Protocol models | TLA+ models of the commit protocol, blob collection and erasure, checked | Platform | 10 |
 | 2.1 | Common library, part 1 | common-model, common-addressing, common-preconditions, common-blocks (map validation, UTF-8 slicing and hashing) | Commit | 8 |
-| 2.2 | Common library, part 2 | common-anchoring, common-view, common-policy, common-schema, with property tests | Read | 10 |
+| 2.2 | Common library, part 2 | common-anchoring, common-query, common-policy, common-schema, with property tests | Read | 10 |
 | 3.1 | Commit pipeline | commit-domain and commit-app: the ten pipeline steps, conflict keys, sessions, idempotency, put, put-block, set-properties, add-relation and cite handlers, stale citations | Commit | 8 |
 | 3.2 | SQLite commit store and single binary | sqlite-migrations, commit-store-sqlite, outbox, blob-localfs, commit-api, tuskdb-root | Commit | 8 |
 | 3.3 | Capture and representations | capture batch, unchanged write results, the put-representation handler, CommitAnchorStatus | Commit | 8 |
@@ -90,16 +91,16 @@ The work splits into 9 workstreams and 28 work packages. Each package ends in cr
 | 4.2 | Staging and workflow scenarios | Staging (PostgreSQL with standby and cascading replicas, MinIO, Kafka); scenarios W1 to W8 | Platform | 19 |
 | 4.3 | Faults and consistency | Fault matrix, Jepsen and Elle runs, 100,000-seed nightly | Platform | 13 |
 | 4.4 | Performance and upgrades | Performance and capacity table, expand-migrate-contract drill | Platform | 9 |
-| 5.1 | Query service | query-store-sqlite, reads, structured views, field and value discovery, explain, lookup\_quote, provenance, client-rs with min\_commit | Read | 10 |
+| 5.1 | Query service | query-store-sqlite, reads, one entry compiler for filters, bounded hops, fields, counted values, grouped children and membership, explain, lookup\_quote, provenance, client-rs with min\_commit | Read | 10 |
 | 5.2 | Projections | Text index, similarity index over inserted embeddings, graph; rebuild from the feed | Read | 13 |
 | 6.1 | Feed publisher | feed-store-sqlite (OutboxReader, cursors, relay position), feed-app, subscribe | Pipeline | 8 |
 | 6.2 | Extractor fixtures | A test extractor and pre-extracted fixtures for the test corpus; TuskDB itself processes no file | Pipeline | 2 |
 | 6.3 | Re-anchoring | ListAnchorInputs, the re-anchoring worker as a feed consumer, late anchors and recovery scans, anchor.status\_changed, upstream\_changed | Pipeline | 8 |
 | 6.4 | Kafka copy | Relay in transaction order, feed-kafka FeedSink and its conformance suite | Pipeline | 6 |
 | 7.1 | Control plane | control-\* crates, CommitCatalog, schema modes, grants, access labels, settings | Pipeline | 11 |
-| 8.1 | HTTP and MCP adapters | Codecs, authentication, admission and pooling | Read | 7 |
-| 8.2 | S3 gateway and SQL endpoint | S3 codec with SigV4; SQL wire endpoint over kb\_v1 and sys\_v1 | Read | 8 |
-| 8.3 | FUSE | FUSE client over client-rs: mount sessions, shared block map codec, footnote citations, search folders | Read | 7 |
+| 8.1 | HTTP and MCP adapters | Shared layout and field name codec, condition discovery and traversal, read bindings, authentication, admission and pooling | Read | 7 |
+| 8.2 | S3 gateway and SQL endpoint | S3 codec with the same entry prefixes, conditional writes and SigV4; SQL wire endpoint over kb\_v1 and sys\_v1 | Read | 8 |
+| 8.3 | FUSE | FUSE client over client-rs: mount sessions, original-ID saves and temporary replacement, shared block map codec, footnote citations, search folders | Read | 7 |
 | 9.1 | Operations | Metrics, traces, dashboards, deployment manifests, runbooks, backup and restore drill | Platform | 15 |
 | 9.2 | Release | Security review, operator documentation, release candidate, 4-week canary soak | All | 5 |
 
@@ -110,11 +111,11 @@ Seven phases follow the twelve scaffold steps of the internal-interfaces documen
 | Milestone | Date | Phase it closes | Scaffold steps | Exit criteria |
 | --- | --- | --- | --- | --- |
 | M0 Contracts and traits frozen | 26 Feb 2027 | 0 Foundations | 1, 2 | tuskdb.v1 compiles to Rust and HTTP/JSON; every trait has a conformance suite that providers-memory passes; TLA+ commit model checked |
-| M1 Commit core proven | 9 Apr 2027 | 1 Commit core | 3 | W2 and W3 pass against memory providers; I3 and I5 hold in property tests |
-| M2 Durable data plane | 18 Jun 2027 | 2 Stores, reads and feed | 4 to 7 | W2, W3, W6 and W7 pass on SQLite in the single binary; I2 and I3 hold under reordered and failed steps across 1,000 seeds; I8 holds for the text index by rebuild comparison |
+| M1 Commit core proven | 9 Apr 2027 | 1 Commit core | 3 | The commit portions of W2 and W3 pass against memory providers with seeded inputs; I3 and I5 hold in property tests |
+| M2 Durable data plane | 18 Jun 2027 | 2 Stores, reads and feed | 4 to 7 | Core cases of W2, W3, W6 and W7 pass on SQLite with seeded source data and direct entry queries; I2 and I3 hold under reordered and failed steps across 1,000 seeds; I8 holds for the text index by rebuild comparison |
 | M3 Sources end to end | 27 Aug 2027 | 3 Sources and identity | 8, 9 | W1, W4 and W5 pass on the single binary; TuskDB opens no raw file |
-| M4 Feature complete | 24 Sep 2027 | 4 Control, erasure, Kafka, PostgreSQL | 10, 12 | W8 passes; all eight workflows pass on staging; the security cases pass |
-| M5 Access protocols complete | 29 Oct 2027 | 5 Adapters | 11 | Every access-protocol row of the interface specification passes; Elle finds no anomaly outside the default rule |
+| M4 Feature complete | 24 Sep 2027 | 4 Control, erasure, Kafka, PostgreSQL | 10, 12 | W8 passes; all eight workflows pass via core contracts on staging; the security cases pass |
+| M5 Access protocols complete | 29 Oct 2027 | 5 Adapters | 11 | All adapter cases pass, including W6 path equivalence, scoped traversal, paging and saves through two paths; Elle finds no anomaly outside the default rule |
 | M6 Release candidate | 12 Nov 2027 | 6 Hardening | — | Performance pass marks met; upgrade drill passes; 1,000 seeds per scenario and a clean 100,000-seed nightly |
 | GA, full scope | 17 Dec 2027 | Release | — | Checkers clean on the canary tenant through a 4-week soak; no critical defect open |
 
@@ -234,7 +235,7 @@ The two risks that could move GA are a protocol flaw found late and commit laten
 | Re-anchoring is unreliable on real PDFs, so W4 is flaky | Medium | Medium | Fixture corpus of real documents in 4.1; matcher versions recorded on every anchor status | W4 pass rate below 100% over 1,000 seeds |
 | The key table of wrapped data keys must be durable yet keep no old copies, and no cloud key service provides that by itself | Medium | High | Per-blob keys are optional and off by default. Where they are on, the key table is specified in the components document (section 6.1); its conformance suite, with the replication and no-old-copies cases, runs against each target store in phase 0 | A store fails the destroy case, or keeps a recoverable copy |
 | The standby-cascade replication topology is hard to operate | Medium | Medium | Staging uses that topology from May; failover drills in 4.3; runbooks in 9.1 | A failover drill needs manual repair |
-| Metadata providers drift apart | Medium | High | One conformance suite and the eight workflows run on both providers on every change; the view compiler keeps an approved statement per dialect | A test that passes on one provider only |
+| Metadata providers drift apart | Medium | High | One conformance suite and the eight workflows run on both providers on every change; the entry query compiler keeps an approved statement per dialect | A test that passes on one provider only |
 | Upper-layer requests push their data model into TuskDB | Medium | Medium | The boundary rule is a change-control check (How the project is run) | A change request names an upper-layer concept as a core table or field |
 
 ## How the project is run

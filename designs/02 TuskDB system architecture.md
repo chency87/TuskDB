@@ -1,8 +1,8 @@
 # TuskDB: system architecture
 
-Dec 21, 2026 · @Boss · Version 4.1, draft
+Dec 22, 2026 · @Boss · Version 5.0, draft
 
-**Scope.** This document describes the full design. Version 1 builds the single-binary deployment on SQLite; the distributed deployment, the Kafka copy of the feed, the SQL endpoint, the S3 gateway, per-blob keys, rejected submissions, the graph engine, the view cache and inline bodies come later (design overview, Version 1 and later).
+**Scope.** This document describes the full design. Version 1 builds the single-binary deployment on SQLite; the distributed deployment, the Kafka copy of the feed, the SQL endpoint, the S3 gateway, per-blob keys, rejected submissions, the graph engine, the query cache and inline bodies come later (design overview, Version 1 and later).
 
 ## Purpose and scope
 
@@ -50,9 +50,9 @@ Each adapter authenticates the caller, translates the request into core API call
 
 | Adapter | Protocol | Translates | Writes allowed |
 | --- | --- | --- | --- |
-| Files (the file tree, over MCP and HTTP as `ls`, `read_file` and `write_file`, and as a FUSE mount built on them) | Paths, and POSIX file operations | The shared file codec turns field and value directories into `ViewQuery` requests. Other paths use `list`, `search`, `read` and commits | Body and block map edits, with footnote definitions translated into `cite`; frontmatter per mode; new bytes under `/raw/` become `capture`; creating a derived file inserts a representation |
-| S3 gateway | S3 API (ListObjectsV2, GetObject, PutObject) | The file codec maps view prefixes to `ViewQuery` and checks membership before reads | An entry-file `PutObject` with `If-Match` commits its body, block map and any new citations together |
-| MCP server | Model Context Protocol tools | The tools the design overview lists: sessions and `put_blob`, the reads (`search`, `read`, `list`, `view`, `graph`, `history`, `lookup_quote`, `provenance`, `explain`), the file tree (`ls`, `read_file`, `write_file`), `commit` and `capture` | Through `commit` and `capture` only |
+| Files (the file tree, over MCP and HTTP as `ls`, `read_file` and `write_file`, and as a FUSE mount built on them) | Paths, and POSIX file operations | The shared file codec turns layout components, explicit filters and relation hops into `EntryQuery` requests. Other paths use resource reads, history, search and commits | ID-bound body and block map edits, with footnote definitions translated into `cite`; frontmatter per mode; new bytes under `/raw/` become `capture`; creating a derived file inserts a representation |
+| S3 gateway | S3 API (ListObjectsV2, GetObject, PutObject) | The file codec maps entry prefixes to `EntryQuery` and checks membership before reads | An entry-file `PutObject` with `If-Match` commits its body, block map and any new citations together |
+| MCP server | Model Context Protocol tools | The tools the design overview lists: sessions and `put_blob`, the reads (`search`, `read`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain`), the file tree (`ls`, `read_file`, `write_file`), `commit` and `capture` | Through `commit` and `capture` only |
 | HTTP / SDK | REST and client libraries | One-to-one with the core API | Everything the core API allows |
 | SQL endpoint (PostgreSQL deployments) | PostgreSQL wire protocol | Queries against published, read-only SQL tables | None |
 
@@ -65,11 +65,11 @@ Each adapter authenticates the caller, translates the request into core API call
 | Component | Kind | Responsibility | Called by | Calls | State |
 | --- | --- | --- | --- | --- | --- |
 | Commit engine | Synchronous service (write path) | capture, sessions, put\_blob, commit: preconditions, identity, relations, citation checks, change feed; anchor statuses from the re-anchoring worker; blob collection and, where per-blob keys are on, key destruction (commit.maintenance). The only writer of knowledge, source, history and control data. | Adapters; the re-anchoring worker; the control plane (CommitCatalog) | Policy library; metadata DB primary; object storage (writes blobs, reads bodies to check block maps and representations to check quotes); the key store, where keys are on | Stateless |
-| Query service | Synchronous service (read path) | `resolve`, `read` (renders files), views, graph queries, search, history, `lookup_quote` | Adapters; the re-anchoring worker; projection builders | Policy library; replicas; projections; object storage | Stateless |
+| Query service | Synchronous service (read path) | `resolve`, `read`, `query`, `explain`, graph queries, search, history, `lookup_quote` | Adapters; the re-anchoring worker; projection builders | Policy library; replicas; projections; object storage | Stateless |
 | Policy library | Library linked into both services | Authorizes every update; filters every read; applies the both-ends rule to derived data | In-process | Grants tables (read only), cached and invalidated by commit | Cache only |
 | Feed publisher | Asynchronous | Serves the change feed in commit order. Every consumer, internal or upper-layer, reads it by subscribe(from\_seq), always served from the outbox; when a log system is configured, a relay also copies the outbox into it for consumers that read the log system directly | The re-anchoring worker, projection builders, upper-layer consumers | Metadata DB (change feed, cursors); the log system, if configured | Consumer cursors in the metadata DB; one relay leader per shard when a log system is used |
 | Re-anchoring worker | Asynchronous, a feed consumer | When a revision, representation or anchor arrives, compares each earlier anchor with available later representations of that source and sends the statuses and candidates to the commit engine. It opens no raw file: it reads only stored representations | No one: it pulls from the feed | Feed publisher (subscribe); query service (`ListAnchorInputs` and representation reads), commit engine (`CommitAnchorStatus`) | Its feed cursor |
-| Projection builders | Asynchronous, one per projection | Keep the text index and the vector index over the embeddings the upper layer committed current; later also a graph engine and a view cache. Rebuild from scratch on demand. They compute no embedding | No one: they pull from the feed | Feed publisher (subscribe); query service (versioned maps and committed embeddings); projections; object storage; the key store, where keys are on | Last applied commit per projection |
+| Projection builders | Asynchronous, one per projection | Keep the text index and the vector index over the embeddings the upper layer committed current; later also a graph engine and a query cache. Rebuild from scratch on demand. They compute no embedding | No one: they pull from the feed | Feed publisher (subscribe); query service (versioned maps and committed embeddings); projections; object storage; the key store, where keys are on | Last applied commit per projection |
 
 **Why there is no cycle.** A citation is made in two steps. The writer first asks the query service for `lookup_quote(src_9f, r1, "target 450 Wh/kg cells by 2028")` and gets back a proposal (source, revision, representation ID and selectors). It then commits the proposal; the commit engine re-checks the quote against the representation’s blob, read directly from storage, before opening the database transaction; the transaction rechecks the revision binding, access, erasure state and representation identity without waiting on storage. The commit engine therefore never calls another service.
 
@@ -142,7 +142,7 @@ Adding or removing the Kafka copy never stops commits or consumers: start the re
 | --- | --- | --- |
 | Metadata DB | Entries, relations, aliases, redirects, sources, revisions, representations, embeddings, anchors, derivation edges, commits and the history head, change feed, sessions, grants, access labels, embedding spaces, blob records; later: rejected submissions, and bodies under the inline size limit | Any database with a provider that passes the store conformance suite (components and modules, section 6.1). SQLite is the default provider: one database file per tenant in WAL mode, where the tenant’s single write connection is the head lock. PostgreSQL is the provider for the distributed deployment: commits run at READ COMMITTED under a row lock on the tenant’s head, and physical replication feeds the standby and the replicas. Others, such as DuckDB, are added the same way |
 | Object storage | Immutable blobs: raw bytes, page bodies, representation outputs | Any store with get, put, delete, list; conditional writes are not needed because blobs are content-addressed and never change (S3, R2, MinIO, GCS) |
-| Projections | Text index, vector index, graph engine, view cache | Replaceable; each rebuilt from the feed |
+| Projections | Text index, vector index, graph engine, query cache | Replaceable; each rebuilt from the feed |
 
 ## Data ownership
 
@@ -162,7 +162,7 @@ Every kind of data has exactly one writer. Knowledge, source, history and contro
 | Feed cursors | Feed publisher | Feed consumers | Same | Metadata DB |
 | Raw bytes, page bodies | Commit engine (`capture`, `put_blob`) | Writers and `capture` callers | Commit engine for mapped bodies, query service for reads, projection builders for indexing | Object storage |
 | Representation outputs | Commit engine, through put\_blob | Upper-layer extractors | Query service, commit engine (quote checks), re-anchoring worker | Object storage |
-| Search, vector, graph indexes; view cache | Projection builders | The feed | Query service | Projections |
+| Search, vector, graph indexes; query cache | Projection builders | The feed | Query service | Projections |
 
 ### Rules
 
@@ -211,11 +211,15 @@ TuskDB’s work ends here. A subscriber can leave the page unchanged. In the Nor
 
 | Request | Path through the system |
 | --- | --- |
-| `cat /entries/northwind-battery-roadmap.md` | FUSE → query service: resolve slug, authorize, fetch rows from a replica at the requested commit, fetch body from storage, return body and map together, then render front matter, markers and footnotes in the adapter |
-| `ls /views/outgoing/works_with/northwind-energy/` | File codec → `view` with an outgoing `works_with` filter. The query service binds at the snapshot, filters both endpoints and returns each readable partner once. Structured clients send the same request directly |
+| `cat /entries/northwind-battery-roadmap.md` | FUSE → query service: check membership in the unfiltered selection, authorize, fetch rows from a replica at the requested commit, fetch body from storage, return body and map together, then render front matter, markers and footnotes in the adapter |
+| `ls /entries/energy/batteries/works_with=northwind-energy/` | With Acme’s domain and topic layout the codec emits three filters. `query` retains only readable partners inside the topic. The structured request uses the same steps |
+| `ls develops/` from that selection | The bare relation requests distinct visible technology pages. `.fields/develops/` reports the available actions and counts separately. Opening `develops/lfp-battery.md` follows the relation and checks membership. Listing `develops=lfp-battery/` filters the partners |
+| Save a live member found through either role | The file codec carries the opened ID and version to the commit path. The transaction checks rights, liveness and `entry-at`. A changed relation alone cannot redirect a save |
 | `search("solid state cells")` | MCP → query service: the text projection for a text query, the vector projection for a query vector, with permission filters inside the search; result states the commit it reflects |
 | `SELECT * FROM kb_v1.relations WHERE type = 'develops'` | SQL endpoint → query service: rewritten onto published views with row filters for the principal |
 | `ls /history/northwind-energy/` | FUSE or S3 gateway → query service: list the commits that changed the entry from its versioned rows, each file a read at that commit; rejected/ lists the entry’s rejected submissions that have not expired |
+
+**One entry namespace.** The file client or gateway pins the application’s grouping order and short field names. A layout value expands to a filter. A field name binds to one descriptor regardless of visible data. Multiple parents share one child ID and history. The query service alone determines membership, including the visible members with no group. It evaluates all steps at one snapshot with current visibility on each endpoint. A hop changes the set of IDs returned. Graph reads use the same edge rules when callers need the edges themselves. The [entry contract](05%20TuskDB%20interface%20specification.md#entry-namespace) also defines discovery, pagination and recursive enumeration. No directory writer or second membership store participates.
 
 ## Consistency and failure handling
 
@@ -226,7 +230,7 @@ A commit is real once its database transaction commits; everything else either h
 | Operation | Guarantee | How a client gets read-your-writes |
 | --- | --- | --- |
 | `commit` | Atomic and durable; serializable with respect to the preconditions it states | The response carries the commit ID |
-| `read`, files, views, SQL | Consistent snapshot at one commit; served from a replica, or in the single binary from a read transaction on the tenant’s file | Pass `min_commit`; the query service waits until a replica has applied that commit, up to a timeout |
+| `read`, files, entry queries, SQL | Consistent snapshot at one commit; served from a replica, or in the single binary from a read transaction on the tenant’s file | Pass `min_commit`; the query service waits until a replica has applied that commit, up to a timeout |
 | Graph queries | Version 1 traverses metadata at a snapshot. A graph projection is a later option | Use the same snapshot rules as `read` |
 | Search | Each index reports its applied commit | Pass `min_commit` to wait for all requested indexes |
 | Change feed | Every commit delivered at least once, in commit order within a tenant; consumers apply each seq once | Resume from the last cursor |
@@ -241,8 +245,8 @@ A commit is real once its database transaction commits; everything else either h
 | Feed publisher crashes | Committed rows wait in the change feed | Consumers reconnect to another instance and resume from their cursors; the relay leader restarts from its recorded position |
 | Projection builder crashes or falls behind | Search and graph answers lag; results report an older commit | Builder resumes from its last applied commit, or rebuilds from scratch |
 | An extractor in the upper layer fails | No representation is inserted; the revision stays without one, and a quote cannot be looked up in it until one exists | The extractor runs again; a representation is keyed by (blob, producer@version, config), so inserting it twice is harmless |
-| Re-anchoring falls behind | The new revision contributes no status until checked | Resume from the cursor. Each comparison names its revision, representation and matcher version, so completion order cannot change which revision a view selects |
-| Object storage unavailable | Metadata reads, views and SQL still work; page bodies, raw files and representations cannot be read; captures and commits that carry a new body fail | Clients retry; no metadata change is made without its blob |
+| Re-anchoring falls behind | The new revision contributes no status until checked | Resume from the cursor. Each comparison names its revision, representation and matcher version, so completion order cannot change which revision a query selects |
+| Object storage unavailable | Metadata reads, entry queries and SQL still work; page bodies, raw files and representations cannot be read; captures and commits that carry a new body fail | Clients retry; no metadata change is made without its blob |
 | Metadata DB primary unavailable (PostgreSQL) | All writes fail; reads continue from replicas at their last commit | Failover to the synchronous standby, which holds every acknowledged commit. Read replicas and the feed publisher replicate from that standby, never from the primary, so no reader or consumer can have seen a commit the standby lacks. A restore to an earlier point is the only way history goes back; consumers detect it because subscribe checks the commit ID of their last seq |
 | Single binary: the process dies, or the host is lost | A killed process recovers from SQLite’s write-ahead log, so each commit landed once or not at all. A lost host loses what was not yet copied off it | TuskDB provides a `backup` operation that writes a consistent copy of a tenant’s file, and it detects a restore: consumers learn of one because subscribe checks the commit ID of their last seq. When backups run, where they are kept and for how long is the operator’s management, and so is anything tighter: a log-shipping tool beside the binary, or a provider with synchronous replication, such as PostgreSQL. The recovery point is whatever that schedule gives |
 | Two merges of the same entry race | The second commit fails its write-conflict check; its updates are kept as a rejected submission | The writer re-reads and decides |
@@ -280,7 +284,7 @@ The rest of this section describes the distributed deployment, where the parts f
 | --- | --- | --- | --- | --- |
 | Adapters | S3 gateway, MCP server, HTTP API, SQL endpoint, each deployed on its own; FUSE runs on the client and calls the HTTP API | Public-facing; each protocol releases on its own schedule | Instances per adapter | None |
 | Commit engine | Commit pipeline, capture, blob collection and, where keys are on, key destruction | Sole writer of knowledge, source, history and control data on the primary; its latency is the commit path | Stateless instances; throughput bounded by the DB primary | DB primary (read and write); object storage (put, get, delete); key store (create, use and destroy data keys), only where per-blob keys are on |
-| Query service | Reads, views, graph queries, search, lookup\_quote | Replicas serve the data after a primary progress check for current access | Stateless instances plus DB replicas | DB replicas (read); projections (read); object storage (get); key store (use data keys), only where per-blob keys are on |
+| Query service | Reads, entry queries, graph queries, search, lookup\_quote | Replicas serve the data after a primary progress check for current access | Stateless instances plus DB replicas | DB replicas (read); projections (read); object storage (get); key store (use data keys), only where per-blob keys are on |
 | Feed publisher | Relay, subscribe streams, consumer cursors | Long-lived subscribe streams must not compete with request traffic; the relay needs one leader per shard | Instances for subscribe streams; relay leaders by tenant shard | A replica of the synchronous standby (outbox); the primary (feed cursors, relay position); the log system, when configured |
 | Re-anchoring worker | The feed consumer that compares anchors with new representations | It can lag or restart without touching the commit path | Instances per tenant shard | None: it reads anchors and representation text through the query service and writes through the commit engine |
 | Projection builders | One deployment per projection | Each projection can be upgraded, rebuilt or replaced alone | Per projection | Its own projection store; object storage (get); key store (use data keys), only where per-blob keys are on. It reads committed embeddings through the query service |
@@ -346,9 +350,9 @@ TuskDB behaves like a database server behind a connection pool: each agent or pe
 
 ### Scaling limits
 
-- **Commit rate per tenant.** A tenant’s commits serialize on its head row, so its ceiling is roughly one commit per lock hold: about 50 per second if a commit holds the lock for 20 ms, about 200 at 5 ms. The worked sizing in the pooling section needs about 4 per second. Large sessions commit in batches, a capture call batches files, commit.max\_updates and commit.max\_bytes bound how long one commit holds the lock, and commits run one at a time. Group commit is deferred: if measurements ever show a tenant near the ceiling, it can be added inside the PostgreSQL provider, letting concurrent commits share one lock acquisition, each in its own savepoint so one that fails rolls back alone, without changing the commit pipeline. Independent workstreams need no separate history: they share the tenant’s one history, isolated by sessions and given their own slices by views, as a semantic file system serves many virtual directories from one store.
+- **Commit rate per tenant.** A tenant’s commits serialize on its head row, so its ceiling is roughly one commit per lock hold: about 50 per second if a commit holds the lock for 20 ms, about 200 at 5 ms. The worked sizing in the pooling section needs about 4 per second. Large sessions commit in batches, a capture call batches files, commit.max\_updates and commit.max\_bytes bound how long one commit holds the lock, and commits run one at a time. Group commit is deferred: if measurements ever show a tenant near the ceiling, it can be added inside the PostgreSQL provider, letting concurrent commits share one lock acquisition, each in its own savepoint so one that fails rolls back alone, without changing the commit pipeline. Independent workstreams need no separate history: they share the tenant’s one history, isolated by sessions and given their own slices by entry queries, as a semantic file system serves many virtual directories from one store.
 - **Fan-out of re-anchoring.** A popular source with many anchors means many comparisons per new representation; the worker takes one source at a time and sends its statuses in calls of at most commit.max\_updates each.
-- **View caching (later).** Separate results by tenant, normalized query and selection, snapshot and effective access. A permission class must include credential restrictions. Check current grants, labels, erasure and redaction before reuse, including historical reads. Bypass the cache if visibility cannot be established from its key and current metadata.
+- **Query caching (later).** Separate results by tenant, normalized steps, remaining filter and hop budgets, selection options, snapshot and effective access. Include the layout for grouped results and both file options for rendered listings. A permission class must include credential restrictions. Check current grants, labels, erasure and redaction before reuse, including historical reads. Bypass the cache if visibility cannot be established from its key and current metadata.
 - **Small blobs on S3.** In version 1 every entry body is a blob, so a page read costs one storage request, which is a local file read with the default backend. Keeping bodies under `blob.inline_max` inline in the metadata database is a later item, built only if body reads from object storage measure slow (components and modules, section 6.3). Raw files and representations always go to object storage. Further performance work is deferred.
 
 ## Correctness: lessons from database systems
@@ -360,13 +364,13 @@ TuskDB is a database whose records are knowledge, so its correctness rests on me
 | Database mechanism | Where it appears here | What it guarantees | Northwind example |
 | --- | --- | --- | --- |
 | Commit record in the log (write-ahead logging, transactional outbox) | The change-feed row is written in the same transaction as the commit | No committed change is ever missing from the feed; replaying the log rebuilds every derived structure | c41 reaches the feed even if the publisher crashed right after the commit |
-| Multi-version snapshots (MVCC) | Commit IDs are snapshot versions; a view cursor also carries the session’s own visible commits | A reader sees whole commits, subject to current permissions and redactions | `/@c43/views/system/cited_source_id/src_9f/` |
+| Multi-version snapshots (MVCC) | Commit IDs are snapshot versions; a query cursor also carries the session’s own visible commits | A reader sees whole commits, subject to current permissions and redactions | `/@c43/entries/system:cited_source_id=src_9f/` |
 | Optimistic concurrency control | Preconditions checked when the commit runs | No lost updates; conflicts are reported, not merged silently | Step 4 of the overview’s walkthrough: the second agent gets a 409 |
 | Snapshot isolation and serializable isolation | Default: the commit engine rolls a commit back when another session wrote one of its conflict keys after the session’s base, so the first committer wins (snapshot-isolation-like). Opt-in: preconditions on everything read (serializable-like) | Write skew happens only when a writer accepts it | Two agents each delete one of two `works_with` relations, each assuming the other stays |
 | Foreign keys and deferred constraints | Strong relations refuse deletion of their target | No citation or `about` relation points at nothing | Deleting `src_9f` is refused while A7 exists, except through erasure |
 | Unique constraints | Slugs and aliases per tenant | A name always means one entry | “Northwind” cannot be claimed by two entries |
-| System catalog | Control-plane schemas, versioned | All components agree on kinds and relation types | `develops` means the same to writers, views and the graph engine |
-| Secondary indexes and materialized views | Projections and the view cache | Derived data is never the truth, is rebuildable, and states how current it is | Search answers carry the commit they reflect |
+| System catalog | Control-plane schemas, versioned | All components agree on kinds and relation types | `develops` means the same to writers, entry queries and the graph engine |
+| Secondary indexes and materialized views | Projections and the query cache | Derived data is never the truth, is rebuildable, and states how current it is | Search answers carry the commit they reflect |
 | Vacuum with a snapshot horizon | Blob collection deletes a pending blob only after all its holders expire, and a retired blob only after the backup retention delay | No blob that is still reachable is deleted | Body blobs of an unfinished session survive until it expires |
 | Write data first, then commit the pointer (shadow paging; Iceberg and Delta tables) | Blobs are put before the commit that references them | No two-phase commit across the database and S3; a crash leaves only unreferenced blobs | A failed commit after `put_blob` leaves garbage, never a dangling reference |
 | Idempotent redo | Idempotency keys on commits; representations keyed by input, producer and config | Retries never duplicate work | A timed-out agent retries and gets c41 back |
@@ -404,7 +408,7 @@ Version 1 relies on the invariant checkers, the property tests, the eight workfl
 ## Open questions
 
 - **Graph engine.** Which engine serves multi-hop queries, and how far may it lag the commit log?
-- **Atomic multi-file writes over a mount.** A mount is a session, and each save, rename or delete is one commit (design overview, Semantic file system ideas). Whether a mount should also offer one commit over several files is open; until then that uses the commit API.
+- **Atomic multi-file writes over a mount.** A mount is a session, and each accepted change to a member is one commit (design overview, Semantic file system ideas). Whether a mount should also offer one commit over several files is open; until then that uses the commit API.
 - **SQL surface.** Which tables and columns `kb_v1` publishes, and when a column change needs a new schema version.
 - **When to add the Kafka copy.** At what consumer count and fan-out should a deployment add the log-system copy beside subscribe?
 - **Performance targets.** Commit rate per tenant, read latency per access protocol and projection lag need numbers before capacity planning.

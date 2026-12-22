@@ -1,6 +1,6 @@
 # TuskDB design
 
-Design revision 4.1, draft · 21 December 2026
+Design revision 5.0, draft · 22 December 2026
 
 TuskDB is the storage layer under LLM wikis. It stores what writers commit, checks quotes against the text supplied for each source revision, coordinates concurrent writes and keeps their history.
 
@@ -8,9 +8,9 @@ TuskDB is the storage layer under LLM wikis. It stores what writers commit, chec
 
 An entry can carry a map of block IDs to ranges in its body. Clients supply the map directly or use Markdown paragraph markers through the file adapter. TuskDB checks the ranges and tracks citations across versions. Applications decide what belongs in each block.
 
-**[Browse a view](01%20TuskDB%20design%20overview.md#idea-1-the-path-is-the-query).** In `/views/outgoing/develops/` each directory names a value. Enter `solid-state-battery/` to see matching entries, then list `.fields/` for further filters. File clients and applications use the same [structured view queries](05%20TuskDB%20interface%20specification.md#view-queries).
+**[Query the wiki through paths](01%20TuskDB%20design%20overview.md#idea-1-the-path-is-the-query).** `domain=energy` tests a property. `develops=lfp-battery` tests a relationship. `develops/` follows that relationship to technology pages. Conditions joined by `/` apply to the same entry until a traversal changes the subject. A page under several parents shares one ID and history. All clients use the same [entry query](05%20TuskDB%20interface%20specification.md#entry-queries).
 
-Design revision 4.1 defines [name scopes](05%20TuskDB%20interface%20specification.md#names-and-scope), source identity and erasure. TuskDB is a working name pending the [release naming decision](08%20TuskDB%20development%20plan.md#open-decisions). “Version 1” still refers to the first product release. See also the [block map example](01%20TuskDB%20design%20overview.md#addressing-text-within-an-entry) and [commit contract](05%20TuskDB%20interface%20specification.md#block-maps-on-put).
+See the interface specification for [name scopes](05%20TuskDB%20interface%20specification.md#names-and-scope), source identity and erasure. TuskDB is a working name pending the [release naming decision](08%20TuskDB%20development%20plan.md#open-decisions). “Version 1” still refers to the first product release. See also the [block map example](01%20TuskDB%20design%20overview.md#addressing-text-within-an-entry) and [commit contract](05%20TuskDB%20interface%20specification.md#block-maps-on-put).
 
 ## Documents
 
@@ -27,16 +27,21 @@ Read them in order. Each one builds on those before it.
 | 07 | [System test design](07%20TuskDB%20system%20test%20design.md) | Invariant checkers, the eight workflow tests, fault and security cases |
 | 08 | [Development plan](08%20TuskDB%20development%20plan.md) | The version 1 plan and estimate, and the indicative full-scope plan |
 
-To get the design quickly, read “The design in one page”, “Walkthrough” and “Version 1 and later” in document 01.
+For a quick introduction, read [The design in one page](01%20TuskDB%20design%20overview.md#the-design-in-one-page), then follow two questions through Acme’s wiki.
+
+1. [Which claims depend on an old report?](01%20TuskDB%20design%20overview.md#walkthrough-the-northwind-report-end-to-end) Trace a sentence to a source revision and see what happens when the report changes.
+2. [Which partners develop which batteries?](01%20TuskDB%20design%20overview.md#walkthrough-finding-northwinds-battery-partners) Filter companies, follow links to technologies and see how one correction changes the directories.
+
+For the second example, the [interface specification](05%20TuskDB%20interface%20specification.md#entry-namespace) defines how paths bind to fields. The [SQLite experiment](research_notes/namespace.md#evidence-and-remaining-checks) checks the example today. [Workflow W6](07%20TuskDB%20system%20test%20design.md#w6-read-paths-agree-st-w6) describes how to test the same behavior through the planned file and query interfaces.
 
 ## What is in this folder
 
 | Path | Contents |
 | --- | --- |
-| `images/` | The figures the documents show, and `generate.py`, which redraws all of them (it needs `google-chrome` on the PATH) |
+| `images/` | The two walkthrough diagrams (`northwind.svg` and `partners.svg`) and 18 PNG figures. Run [`generate.py`](images/generate.py) with `google-chrome` on the PATH to redraw the PNGs |
 | `reports/` | [Comparison with existing systems](reports/TuskDB%20state%20of%20the%20art%20comparison.md), December 2026 |
-| `research_notes/` | The source notes behind that comparison |
+| `research_notes/` | The source notes behind that comparison and [the namespace design rationale](research_notes/namespace.md) with a [SQLite experiment](research_notes/namespace.sql) |
 
 ## Changing the design
 
-The documents describe the full design and mark what comes after version 1 as later. A change is made in the documents first, under the change control of the data design (section 13), and a figure that the change affects is redrawn by editing `images/generate.py`.
+The documents describe the full design and mark what comes after version 1 as later. Update the documents in place under [change control](04%20TuskDB%20data%20design%20IEEE%201016.md#13-change-control). Git keeps earlier drafts. Edit the walkthrough SVGs directly and regenerate affected PNGs from `images/generate.py`.

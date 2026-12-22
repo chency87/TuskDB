@@ -1,34 +1,20 @@
 # TuskDB: data design (IEEE 1016)
 
-Dec 21, 2026 · @Boss · Version 4.1, draft
+Dec 22, 2026 · @Boss · Version 5.0, draft
 
 **Scope.** This document describes the full data design. Version 1 creates the tables its features use (design overview, Version 1 and later); ops.raw\_blob\_keys, the rejected-submission table, `changed_blocks`, ops.blob\_inline, the `reference` capture mode and `hist.outbox.xact_id` arrive with the features that need them.
 
 ## 1. Document control
 
-This software design description follows IEEE 1016-2009. Proposed revision 4.1 updates the 4.0 draft under section 13. The document revision is independent of the first product release and its planned API, `tuskdb.v1`.
+This software design description follows IEEE 1016-2009. Maintain one current draft under [change control](#13-change-control). The document revision is independent of the first product release and its planned API, `tuskdb.v1`.
 
 | Field | Value |
 | --- | --- |
 | Document | TuskDB: data design |
 | Standard | IEEE 1016-2009, Software Design Descriptions |
-| Version | 4.1, draft |
+| Version | 5.0, draft |
 | Status | Draft |
 | Companion documents | [Design overview](01%20TuskDB%20design%20overview.md) (requirements R1–R5, concepts); [System architecture](02%20TuskDB%20system%20architecture.md) (components, invariants I1–I9); [Components and modules](03%20TuskDB%20components%20and%20modules.md) (modules, contracts, extension points) |
-
-### Change history
-
-| Version | Date | Change | Approved by |
-| --- | --- | --- | --- |
-| 0.1 | 2026-12-19 | First draft: conceptual, logical and physical models; lifecycles; traceability | Not yet approved |
-| 0.2 | 2026-12-20 | Alignment review: Entry replaces object; processor registrations; tenant settings in two levels; named feed cursors with the pull-based feed; quotas; one key per raw blob; sessions that commit several times; outbox retention independent of consumers; matcher version on anchor statuses; sessions as snapshot transactions whose write conflicts the commit engine detects, replacing stored session reads; one history per tenant, with proposal refs removed; erasure reported as an event; commits record their base and catalog version; feed cursors keep the commit ID of their seq; rejected submissions kept outside history until they expire | Not yet approved |
-| 0.3 | 2026-12-20 | Architecture review: write conflicts checked per conflict key; merged entries are redirected and their relations, aliases and slug move to the surviving entry; block IDs come from ^id markers; blobs record their holders and are retired explicitly, then deleted after the backup retention delay; derived blobs share their raw blob’s data key; erasure redacts anchors instead of deleting them; the outbox records transaction IDs for the relay; commits record a request hash; anchor statuses are kept per representation and matcher version; grants on tenants and kinds only; reference-only revisions keep their representations, not their bytes | Not yet approved |
-| 0.4 | 2026-12-21 | Design review: derivation edges record a block hash and a state (current, stale, dropped); put-block and remove-block with block-level conflict keys; access labels on entry versions and grants on labels; redaction of entry versions; indexes for reads at a base or a past commit; inline blobs; the key table; merges close relations that would repeat or join an entry to itself; SQLite as the default provider, with its mapping in section 7.7; no processors, jobs or processor registry, because representations are inserted by the upper layer; no quotas; embedding spaces and embeddings inserted by the upper layer; candidate passages on fuzzy anchor statuses; per-blob keys optional and off by default; inline bodies deferred; redaction may name the live version | Not yet approved |
-| 1.0 | 2026-12-21 | Final version: the eight design documents aligned with one another; figures redrawn from the final text | Document owner |
-| 2.0 | 2026-12-21 | Replace marker-derived IDs with a block map on each entry version. Update the commit, read and file contracts, figures and tests for R1 and I4. | Pending review |
-| 3.0 | 2026-12-21 | Define structured views, field and value navigation, and the snapshot and visibility rules for grouping. Existing tables supply all filters. | Pending review |
-| 4.0 | 2026-12-21 | Separate application names from system fields, qualify representation lookups by revision, and preserve provenance on erasure. | Pending review |
-| 4.1 | 2026-12-21 | Preserve retry results across concurrent calls and unchanged captures. | Pending review |
 
 ## 2. Introduction
 
@@ -140,7 +126,7 @@ The model groups entities by owner. Knowledge entities are versioned rows on one
 ### 6.1 Modeling rules
 
 1. **Every row belongs to one tenant.** `tenant_id` is the first part of every key, and no constraint or query crosses tenants. The keys listed in sections 6.2 to 6.6 leave it out.
-2. **One history per tenant.** Every commit lands on the tenant’s single history, whose latest commit the head row records; there are no branches. Workstreams share that history, as a semantic file system keeps one store: sessions isolate work in progress, and views give each workstream its own slice. Review before changes land is an upper-layer workflow on commits with checks (rationale in section 12).
+2. **One history per tenant.** Every commit lands on the tenant’s single history, whose latest commit the head row records; there are no branches. Workstreams share that history, as a semantic file system keeps one store: sessions isolate work in progress, and queries give each workstream its own slice. Review before changes land is an upper-layer workflow on commits with checks (rationale in section 12).
 3. **Versioned rows, never updates in place.** A change to a knowledge entity closes the current row (`to_seq` set to the commit) and inserts a new one (`from_seq` = the commit). A read at commit c sees rows with `from_seq ≤ c` and (`to_seq` empty or `> c`).
 4. **Sessions read a snapshot plus their own writes.** A session reads rows that were written at or before its base, or by its own commits, and not closed by either. The base moves only when the client refreshes the session, as a database transaction keeps one snapshot.
 5. **Immutable identity.** Entry, relation, anchor and source IDs are assigned once and never reused.
@@ -186,7 +172,7 @@ The model groups entities by owner. Knowledge entities are versioned rows on one
 | Source revision | `source_id`, `rev_no` | blob, media type, size, captured at, captured by, commit | `rev_no` increases by one; rows are never changed. For a reference-only source no bytes are stored: the row records the hash, size and media type the caller gives, and representations are inserted from the caller’s own copy |
 | Representation | `representation_id` | blob it was made from; producer, producer version and config hash, all three given by the extractor that inserted it; output blob, layout blob, extracted properties (JSON), commit | Unique on (tenant, blob, producer, version, config hash); the content of a key never changes |
 | Embedding space | name | dimension, distance (cosine, dot or euclidean) | Registered in the catalog by the tenant; every vector in a space has its dimension |
-| Embedding | target, space, text hash | target (a block of an entry, a whole entry, or a span of a representation), the vector, the text hash (the mapped normalized hash for a block), commit | Inserted by the upper layer with put-embeddings; one per target, space and text hash, replaced if inserted again. Serve a vector only if the target exists and its current hash matches the stored hash. The `system/missing_embedding` view checks mapped blocks, or the whole body if the map is empty. Deleted with its source on erasure, and with its entry version on redaction |
+| Embedding | target, space, text hash | target (a block of an entry, a whole entry, or a span of a representation), the vector, the text hash (the mapped normalized hash for a block), commit | Inserted by the upper layer with put-embeddings; one per target, space and text hash, replaced if inserted again. Serve a vector only if the target exists and its current hash matches the stored hash. A condition such as `system:missing_embedding=test-space/` checks mapped blocks, or the whole body if the map is empty. Deleted with its source on erasure, and with its entry version on redaction |
 | Anchor | `anchor_id` | source, revision, representation, matcher version, selectors (JSON: fragment, position, quote with prefix and suffix), quote hash, commit, redacted at | The quote occurred in the representation, under that matcher version, when the anchor was created (I4). Erasure clears the selectors, quote hash and representation reference together and records the redaction commit |
 | Anchor status | `anchor_id`, `rev_no`, `representation_id`, `matcher_version` | status on that later revision (exact, fuzzy, orphaned), candidates (the passages the matcher found there, each with selectors and a score; empty unless fuzzy), commit | Keyed by anchor, revision, representation and matcher version; a new matcher version adds rows and never changes old ones |
 | Derivation edge | `edge_id`, `from_seq` | entry, block, anchor, block hash (of the block’s normalized text when it was cited or confirmed), state (current, stale, dropped), `to_seq` | For unredacted versions, a current or stale edge has a mapped ID and a dropped edge has none. A different normalized hash makes the edge stale. Citing the same block and anchor again confirms the new hash. A commit that drops the block writes one in state dropped; if a later map restores the ID, the edge is current when the text hash matches and stale when it does not. No commit is refused for its effect on citations |
@@ -344,7 +330,7 @@ CREATE TABLE kb.relation_versions (
 CREATE UNIQUE INDEX relation_one_live ON kb.relation_versions (tenant_id, relation_id) WHERE to_seq IS NULL;
 CREATE INDEX relation_out ON kb.relation_versions (tenant_id, from_entry, type) WHERE to_seq IS NULL;
 CREATE INDEX relation_in  ON kb.relation_versions (tenant_id, to_entry, type)   WHERE to_seq IS NULL;
-CREATE INDEX relation_out_history ON kb.relation_versions (tenant_id, from_entry, type, from_seq);   -- views at a base or a past commit
+CREATE INDEX relation_out_history ON kb.relation_versions (tenant_id, from_entry, type, from_seq);   -- queries at a base or a past commit
 CREATE INDEX relation_in_history  ON kb.relation_versions (tenant_id, to_entry, type, from_seq);
 ```
 
@@ -443,7 +429,7 @@ CREATE INDEX derived_from_anchor ON src.derivation_edges (tenant_id, anchor_id) 
 CREATE INDEX derivation_of_block ON src.derivation_edges (tenant_id, entry_id, block_id) WHERE to_seq IS NULL;
 CREATE INDEX derived_from_anchor_history ON src.derivation_edges (tenant_id, anchor_id, from_seq);
 CREATE INDEX derivation_of_block_history ON src.derivation_edges (tenant_id, entry_id, block_id, from_seq);
-CREATE INDEX derivation_stale ON src.derivation_edges (tenant_id, entry_id) WHERE to_seq IS NULL AND state <> 'current';   -- /views/system/citation_state/stale/ and /views/system/citation_state/dropped/
+CREATE INDEX derivation_stale ON src.derivation_edges (tenant_id, entry_id) WHERE to_seq IS NULL AND state <> 'current';   -- /entries/system:citation_state=stale/ and /entries/system:citation_state=dropped/
 
 CREATE TABLE kb.embeddings (
   tenant_id   uuid   NOT NULL,
@@ -501,10 +487,10 @@ The partial indexes on `to_seq IS NULL` serve reads at the head. A session reads
 | Resolve a slug | `entry_live_slug` |
 | Resolve an alias | `alias_live`, then `redirect_live` until no redirect remains |
 | Read an entry at commit c | Primary key range: `from_seq ≤ c` and (`to_seq` empty or `> c`) |
-| `/views/outgoing/develops/solid-state-battery/` | `relation_in` on tenant, target and type returns the developers |
-| `/views/incoming/develops/quantumscape/` | `relation_out` on tenant, source and type returns the technologies |
+| `/entries/outgoing:develops=solid-state-battery/` | `relation_in` on tenant, target and type returns the developers |
+| `/entries/incoming:develops=quantumscape/` | `relation_out` on tenant, source and type returns the technologies |
 | Resolve a slug at a session’s base or a past commit | `entry_slug_history`, then the visibility rule |
-| A view at a session’s base or a past commit | `relation_in_history`, `relation_out_history`, then the visibility rule |
+| A selection at a session’s base or a past commit | `relation_in_history`, `relation_out_history`, then the visibility rule |
 | What did we write from this source? | `anchors_by_source` then `derived_from_anchor` |
 | Where does block `b7` come from? | `derivation_of_block` then the anchor’s primary key |
 | Serve subscribe for a tenant | `hist.outbox` primary key, from the consumer’s seq |
@@ -514,7 +500,11 @@ The partial indexes on `to_seq IS NULL` serve reads at the head. A session reads
 
 **Name comparisons.** Use UTF-8 byte order for identifier equality, ordering and paging across providers. Use `COLLATE "C"` on PostgreSQL UTF-8 text keys and `BINARY` on SQLite UTF-8 text keys. Keep these comparisons independent of the host locale. Live slugs and aliases share a conflict key. A duplicate across those two tables must fail under the head lock.
 
-**View membership and counts.** A [view query](05%20TuskDB%20interface%20specification.md#view-queries) reads versions visible at one snapshot. Current access and redactions apply before enumerating any field, value or entry. Group by the selected value and count distinct entry IDs. Multiple matching edges or representations cannot duplicate a file or inflate a count.
+**Entry namespace.** A [query](05%20TuskDB%20interface%20specification.md#entry-queries) starts with live entry versions at a snapshot. There are no stored folder rows, membership copies or per-directory aliases. Layout and short field names are file client options. Each additional parent uses a relation to the same entry ID. Adding or removing that edge alone writes no child entry version, blob or citation. A relation traversal returns each visible target once. Field discovery separately counts the distinct members that link to each target. Keep tenant-wide slug and alias uniqueness. A path, an ID and a rendered filename have different lifetimes.
+
+Within each filter run, evaluate conditions against the same entry. For two different targets of one relation, check existence separately for each target or group by entry and require every distinct target. A single edge cannot match both IDs. At a follow step use the current ID set as input, join authorized relation versions, project the opposite endpoint and deduplicate before resuming filtering. Outgoing traversal uses `relation_out`, incoming uses `relation_in`. A fixed target filter looks up the reverse index. Use historical indexes for past versions and check both directions for symmetric types.
+
+**Membership and counts.** Enforce current access, erasure and redaction before computing membership, fields, values, groups, follow targets or files. For each visible value count distinct current IDs that satisfy the additional predicate. A positive count below the full selection size narrows it. Compute before pagination. At the filter limit, return member files directly. Otherwise a grouped children page combines distinct visible grouping values and an anti-join for entries with no visible value, never testing for absence against hidden rows.
 
 - Use the same visible relation version for the type and endpoint. Check both entries, reversing the lookup for `incoming`. For a symmetric type check either endpoint and count each matching entry once.
 - Join `cited_source_id`, `citation_state` and `anchor_status` through one open derivation edge. Match the source’s latest visible revision. When it is the cited revision, use the anchor’s original exact match. Otherwise use only `src.anchor_status` rows visible for that revision and matcher. An unchecked revision contributes no status.
@@ -620,15 +610,9 @@ Before reopening a restored copy, apply section 9.2’s outstanding orders. A ba
 
 ## 10. Schema evolution
 
-Three kinds of schema change, each with its own versioning. None of them may rewrite history: a past commit must still read the way it read when it was made. Erasure is the one exception, and it is not a schema change (section 9.2).
+The initial schema includes block maps, revision-pinned anchors, tenant-scoped names, principal-scoped feed cursors and retry records for both committed and unchanged writes. Both providers use the same identity and visibility rules. The [entry namespace](05%20TuskDB%20interface%20specification.md#entry-namespace) derives membership from those records at a snapshot. It requires no stored paths or separate migration.
 
-**Proposed revision 4.1 (R2, I2, I3).** Record the requester and result IDs for committed requests and retain successful writes with no changes separately. This additive change applies to the initial schema on both providers. There is no deployed data to migrate. Documents 03, 05 and 06 specify replay and document 07 covers races and recovery in W1 and W3.
-
-**Revision 4.0 change request (R1, R3, R5, I4, I5, I9).** Names bind within a tenant and namespace. The feed cursor key includes its owning principal. Anchors retain their source and revision independently of a shared representation. Add `erased_seq` to sources and allow a null anchor representation reference only for a redacted anchor. The initial DDL includes these changes and explicit bytewise collation for name comparisons. There is no deployed database to migrate. The read and write contracts, restore procedure and W2, W5, W6 and W8 checks use the same rules.
-
-**Revision 3.0 change request (R3–R5, I5, I9).** View clients can discover fields and enumerate readable values as directories. The query service binds the structured request at a snapshot. Sections 6 and 7 already supply the required IDs and versions. No persisted path, new table or data migration is needed. Documents 01–03 and 05–08 cover the interface, execution, tests and rollout.
-
-**Revision 2.0 change request (R1, I4).** Clients need to address text without embedding a file format in the body. The initial schema uses `block_map` in place of the proposed `block_ids` column. The earlier schema has no deployed data to migrate. The first release uses the revised contract throughout, including fixtures and provider tests. No legacy marker reader is needed in the engine.
+After deployment, schema changes preserve historical reads subject to current access, erasure and redaction. The following rules apply to three kinds of change.
 
 | What changes | Versioned by | Example | Rule |
 | --- | --- | --- | --- |
@@ -681,7 +665,7 @@ Every requirement from the design overview and every invariant from the system a
 | Decision | Chosen | Rejected | Why |
 | --- | --- | --- | --- |
 | How history is stored | Versioned rows with `from_seq` and `to_seq` | Snapshots per commit; an event log replayed on read; database-native temporal tables | Reads at any commit use ordinary indexes; storage grows with changes, not with commits; works on any relational database |
-| Branching | One history per tenant, no branches; review before changes land is an upper-layer workflow on commits with checks | Branches with their own versioned rows; proposal refs holding changesets | Branch-aware reads need commit ancestry in every query; merges still serialize on the one history, so branches add no write throughput; staging, showing and committing reviewed changes needs nothing beyond commits, preconditions and views |
+| Branching | One history per tenant, no branches; review before changes land is an upper-layer workflow on commits with checks | Branches with their own versioned rows; proposal refs holding changesets | Branch-aware reads need commit ancestry in every query; merges still serialize on the one history, so branches add no write throughput; staging, showing and committing reviewed changes needs nothing beyond commits, preconditions and queries |
 | Commit order | Lock on the `head` row; `seq` = head + 1 | Database sequences; timestamps | Sequences leave gaps on rollback and can be read out of commit order; timestamps collide. The lock also sets the tenant’s write ceiling, roughly one commit per lock hold (about 50 to 200 per second); group commit raises it if a tenant ever nears it |
 | Entry identity | Immutable UUID in `kb.entries`, separate from versions | Slug as the key | Slugs change on rename and merge; history and redirects need an identity that never changes |
 | Deletion | A new version `in state deleted` | Removing rows | Past states stay readable and redirects stay valid; only erasure removes data |
@@ -694,7 +678,7 @@ Every requirement from the design overview and every invariant from the system a
 | Erasure of shared bytes | A blob is retired only when no live source holds its bytes. Where per-blob keys are on: one key per raw blob, destroyed on the same condition | One key per source | Identical bytes from two sources share one blob; with a key per source, erasing one source would destroy the other’s copy or leave its own readable |
 | Outbox retention | A retention period after the relay has passed an event; a lagging consumer resynchronizes from a snapshot | Keeping events until every named consumer has read them | An abandoned consumer would hold back pruning forever, as an inactive PostgreSQL replication slot holds back the log |
 | Default concurrency | Snapshot isolation in the commit engine over conflict keys (entries, relations, relation ends, names, blocks): a commit rolls back if another session wrote one of its keys after the session’s base; the session’s own commits never conflict | Storing every read of a session; versions carried by the client | A database detects write conflicts itself and rolls the transaction back; clients carry nothing, and reads stay on replicas with nothing written per read. Serializable behavior stays opt-in, through checks on entries only read |
-| Merge | A redirect for the merged entry’s ID; its relations, aliases and slug move to the surviving entry in the same commit | A redirect alone, with relations still naming the merged entry | Relations left on the merged entry would be missing from views of the surviving one and would point strong relations at an entry no longer live; moving them is a versioned change, so a revert restores them exactly |
+| Merge | A redirect for the merged entry’s ID; its relations, aliases and slug move to the surviving entry in the same commit | A redirect alone, with relations still naming the merged entry | Relations left on the merged entry would be missing from queries of the surviving one and would point strong relations at an entry no longer live; moving them is a versioned change, so a revert restores them exactly |
 | Relay order | The transaction ID recorded in each outbox row; the relay reads below the oldest running transaction | An identity column read below a watermark | Identity values are taken at insert, not at commit, so a transaction that commits late with a smaller value would be skipped forever |
 | Blob deletion | Holders with expiry for pending blobs; explicit retirement, then the backup retention delay, for referenced ones | Scanning for blobs that no committed row references; one owning session per blob | History keeps every committed row, so a scan finds almost nothing and cannot see what a retained backup references; one owner per blob lets a second uploader lose its blob |
 | Keys of derived blobs | Where per-blob keys are on: representation outputs share their raw blob’s data key | The tenant’s key | Destroying one key must also make the extracted text unreadable, including in backups |
@@ -714,7 +698,7 @@ This document is the baseline for the data design: a change to any table, constr
 
 1. **Propose.** Open a change request that states the change, the requirement or invariant it serves (section 11), its migration plan (section 10.1), and its effect on companion documents.
 2. **Review.** At least one owner of the affected component and one reviewer from another component review it. Changes to sections 7.4, 9 or 11 also need the owner of the correctness tests.
-3. **Approve.** On approval, the version number rises (minor for additive changes, major for anything a reader must adapt to) and a row is added to the change history in section 1.
+3. **Approve.** Record approval in the change request and update the current document in place. Use the version step below. Git preserves earlier revisions.
 4. **Implement.** Migrations reference the version they implement; the reference DDL in section 7 is updated in the same change.
 5. **Verify.** The tests listed in section 11.2 for the affected invariants run before the change is released.
 
@@ -728,6 +712,6 @@ This document is the baseline for the data design: a change to any table, constr
 
 | Issue | Options | Affects |
 | --- | --- | --- |
-| Valid time on relations | Add `valid_from` and `valid_to` columns; or keep valid time as ordinary relation properties | `kb.relation_versions`, views, history queries |
+| Valid time on relations | Add `valid_from` and `valid_to` columns; or keep valid time as ordinary relation properties | `kb.relation_versions`, entry queries, history queries |
 | Partitioning large tenants | Partition versioned tables by tenant; or by tenant and `from_seq` range | Physical model, backups |
 | Content hashes after erasure | Keep the hash of an erased blob in `src.revisions`, as now; or replace it with a random value at erasure, if a hash of guessable content counts as personal data | `src.revisions`, I7, deduplication |
