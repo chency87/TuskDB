@@ -166,7 +166,7 @@ f.dgroup(42, 86, 1258, 154, "Upper layer: outside TuskDB")
 for x, t in zip(x5, ["Ingest agents", "Gardener agents", "Extractors, embedders", "Q&A apps", "Connectors"]):
     f.box(x, 156, 222, 62, None, [t], lsize=20)
 f.arrow([(672, 240), (672, 280)])
-f.group(42, 284, 1258, 154, "Adapters: authenticate and translate, no business rules")
+f.group(42, 284, 1258, 154, "Adapters: translate and pass on the credential, no rules")
 for x, (t, k) in zip(x5, [("File tree, FUSE", "muted"), ("MCP server", "muted"), ("HTTP / SDK", "muted"), ("S3 gateway (later)", "dashed"), ("SQL (later)", "dashed")]):
     f.box(x, 354, 222, 62, None, [t], k, lsize=21)
 f.arrow([(672, 438), (672, 478)])
@@ -183,6 +183,32 @@ for x, t in zip([70, 474, 878], ["Metadata DB", "Object storage", "Projections"]
     f.box(x, 828, 374, 62, None, [t], "muted", lsize=21)
 f.foot(958, ["Accent: the only writer of knowledge, source, history and control data. The metadata DB is SQLite by default.",
              "Extractors, embedders and connectors are clients like any other; TuskDB opens no raw file."])
+f.save()
+
+# ---------------------------------------------------------------- 02 request order
+f = Fig("02-request-order", 1080, "Every request crosses the same boundaries in the same order")
+f.box(42, 96, 1258, 84, "Adapter: HTTP, MCP, mount", ["translates the protocol and passes on the credential, unjudged"])
+f.group(42, 236, 1258, 292, "Guard: the one entrance to a core service", right=True)
+f.arrow([(231, 182), (231, 280)])
+f.box(70, 284, 322, 88, "1. Authenticate", ["who is calling?"])
+f.box(420, 284, 322, 88, "2. Admit", ["is there room?"])
+f.arrow([(394, 328), (416, 328)])
+f.text(770, 335, "needs only the credential", 20, SUB)
+f.arrow([(581, 374), (581, 392), (231, 392), (231, 412)])
+f.box(70, 416, 322, 88, "3. Permission", ["does the credential list it?"], "accent")
+f.box(420, 416, 322, 88, "4. Limits", ["is it too large?"])
+f.box(770, 416, 322, 88, "5. Form", ["is it valid?"])
+f.arrow([(394, 460), (416, 460)])
+f.arrow([(744, 460), (766, 460)])
+f.box(42, 600, 1258, 84, "6. Operation: commit, query, capture, feed", ["decides which rows and blobs change; accepts only a permit"])
+f.arrow([(931, 506), (931, 596)], label="permit", lpos=(947, 572))
+f.box(42, 750, 800, 88, "7. Metadata store", ["permission by row: inside the query, or under the commit lock"], "accent")
+f.arrow([(442, 686), (442, 746)])
+f.box(42, 904, 800, 84, "8. Database engine", ["SQL and transactions"], "muted")
+f.arrow([(442, 840), (442, 900)])
+f.box(912, 904, 388, 84, "8. Blob storage", ["bytes under a key"], "muted")
+f.arrow([(1106, 686), (1106, 900)])
+f.foot(1038, ["Accent: where permission is decided, by one set of rules. A refusal at any step ends the request."])
 f.save()
 
 # ---------------------------------------------------------------- 02 data plane
@@ -214,43 +240,18 @@ f.foot(858, ["Solid: synchronous call. Short dashes: in-process library. Long da
 f.save()
 
 # ---------------------------------------------------------------- 02 change feed
-f = Fig("02-change-feed", 650, "Commits always write the outbox; subscribe reads it, Kafka gets an optional copy")
-f.group(42, 92, 460, 246, "One commit transaction (c41)")
-f.box(70, 162, 404, 64, None, ["Knowledge rows"], "muted", lsize=21)
-f.box(70, 248, 404, 64, "Outbox row: c41", kind="accent", tsize=21)
-f.box(558, 198, 354, 98, "Feed publisher", ["serves subscribe(from_seq)"])
-f.arrow([(476, 280), (554, 280)])
-f.arrow([(476, 258), (524, 258), (524, 142), (964, 142)])
-f.box(968, 92, 332, 98, "Relay (later, optional)", ["in transaction order"], "dashed")
-f.box(968, 240, 332, 98, "Kafka copy (later)", ["partitioned by tenant"], "dashed")
-f.box(968, 396, 332, 98, "Kafka readers", ["deduplicate by commit ID"], "dashed")
-f.arrow([(1134, 190), (1134, 236)])
-f.arrow([(1134, 338), (1134, 392)])
-f.arrow([(736, 296), (736, 360)], head=False)
-f.arrow([(180, 360), (772, 360)], head=False)
-for x in (180, 477, 772):
-    f.arrow([(x, 360), (x, 392)])
-for x, t in zip((42, 337, 632), ("Re-anchoring worker", "Projection builders", "Upper-layer consumers")):
-    f.box(x, 396, 280, 70, None, [t], lsize=21)
-f.foot(552, ["A cursor records the sequence and commit ID for one tenant, principal and consumer name.",
-             "Accent: the record that makes delivery reliable. The relay and the Kafka copy run only when a log system is configured."], dark_first=True)
-f.save()
-
-# ---------------------------------------------------------------- 02 connections and pools
-f = Fig("02-connections-and-pools", 450, "Hundreds of agent sessions share a few dozen database connections")
-xs5 = [42, 300, 558, 816, 1074]
-cells = [("Clients", ["agents and people", "one channel each"], "plain", "540 clients"),
-         ("Adapters", ["multiplexed streams", "one rate limit per tenant"], "plain", "8 instances"),
-         ("Services", ["sessions are rows", "nothing held"], "accent", "500 open sessions"),
-         ("Pools", ["write: per transaction", "read: per query"], "plain", "4 × 16 write conns"),
-         ("Stores", ["DB primary", "replicas, storage"], "plain", "64 on the primary")]
-for x, (t, ls, k, n) in zip(xs5, cells):
-    f.box(x, 112, 226, 128, t, ls, k, lsize=19)
-    f.text(x + 113, 290, n, 20, INK, anchor="middle")
-for x in xs5[:-1]:
-    f.arrow([(x + 228, 176), (x + 254, 176)])
-f.foot(350, ["Numbers under the boxes are an illustrative sizing for the distributed deployment, not targets.",
-             "Accent: the rule that makes pooling work. A session holds no connection, lock or transaction between calls."])
+f = Fig("02-change-feed", 560, "Every commit writes the outbox; every consumer reads it through subscribe")
+f.group(42, 92, 600, 246, "One commit transaction (c41)")
+f.box(70, 162, 544, 64, None, ["Knowledge rows"], "muted", lsize=21)
+f.box(70, 248, 544, 64, "Outbox row: c41", kind="accent", tsize=21)
+f.box(800, 231, 500, 98, "Feed publisher", ["serves subscribe(from_seq)"])
+f.arrow([(616, 280), (796, 280)])
+f.arrow([(1050, 329), (1050, 366), (238, 366)], head=False)
+for x in (238, 671, 1050):
+    f.arrow([(x, 366), (x, 396)])
+for x, t in zip((42, 475, 908), ("Re-anchoring worker", "Projection builders", "Upper-layer consumers")):
+    f.box(x, 400, 392, 64, None, [t], lsize=21)
+f.foot(512, ["A cursor records the sequence and commit ID for one tenant, principal and consumer name. Accent: what makes delivery reliable."])
 f.save()
 
 # ---------------------------------------------------------------- 02 write and cite
@@ -273,6 +274,7 @@ f.save()
 
 # ---------------------------------------------------------------- 03 blob pipeline
 f = Fig("03-blob-pipeline", 620, "A backend implements only its own operations; shared stages wrap every backend the same way")
+xs5 = [42, 300, 558, 816, 1074]
 st = [("Tenant scope", "prefix every key", "plain"), ("Hash, dedupe", "skip if present", "plain"), ("Encrypt", "only if keys are on", "dashed"),
       ("Chunk", "only if size limit", "dashed"), ("Retry, metrics", "timeouts, traces", "plain")]
 for x, (t, s, k) in zip(xs5, st):
@@ -321,7 +323,7 @@ f.arrow([(688, 177), (724, 177)])
 f.arrow([(1014, 177), (1050, 177)])
 f.arrow([(527, 226), (527, 350)], label="calls through", lpos=(543, 296))
 f.box(368, 354, 318, 98, "Provider traits", ["stores, blobs, feed sink"])
-f.box(728, 354, 330, 98, "Providers", ["SQLite, PostgreSQL, S3, memory"])
+f.box(728, 354, 330, 98, "Providers", ["SQLite, DuckDB, PostgreSQL, S3"])
 f.arrow([(728, 403), (690, 403)], label="implements", lpos=(708, 476), lanchor="middle")
 f.box(42, 532, 1258, 76, None, ["Composition root: chooses providers and backends and wires every layer; nothing depends on it"], "muted", lsize=21)
 f.foot(664, ["Arrows show code dependencies. Accent: pure code with no I/O, testable in isolation."])
@@ -336,8 +338,8 @@ cols = [255, 517, 779, 1041]
 for x, t in zip(cols, ("API", "Application", "Domain", "Provider traits")):
     f.text(x + 123, 326, t, 20, INK, "bold", "middle")
 mm = [("Commit engine", 170, [["api"], ["sessions", "pipeline", "capture", "anchors, admin", "maintenance"], ["updates (handlers)", "identity", "citations"], ["MetadataStore", "BlobStore", "CatalogReader", "KeyManager (optional)"]]),
-      ("Query service", 224, [["api"], ["resolve", "snapshot", "render", "entries, search", "graph, quotes", "history", "system (sys schema)"], None, ["SnapshotStore", "BlobStore", "ProjectionReader"]]),
-      ("Feed publisher", 118, [["api (subscribe, ack,", "cursor)"], ["relay", "cursors"], [], ["OutboxReader", "CursorStore", "FeedSink (backend)"]]),
+      ("Query service", 224, [["api"], ["resolve", "snapshot", "read", "entries, search", "graph, quotes", "history", "system (sys schema)"], None, ["SnapshotStore", "BlobStore", "ProjectionReader"]]),
+      ("Feed publisher", 118, [["api (subscribe, ack,", "cursor)"], ["cursors"], [], ["OutboxReader", "CursorStore"]]),
       ("Re-anchoring\nworker", 114, [[], ["runner"], ["match"], ["core API client"]]),
       ("Projection\nbuilders", 90, [[], ["runner"], [], ["Projection (backend)"]]),
       ("Control plane", 90, [["api"], ["distribution"], ["schemas", "settings"], ["CatalogStore"]])]
@@ -362,9 +364,9 @@ yb = y - 14
 f.arrow([(640, yb), (640, yb + 28)])
 f.arrow([(902, yb), (902, yb + 28)])
 y = yb + 32
-f.box(42, y, 1258, 92, "Common library: pure, no I/O", ["model, preconditions, anchoring, blocks, query, policy, schema, addressing"], "accent", align="left")
+f.box(42, y, 1258, 92, "Common library: pure, no I/O. Security: policy, authentication, keys", ["common: model, preconditions, anchoring, blocks, query, schema, addressing"], "accent", align="left")
 f.box(42, y + 106, 1258, 70, None, ["Contracts include the public API, private RPCs, feed events and SQL schemas."], "muted", lsize=21)
-f.box(42, y + 190, 1258, 92, "Providers and backends: implement provider traits", ["SQLite, PostgreSQL, local files or S3, Kafka copy of the feed, projection engines, keys, identity"], align="left")
+f.box(42, y + 190, 1258, 92, "Providers and backends: implement provider traits", ["SQLite, DuckDB or PostgreSQL drivers, local files or S3, projection engines, keys, identity"], align="left")
 cy, ch = ys["Commit engine"]
 f.arrow([(1300, y + 236), (1322, y + 236), (1322, cy + 70), (1306, cy + 70)])
 ry, rh = ys["Re-anchoring\nworker"]
@@ -422,7 +424,7 @@ f.text(42, 316, "Blob", 21, INK, "bold")
 bx = [248, 460, 672, 884, 1096]
 for x, t in zip(bx, ("pending", "referenced", "retired", "deleting", "removed")):
     pill(x, 280, t, t == "removed", 176)
-for x, t in zip(bx[:-1], ("commit", "retire", "after retention", "deleted")):
+for x, t in zip(bx[:-1], ("commit", "retire", "next pass", "deleted")):
     f.arrow([(x + 178, 309), (x + 208, 309)])
     f.text(x + 194, 264, t, 20, SUB, anchor="middle")
 f.arrow([(336, 340), (336, 362), (972, 362), (972, 342)])
@@ -456,7 +458,7 @@ f.box(42, 248, 318, 70, "commit-api"); f.box(418, 248, 318, 70, "runtime-service
 f.box(42, 389, 318, 70, "commit-app"); f.box(418, 389, 318, 70, "contracts-rs")
 f.box(42, 531, 318, 70, "commit-domain")
 f.box(418, 531, 388, 126, "Trait crates", ["commit-traits", "blob-trait, keys-trait"])
-f.box(920, 531, 380, 156, "Providers and backends", ["commit-store-sqlite or -pg", "blob-localfs or blob-s3", "keys backend (optional)"])
+f.box(920, 531, 380, 156, "Providers and backends", ["metadata-sql: SQLite, DuckDB", "or PostgreSQL driver", "blob-localfs or blob-s3, keys (optional)"])
 f.box(42, 729, 318, 70, "common-*")
 f.arrow([(424, 178), (424, 212), (201, 212), (201, 244)])
 f.arrow([(576, 178), (576, 244)])
@@ -542,9 +544,9 @@ f.save()
 # ---------------------------------------------------------------- 08 gantt
 D = datetime.date
 pk = [("1.1 Repository, CI, roots", D(2027, 1, 4), D(2027, 1, 29), 0, 1), ("1.2 Contracts", D(2027, 1, 4), D(2027, 2, 12), 1, 1),
-      ("1.3 Traits, memory providers", D(2027, 1, 18), D(2027, 2, 26), 0, 1), ("1.4 Protocol models (TLA+)", D(2027, 1, 11), D(2027, 3, 19), 0, 1),
+      ("1.3 Traits, metadata store", D(2027, 1, 18), D(2027, 2, 26), 0, 1), ("1.4 Protocol models (TLA+)", D(2027, 1, 11), D(2027, 3, 19), 0, 1),
       ("2.1 Common library, part 1", D(2027, 1, 18), D(2027, 3, 12), 0, 2), ("2.2 Common library, part 2", D(2027, 2, 15), D(2027, 4, 23), 0, 2),
-      ("3.1 Commit pipeline", D(2027, 2, 15), D(2027, 4, 9), 1, 3), ("3.2 SQLite store, single binary", D(2027, 4, 12), D(2027, 6, 4), 1, 3),
+      ("3.1 Commit pipeline", D(2027, 2, 15), D(2027, 4, 9), 1, 3), ("3.2 Single binary on SQLite", D(2027, 4, 12), D(2027, 6, 4), 1, 3),
       ("3.3 Capture, representations", D(2027, 5, 17), D(2027, 7, 9), 1, 3), ("3.4 Identity", D(2027, 6, 7), D(2027, 7, 30), 0, 3),
       ("3.5 Erasure and maintenance", D(2027, 7, 12), D(2027, 9, 10), 1, 3), ("3.6 PostgreSQL, distributed", D(2027, 7, 12), D(2027, 9, 17), 0, 3),
       ("4.1 Simulation and checkers", D(2027, 3, 1), D(2027, 5, 7), 0, 4), ("4.2 Staging and scenarios", D(2027, 5, 3), D(2027, 9, 10), 0, 4),

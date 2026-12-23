@@ -1,0 +1,82 @@
+syntax = "proto3";
+
+package tuskdb.v1;
+
+import "google/api/annotations.proto";
+import "tuskdb/v1/query.proto";
+import "tuskdb/v1/types.proto";
+
+// Adapter operations. The codec translates logical paths to the core API.
+service FileService {
+  rpc Ls(LsRequest) returns (LsResponse) {
+    option (google.api.http) = {
+      post: "/v1/ls"
+      body: "*"
+    };
+  }
+  rpc ReadFile(ReadFileRequest) returns (ReadFileResponse) {
+    option (google.api.http) = {
+      post: "/v1/read_file"
+      body: "*"
+    };
+  }
+  rpc WriteFile(WriteFileRequest) returns (WriteFileResponse) {
+    option (google.api.http) = {
+      post: "/v1/write_file"
+      body: "*"
+    };
+  }
+}
+message FileOptions {
+  repeated Field layout = 1;
+  map<string, Field> short_names = 2;
+}
+message LsRequest {
+  string path = 1;
+  FileOptions options = 2;
+  ReadOptions read = 3;
+  optional uint32 page_size = 4;
+  optional string cursor = 5;
+}
+message DirectoryItem {
+  string name = 1;
+  bool directory = 2;
+  Member member = 3;
+  QueryStep action = 4;
+  optional uint64 count = 5;
+  optional bool narrows = 6;
+}
+message LsResponse {
+  CommitRef at = 1;
+  string snapshot = 2;
+  repeated DirectoryItem items = 3;
+  optional string next_cursor = 4;
+}
+message ReadFileRequest {
+  string path = 1;
+  FileOptions options = 2;
+  ReadOptions read = 3;
+}
+message ReadFileResponse {
+  CommitRef at = 1;
+  bytes data = 2;
+  optional string binding = 3;
+  bool read_only = 4;
+}
+message WriteFileRequest {
+  string path = 1;
+  FileOptions options = 2;
+  optional string session = 3;
+  string idempotency_key = 4;
+  bytes data = 5;
+  oneof intent {
+    string binding = 6;
+    bool create = 7;
+  }
+  optional string front_matter_mode = 8;
+}
+message WriteFileResponse {
+  CommitRef commit = 1;
+  optional string binding = 2;
+  repeated string warnings = 3;
+}

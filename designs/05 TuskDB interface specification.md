@@ -17,16 +17,28 @@ The core API has four groups of operations — sessions and capture, commit, rea
 
 Conventions that hold for every operation:
 
-- **Credential and tenant.** Every call carries a credential; the principal and tenant come from it, never from the request body. An agent acting for a person uses a credential scoped down from that person’s grants.
-- **Idempotency.** `commit`, `capture` and administrative writes that create commits take an `idempotency_key` unique within the tenant’s retained history. Bind it to the authenticated requesting principal, operation and canonical request, including session or explicit base, ordered updates, block maps and content hashes. Exclude transport headers, credentials and deadlines. A matching retry returns the recorded IDs and outcome subject to current authorization. Another caller or payload gets `idempotency_mismatch` without any stored result. Refusals leave the key free. Successful unchanged captures and commits consisting only of identical representation uploads consume their keys without advancing history. They return existing IDs and omit the new commit reference.
-- **Other calls.** Uploads deduplicate by content within a tenant. Acknowledgements advance monotonically. Closing a session twice succeeds for its owner. Opening a session allocates a new lease on each call and refreshing it reads the current head again. Check the operation’s state before repeating other administrative calls after an uncertain response.
-- **Deadlines.** Every call carries a deadline. The server never starts work it cannot finish in time, and returns overloaded when admission is full, or rate\_limited when the tenant’s rate limit is reached, each with a retry-after hint.
-- **Reading at a commit.** Snapshot reads select `at`, a session or the latest applied commit as in section 5. `min_commit` is a lower bound on provider progress. It never moves an explicit snapshot or refreshes a session. Send the last observed commit ID for read-your-writes. Search uses the indexes and rejects historical reads. Responses identify the state used.
-- **Paging.** List-like reads return a cursor pinned, by commit ID, to the commit the listing started at, so pages never mix two states, and a cursor issued before a database restore is refused instead of being read against a different commit.
-- **Versioning.** Fields and operations are only added within tuskdb.v1. Every list that can grow (update types, event types, error kinds) is a protobuf `oneof` or an enum with an unspecified zero value; cases are only added, and a removed case is reserved, never reused. Clients ignore event cases and fields they do not know. The server refuses an update case it does not know with unsupported\_update. A breaking change starts tuskdb.v2, served beside tuskdb.v1 until clients have moved.
-  - **Discovery.** `describe` returns the tuskdb.v1 minor version and what this deployment supports for the caller’s tenant: update types, event types, error kinds, renderers and access protocols (the SQL endpoint exists only on PostgreSQL). SDKs and adapters check it instead of assuming.
+- **Credential and tenant.** Every call carries a credential; the principal and tenant come from it, never from the request body. Only the operator’s calls (section 8) name another tenant. An agent acting for a person uses a credential scoped down from that person’s grants.
+- **Permission per operation.** The credential must list the permission, and the principal’s grants must cover each entry it is used on (section 8).
 
-Examples below use the HTTP/JSON form and the Northwind corpus of the test design.
+  | Operation | Permission |
+  | --- | --- |
+  | Every read, `subscribe`, `cursor`, `ack` | `read` |
+  | `commit` | Per update: `represent` for put-representation, `embed` for put-embeddings, `write` for every other. `cite` also needs `read` on the source |
+  | `capture` | `write` |
+  | `put_blob` | `write` or `represent` |
+  | `open_session`, `refresh_session`, `close_session`, `describe` | Any valid credential |
+  | Admin operations | `admin` |
+- **Idempotency.** `commit`, `capture` and administrative writes that create commits take an `idempotency_key`. A key is scoped by tenant and authenticated requesting principal: the same key from another principal is a different key. Bind it to the operation and canonical request, including session or explicit base, ordered updates, block maps and content hashes. Exclude transport headers, credentials and deadlines. A matching retry returns the recorded IDs and outcome subject to current authorization: the caller must still hold each permission the request uses on some kind and label, and the entries it names are not checked again. The same principal reusing the key with another request gets `idempotency_mismatch` without any stored result. An outcome is kept as long as its commit remains in history (section 8, history truncation). Refusals leave the key free. Successful unchanged captures and commits consisting only of identical representation uploads consume their keys without advancing history. They return existing IDs and omit the new commit reference.
+- **Other calls.** Uploads deduplicate by content within a tenant. Acknowledgements advance monotonically. Closing a session twice succeeds for its owner. Opening a session allocates a new lease on each call and refreshing it reads the current head again. Check the operation’s state before repeating other administrative calls after an uncertain response.
+- **Deadlines.** Every call carries a deadline. The server returns rate\_limited when the tenant’s rate limit is reached, with a retry-after hint. A bound on requests in progress, answered with overloaded, comes with the server.
+- **Reading at a commit.** Snapshot reads select `at`, a session or the latest applied commit as in section 5. `min_commit` names a commit that must be there already. It never moves an explicit snapshot or refreshes a session. Send the last observed commit ID for read-your-writes. Search uses the indexes and rejects historical reads. Responses identify the state used.
+- **Paging.** List-like reads return a cursor pinned, by commit ID, to the commit the listing started at, so pages never mix two states, and a cursor issued before a database restore is refused instead of being read against a different commit.
+- **Versioning.** Fields and operations are only added within tuskdb.v1. Every list that can grow (update types, event types, error kinds) is a protobuf `oneof` or an enum with an unspecified zero value; cases are only added, and a removed case is reserved, never reused. Clients ignore event cases and fields they do not know. JSON parsing ignores unknown fields and enum values, so an update case the server does not know arrives empty, and the server refuses it with unsupported\_update. A breaking change starts tuskdb.v2, served beside tuskdb.v1 until clients have moved.
+  - **Discovery.** `describe` returns the tuskdb.v1 minor version and what this deployment supports for the caller’s tenant: update types, event types, error kinds, access protocols (the SQL endpoint exists only on PostgreSQL) and matcher versions with their declared candidate floor and maximum candidates. SDKs and adapters check it instead of assuming.
+
+Examples use the Northwind corpus. HTTP bodies use the field names in [the schemas](../contracts/proto/tuskdb/v1/). Use POST with the whole request under `/v1/<operation>` except for GET `/v1/describe` and the two POST bodies described under [entry queries](#entry-queries). `put_blob` takes a stream of upload frames. Only the first frame supplies the session, hash and size. `subscribe` streams one response per commit. Binary fields use base64 in JSON.
+
+A request selects a commit with `{"seq":"53"}` or `{"id":"0195…"}`. A returned commit reference carries both fields. The shorthand `c53` belongs to paths and prose. ProtoJSON emits 64-bit integers as decimal strings and accepts numeric inputs in range. The identifiers and hashes in examples are abbreviated.
 
 ## 2. Identifiers
 
@@ -50,7 +62,7 @@ Paths used by the file, S3 and MCP protocols are names, not identifiers: /entrie
 
 ### Names and scope
 
-A name is unique within its owner’s scope. The core compares names by their exact UTF-8 bytes, with no case folding, trimming or implicit Unicode normalization. Names must be nonempty and contain no NUL. This constraint applies to identifiers, including filterable property keys. String values may be empty. Slugs retain the restricted spelling above. The wire contract distinguishes IDs from names with separate alternatives. Where either form is accepted, use `{"name":"northwind-energy"}` or `{"entry_id":"ent_nw"}`. A newly created slug in a commit can be referenced by name by later updates in that commit. The short IDs in examples stand for opaque IDs. A client never guesses the alternative from a prefix.
+A name is unique within its owner’s scope. The core compares names by their exact UTF-8 bytes, with no case folding, trimming or implicit Unicode normalization. A name has 1 to 255 bytes and contains no NUL. This applies to every identifier, including slugs, aliases, block IDs, property keys and idempotency keys. A source's origin is not a name: it can be a long URL, and has 1 to 2,048 bytes. Anything longer is refused with `invalid_update`. String values may be empty and contain no NUL. Slugs retain the restricted spelling above. The wire contract distinguishes IDs from names with separate alternatives. Where either form is accepted, use `{"name":"northwind-energy"}` or `{"entry_id":"ent_nw"}`. A newly created slug in a commit can be referenced by name by later updates in that commit. The short IDs in examples stand for opaque IDs. A client never guesses the alternative from a prefix.
 
 | Scope | Names that must be distinct |
 | --- | --- |
@@ -59,7 +71,7 @@ A name is unique within its owner’s scope. The core compares names by their ex
 | Application data | A property key belongs to its object. A relation name belongs to the catalog. Either can equal a system field, directory or each other |
 | File adapter | Root directories, dot commands and metadata files occupy fixed positions. Each configured short field name denotes exactly one descriptor within the file client’s configuration |
 
-For example, `/entries/property:access_label=internal/` tests a writer’s property. `/entries/system:access_label=internal/` tests the recorded access label. Access requires grants on both the kind and the current label. A property called `system` has no special privileges.
+For example, `/entries/property:access_label=internal/` tests a writer’s property. `/entries/system:access_label=internal/` tests the recorded access label. Access requires grants on both the current kind and the current label. A property called `system` has no special privileges.
 
 ## 3. Sessions, blobs and capture
 
@@ -67,41 +79,41 @@ A session is a snapshot for reading and a base for conflict checks; it holds no 
 
 | Operation | Request | Result |
 | --- | --- | --- |
-| open\_session | ttl | session ID, base (the latest commit), expires at |
+| open\_session | ttl, any positive duration | session ID, base (the latest commit), expires at. No call extends it |
 | refresh\_session | session | new base (the latest commit); used after a write conflict or to see newer commits |
 | close\_session | session | closed. Pending blobs remain protected until their recorded hold expires |
-| put\_blob | session, bytes (streamed), media type | sha256, size; the blob stays pending, held until its session expires, until a commit names it |
-| capture | one file (origin, media type, and the bytes or an uploaded blob; in reference mode, which is later, the hash and size instead) or a batch of up to 1,000 files; capture mode (snapshot or reference); access label (else `default`); idempotency key | per file: source entry ID, revision, and `created`; one commit for the whole batch, or none when nothing changed |
+| put\_blob | session, sha256 and size of all bytes, then the bytes (streamed) | sha256, size; the blob stays pending, held until its session expires, until a commit names it. Bytes that differ from the stated hash or size are refused with `invalid_update` and leave nothing. Needs `write` or `represent` |
+| capture | `files` array of 1 to `commit.max_updates` items (origin, media type and either `data` bytes, at most `commit.inline_body_max`, or an uploaded `blob`); access label for new sources (else `default`); idempotency key | `files` in request order with source entry ID, revision and `created`; one commit for the whole batch, or none when nothing changed |
 
 **Capture semantics.**
 
 - An erased origin remains reserved. Reusing it returns `erased`. An origin names the source independently of its slug.
 
 - Reject duplicate origins in one batch with `invalid_update`. Check each origin and its latest revision under the head lock. A label on capture applies only when creating a source. A later capture preserves the current label and requires permission to write that source.
-- New origin: creates the Source entry, of the kind named by the tenant setting `capture.source_kind`, and revision r1, in one commit by `process:capture`.
+- New origin: creates the Source entry, of the kind named by the tenant setting `capture.source_kind`, and revision r1. The ID of the entry is also its first slug, which a writer can change with `move`. A tenant that has not set `capture.source_kind`, or has since redefined that kind without the interface `Source`, gets `invalid_update`. A recapture of the same bytes ignores a new media type. The commit names its caller as author, like any other.
 - Known origin, bytes different from its latest revision: a new revision, even if the bytes equal an older revision (the blob is shared).
 - Known origin, bytes equal to its latest revision: return that revision with `created: false`. An entirely unchanged batch records the result without a commit. A retry with the same key returns those revision IDs even if a newer revision has since arrived.
 - Nothing is processed: capture stores the bytes and records the revision, and TuskDB never opens the file. An extractor in the upper layer reads it and inserts what it extracted with put-representation (sections 4 and 7).
-- Reference mode: no bytes are stored. The call gives the hash, size and media type, and TuskDB records the revision. Representations are inserted from the caller’s own copy, so citations work, but the raw file cannot be read from TuskDB.
+- Later, reference mode: the call gives the hash, size and media type and TuskDB records the revision without bytes. Representations are inserted from the caller’s own copy, so citations work, but the raw file cannot be read from TuskDB.
 
 Example: capturing the Northwind report.
 
 ```http
 POST /v1/capture
-{ "origin": "raw/reports/northwind-battery-2026.pdf",
-  "blob": "sha256:a1b2…", "media_type": "application/pdf",
-  "capture_mode": "snapshot", "idempotency_key": "cap-7f3e" }
+{ "files": [{ "origin": "raw/reports/northwind-battery-2026.pdf",
+              "blob": "sha256:a1b2…", "media_type": "application/pdf" }],
+  "idempotency_key": "cap-7f3e" }
 
 200 OK
-{ "source": "src_9f", "revision": "src_9f/r1", "created": true,
-  "commit": { "seq": 41, "id": "0193…" } }
+{ "files": [{ "source": "src_9f", "revision": "src_9f/r1", "created": true }],
+  "commit": { "seq": "41", "id": "0193…" } }
 ```
 
 ## 4. Commit
 
 A commit applies a list of updates to the tenant’s history as one transaction: all land, with one new commit number, or none do and the response says why.
 
-**Request.** exactly one of session or explicit base, preconditions\[\], updates\[\], message, idempotency\_key. A commit holds at most `commit.max_updates` updates and names at most `commit.max_bytes` of new blobs (deployment configuration; defaults 1,000 and 256 MiB), so no commit holds a tenant’s head lock for long; larger work commits in batches. A body carried in the call itself is at most `commit.inline_body_max` (deployment configuration, default 256 KiB), and it is stored as a blob like any other.
+**Request.** exactly one of session, explicit base or `snapshot` (an opaque token returned by `query`, `ls` or an earlier commit of the caller’s open session), preconditions\[\], updates\[\], message, idempotency\_key. A commit holds at most `commit.max_updates` updates and names at most `commit.max_bytes` of bodies (deployment configuration; defaults 1,000 and 256 MiB), so no commit holds a tenant’s head lock for long; larger work commits in batches. A body counts once for each update that names it. The source text that its citations are checked against has the same limit of its own, and the preconditions the same limit as the updates. A body carried in the call itself is at most `commit.inline_body_max` (deployment configuration, default 256 KiB), and it is stored as a blob like any other.
 
 ### Block maps on put
 
@@ -120,7 +132,7 @@ A commit applies a list of updates to the tenant’s history as one transaction:
 The first five bytes encode four characters. The two line feeds belong to neither block. If an application stores serialized JSON as the body, offsets refer to the literal serialization, including its escapes. Applications that want citations over decoded text supply that text as the body and keep their editor structure separately.
 
 - Supply unique, nonempty, case-sensitive IDs in document order. Each range uses zero-based UTF-8 byte offsets `[start, end)` in the stored body, before normalization. Use integers on character boundaries. Ranges must be nonempty, within the body and disjoint. Gaps and touching ranges are allowed. A nonempty map requires a UTF-8 body.
-- Each `put` replaces the entire body and map. Omitting `blocks` means `[]`, even when the blob is unchanged. Other edits such as `set-properties` preserve the map. A map change alone triggers `entry.updated` and counts in the idempotency request hash. The public `blocks` array corresponds to the stored `block_map` without its internal hashes.
+- Each `put` replaces the entire body and map. A `put` with a slug creates an entry and is refused if the name is taken; a `put` with an entry ID replaces one, properties included, so leaving them out clears them. Omitting `blocks` means `[]`, even when the blob is unchanged. Other edits such as `set-properties` preserve the map. A map change alone triggers `entry.updated` and counts in the idempotency request hash. The public `blocks` array corresponds to the stored `block_map` without its internal hashes.
 - A new citation or block embedding resolves against the resulting map. The server computes hashes from the mapped slices. A citation stays current when its ID moves with unchanged normalized text. Different text makes it stale, and a missing ID makes it dropped. Restoring the ID restores the citation as current if the original hash matches, otherwise as stale. A writer can `uncite` a dropped edge by entry, block ID and anchor.
 - Entries with empty maps still support whole-entry reads, search and embeddings. Only mapped ranges can receive block citations or block embeddings. No core operation interprets a literal `^b7` in the body as an ID.
 
@@ -134,30 +146,38 @@ The first five bytes encode four characters. The two line feeds belong to neithe
 | set-properties | entry, JSON merge patch | A new version with the patched properties | Schema rejects the result |
 | set-label | entry, access label | A new version with that label | Unknown label; the principal lacks the grant on the old or the new label |
 | move | entry, new slug | A new version with that slug; the old slug becomes an alias of the entry | Slug taken by a live entry or alias |
-| delete | entry | A new version in state deleted | A live strong relation points at it |
-| add-relation | type, from, to, properties | A new relation. A symmetric type treats both endpoint orders as one pair | Unknown type; a kind the type does not allow; an end not live; a live relation of that type already joins the same ends |
+| delete | entry | A new version in state deleted. Close its live aliases and release those names atomically. Its relations and citations stay in history and stop counting, because one end is not live | A live strong relation from a live entry points at it; the entry is a source (`invalid_update`), which only an erasure removes |
+| add-relation | type, from, to, properties | A new relation. A symmetric type treats both endpoint orders as one pair | Unknown or retired type; a kind the type does not allow; an end not live; no `write` on `from` or no `read` on `to`; a live relation of that type already joins the same ends |
 | remove-relation | relation | The relation closed | — |
 | add-alias, remove-alias | name, entry | Alias opened or closed | Adding would reuse a live name, or removal does not identify that entry’s live alias |
-| merge | from entry, into entry | A redirect from → into; from’s relations, aliases and slug move to into, and from’s version is in state redirected. A moved relation that would repeat one that into already has, or join into to itself, is closed instead | The redirect would form a cycle; into is not live |
+| merge | from entry, into entry | A redirect from → into; from’s relations, aliases and slug move to into, and from’s version is in state redirected. A moved relation that would repeat one that into already has, or join into to itself, is closed instead. The redirect records the moved set: relations moved, relations closed, aliases and slug | The redirect would form a cycle; into is not live; either entry is a source (`invalid_update`), because revisions and anchors belong to one source for good |
+| unmerge | merged entry ID; `slug`, needed only if the merge’s slug alias changed since the merge | Close the redirect and write a live version of the entry from its last version before the merge. Move back exactly the recorded rows still as the merge left them: reopen closed relations, move relations, aliases and the slug back. Leave everything else; the result lists recorded rows changed since the merge and relations and aliases opened on into after it, for the writer to reassign | The entry has no live redirect (not\_live); the slug is needed and missing or taken |
 | split (later) | entry, new entries | New entries; the response lists every referrer for the writer to reassign | — |
 | cite | Entry, block and one of a proposal (source, revision, representation ID, selectors), a source with revision and quote, or an existing anchor ID on this edge to confirm it | An anchor and a derivation edge that records a hash of the block’s text. Citing a block and anchor whose edge is stale confirms it: the edge is current again, with the new hash | The quote is absent or ambiguous, the proposal fails its binding check, or the resulting map has no such ID |
 | uncite | entry, block, anchor | The derivation edge closed; the anchor stays, as a fact about the source | The block does not cite that anchor |
 | put-representation | source revision; producer name and version; config hash; text blob (UTF-8); layout blob (optional: a map from text positions to pages and boxes, in the contract’s format); extracted properties (optional) | A representation of that revision, keyed by (input blob, producer, version, config hash); its extracted properties, stored with the representation and readable in that representation’s `extracted` object through a permitted source revision; a representation.ready event. Inserting an existing key with the same content changes nothing | Unknown revision; a blob missing or not in the contract’s form; the key exists with different content (representation\_exists) |
-| put-embeddings | an embedding space; a list of targets, each with its vector: a block of an entry, a whole entry, or a span of a representation | The vectors, each bound to the text its target has in this commit. A vector for a target and text that already has one in that space replaces it | Unknown space; a vector of the wrong dimension; an unknown target |
+| put-embeddings | an embedding space; a list of targets, each with its vector: a block of an entry, a whole entry, or a span of a representation | The vectors, each bound to the text its target has in this commit. A replacement takes effect at this commit. Keep prior vectors for reads and replay at earlier snapshots | Unknown space; a vector of the wrong dimension; an unknown target |
 | revert | Reversible knowledge commit; `over`: later commits the caller accepts to undo | Write a new version from the prior values and close the replaced version. Preserve historical intervals and recheck permissions and integrity constraints. The response lists later commits that touched the same entries | A row it would restore was changed by a later commit not listed in `over` (write\_conflict, naming those commits) |
+
+**Revert or unmerge.** Revert restores every row a commit wrote and needs `over` for later changes to them. Unmerge undoes only the merge’s own moves and keeps later work on the surviving entry. Unmerge a chain from its latest merge: rows a later merge moved on count as changed.
 
 **Revert scope.** Revert entry, alias, relation and citation edits, including identity merges. Reject the whole request with `invalid_update` if any part would undo an administrative operation, restore erased or redacted content, or reverse an append-only source revision, representation or comparison. A revert can close an edge while retaining its original anchor. `over` never bypasses access or erasure checks.
 
-**Commit result.** For a new commit return the sequence and immutable commit ID, assigned IDs in update order, the new slug to entry ID mapping, warnings and any affected commit IDs for a revert. Keep the same IDs on replay. Resolve names against earlier staged updates in request order. Fold changes to one logical row into one final version for the commit.
+**Commit result.** For a new commit return the sequence and immutable commit ID, assigned IDs in update order, the new slug to entry ID mapping, warnings and any affected commit IDs for a revert. Return `representation_ids` in representation update order, including reused IDs in a no-op response. Return `unmerged` in unmerge update order. Return `snapshot`: the request’s snapshot plus the new commit, absent when the request had no session. Keep the same IDs on replay; warnings belong to the first answer only. Resolve names against earlier staged updates in request order. Fold changes to one logical row into one final version for the commit.
 
-**Citation identity.** Quote-only `cite` uses the same uniqueness rule as `lookup_quote`. A proposal pins the passage even when the same bytes occur in several sources or revisions. The commit verifies access to the named source, checks that the revision’s input blob matches the representation, and verifies the selected quote. Reject a source ID that differs from the revision’s source, a representation from a different input, or inconsistent selectors with `invalid_update`. Text positions are half-open UTF-8 byte ranges in the original representation text. Use the selector array returned by `lookup_quote` unchanged. To confirm a stale edge by anchor ID, require the same entry and block, an open edge, a readable original anchor and a mapped block. Reuse the anchor and update the cited hash. A different passage requires a new proposal or quote. A redacted or erased target cannot be cited. Recheck current access and erasure inside the transaction even if the catalog version stayed the same.
+**Citation identity.** Quote-only `cite` uses the same uniqueness rule as `lookup_quote`, over the representations there are when it commits, not only those of the writer’s snapshot. A representation inserted in the same commit cannot be cited yet. A proposal pins the passage even when the same bytes occur in several sources or revisions. The commit verifies access to the named source, checks that the revision’s input blob matches the representation, and verifies the selected quote. Reject a source ID that differs from the revision’s source, a representation from a different input, or inconsistent selectors with `invalid_update`. Text positions are half-open UTF-8 byte ranges in the original representation text. Use the selector array returned by `lookup_quote`, or by an `ambiguous_quote` error, unchanged: the commit accepts it only as it was given. When the text has a layout, the array starts with a `FragmentSelector` for the first page of the passage, such as `page=4`. To confirm a stale edge by anchor ID, require the same entry and block, an open edge, a readable original anchor and a mapped block. Reuse the anchor and update the cited hash. A different passage requires a new proposal or quote. A redacted or erased target cannot be cited. Recheck current access and erasure inside the transaction even if the catalog version stayed the same.
 
 **Checks before the metadata commit.** Validate the request, map and source quotes before locking the tenant head. After locking the head, check the retry key again. For new work recheck current access and session state, then enforce conflicts, preconditions and final update constraints against the active catalog.
 
-1. Authorize every update for the principal. Check property schemas, validate block maps against body bytes and verify source quotes.
-2. Write conflict: no row carrying one of the commit’s conflict keys was written after the base by a commit of another session. The keys are each entry the commit changes as a whole (put, set-properties, set-label, move, delete, merge), each block a put-block or remove-block changes, each relation it removes or changes, the type and ends of each relation it adds, each slug or alias it claims or frees, and each block whose citations it changes. A citation write also checks whether another session replaced the entry body or map after its base, so a quote cannot silently attach to a different range. A put-block conflicts with another session’s change to the same block or to the entry as a whole, never with a change to a different block. Adds with distinct relation keys can share an endpoint. Two concurrent adds with the same type and endpoints conflict, including reversed endpoints of a symmetric type. With an explicit base and no session, every later writer counts as another writer.
-3. Preconditions the writer stated: `entry-at(entry, commit)` — unchanged since that commit; `absent(name)` — no live slug or alias; later also `head-at(commit)` — no commit since.
-4. The rules of each update in the table.
+1. Before the lock: the form of the request, its sizes, missing blobs, block maps against body bytes, and source quotes.
+2. Under the lock, find every entry the commit names, and answer `not_found` if one is missing or hidden, whatever else is wrong. Then authorize every update, and check names of kinds, labels and relation types, property schemas and repeats within the commit.
+3. Write conflict: no row carrying one of the commit’s conflict keys was written after the base by a commit outside the writer’s snapshot. The snapshot is the base plus the exact own commits of the `snapshot` token; a session or explicit base alone has no own commits. An own commit the writer had not read counts like any other. The keys are each entry the commit changes as a whole (put, set-properties, set-label, move, delete, merge, unmerge), each block a put-block or remove-block changes, each relation it removes or changes, the type and ends of each relation it adds, each slug or alias it claims or frees, and each block whose citations it changes. A citation write also checks whether another session replaced the entry body or map after its base, so a quote cannot silently attach to a different range. A put-block conflicts with another session’s change to the same block or to the entry as a whole, never with a change to a different block. Adds with distinct relation keys can share an endpoint. Two concurrent adds with the same type and endpoints conflict, including reversed endpoints of a symmetric type.
+4. Preconditions the writer stated: `entry-at(entry, commit)` — unchanged since that commit; `absent(name)` — no live slug or alias; later also `head-at(commit)` — no commit since.
+5. The rules of each update in the table.
+
+**Permission on a relation.** The `from` entry makes the statement, so adding a relation needs `write` on it and `read` on `to`, as a citation needs `write` on the citing entry and `read` on the source. For a symmetric type this holds for the order the writer states. The kinds of both ends are checked as the commit leaves them, and a symmetric type accepts them in either order.
+
+A refusal never reveals a hidden entry. An update or precondition that names an entry the caller cannot read gets the same `not_found` as a name that does not exist, and `permission_denied` is answered only for an entry the caller can read. Names are the exception, because they are unique in a tenant: creating an entry under a hidden entry’s name gets `name_taken`, and `absent` on it gets `precondition_failed`.
 
 In this example the selected passage occupies UTF-8 bytes `[10412, 10442)` of `rep_42`. The success response belongs to this write. The conflict response illustrates a separate later write to Northwind by the same session.
 
@@ -174,67 +194,79 @@ POST /v1/commit
                               "selectors": [
                                 {"type": "FragmentSelector", "value": "page=4"},
                                 {"type": "TextPositionSelector", "representation_id": "rep_42", "start": 10412, "end": 10442},
-                                {"type": "TextQuoteSelector", "exact": "target 450 Wh/kg cells by 2028"}
+                                {"type": "TextQuoteSelector", "exact": "target 450 Wh/kg cells by 2028",
+                                 "prefix": "solid-state roadmap, we ", "suffix": ". Pilot lines in"}
                               ] } } } ] }
 
 200 OK
-{ "commit": { "seq": 43, "id": "0195…" }, "entries": { "northwind-battery-roadmap": "ent_rm" },
+{ "commit": { "seq": "43", "id": "0195…" }, "entries": { "northwind-battery-roadmap": "ent_rm" },
   "anchors": [ "A1" ] }
 
 409 Conflict
-{ "error": "write_conflict", "entry": "ent_nw", "changed_at": 44, "base": 43,
+{ "error": "ERROR_KIND_WRITE_CONFLICT", "entry": "ent_nw", "changed_at": 44, "base": 43,
   "hint": "refresh the session, re-read the entry, and commit again" }
 ```
 
 ## 5. Reads
 
-Each snapshot read selects its data in this order — `at` if given, else the session’s base plus the session’s own commits, else the latest commit the read side has applied. A read with `min_commit` waits, up to its deadline, until the read side has applied that commit; on timeout it returns `DEADLINE_EXCEEDED` with the commit it had reached.
+Each snapshot read selects its data in this order — `at` if given, else the session’s base plus the session’s own commits, else the latest commit the read side has applied. A commit is readable as soon as it is answered, so a read finds its `min_commit` at once or not at all. If it is not in this history, for example after a restore, the read returns `not_yet_applied` with the newest commit that is. Only `search` waits, for its indexes, up to the deadline.
 
 | Operation | Request | Result |
 | --- | --- | --- |
 | resolve | one of `name` (slug or alias) and `entry_id` (including redirected IDs) | Entry ID, the redirect chain followed, and whether the name was a slug or an alias |
-| read | entry; parts wanted (body, properties, relations, anchors, embeddings; for a Source entry also its revisions, a revision’s raw bytes, and a representation’s text and layout) | The entry’s version at that commit, its body blob, `blocks` array of `{id, start, end}` from that version, and the commit that last changed it. A redacted version returns `redacted: true` with no body or block ranges; bytes removed by an erasure return the error erased |
+| read | entry; `parts` wanted: `body`, `properties`, `relations`, `citations`, later `embeddings`; for a source also `revisions` (the newest 100), `raw`, `representations`, `text` and `layout`. The last four belong to `revision`, by default the newest. `text` and `layout` need a `representation_id` | Always the kind, label, body blob, `blocks` array of `{id, start, end}` and the commit that last changed the entry, then the parts. A redacted version returns `redacted: true` with no body, properties or block ranges. An erased source is `not_found`. More than 100 relations, citations or representations, or more bytes than `query.max_bytes` (64 MiB), return `too_large`. `query` pages through relations and `provenance` through citations. A `representation_id` returns only that representation, however many the revision has |
 | `query` | `EntryQuery`, snapshot options, page size and cursor | One page of entries, fields, counted values or directory children. Empty steps select all visible live entries |
 | search | a text query, answered by the text index; and/or a query vector with its embedding space, answered by similarity over the vectors the upper layer inserted; kind and property filters; k | Ranked entries and blocks, each with its score and the commit indexed. TuskDB embeds nothing: a caller that wants similarity sends the vector |
 | graph | start entries, relation types, direction, depth (at most 4) | Nodes and edges reached |
-| history | entry, or a commit range | Visible commits in the range or touching the entry, newest first. For entry history include identities redirected into that entry at the requested snapshot. Return update metadata subject to current access, erasure and redaction |
-| `lookup_quote` | Source, revision, quote, optional `representation_id` | Return a proposal binding the source, revision, representation ID and selectors to a single match. No match gives `quote_not_found`. Multiple matches give `ambiguous_quote` with readable candidates for the writer to choose from |
-| provenance | entry and block, or an anchor | Every readable derivation edge for the requested block or anchor, with its state (current, stale or dropped): the anchors it cites, each anchor’s comparisons by revision, representation and matcher version (including saved fuzzy candidates), its quote and page, the source revision and the commit that created it, and the raw file’s path |
+| history | entry, or a commit range, whose missing end does not limit it | Commits in the range or touching the entry, newest first, in pages. A commit touches an entry if it wrote the entry, one of its names, a relation at either end, one of its citations or, for a source, a revision. One that only joined it to an entry the caller cannot read is left out. Each item says who made it, with which credential, and when. The change feed shows as much to every reader. The writer’s message is there only for a caller who may read everything the commit changed. Commits before the history cut are listed by identity with `truncated: true`. For entry history include identities redirected into that entry at the requested snapshot |
+| `lookup_quote` | Source, revision, quote, optional `representation_id` | Return a proposal binding the source, revision, representation ID and selectors to a single match. No match gives `quote_not_found`. Multiple matches give `ambiguous_quote` with up to five readable candidates to choose from; there can be more, so quote more words if none fits. All texts of the revision share the `query.max_bytes` limit unless `representation_id` names one |
+| provenance | entry and block, or an anchor | Every readable derivation edge for the requested block or anchor, with its state (current, stale or dropped): the anchors it cites, each anchor’s comparisons by revision, representation and matcher version (including saved fuzzy candidates), its quote and page, the source revision, the commit that gave the citation this state, and `raw`, the origin as it was captured. In pages |
 | `explain` | The same `EntryQuery` and snapshot options | Bound query, parameterized SQL and provider plan for the authorized request. Omit restricted identifiers, row estimates and statistics that could reveal hidden data |
-| describe | — | The tuskdb.v1 minor version and what this deployment serves for the caller’s tenant: update types, event types, error kinds, renderers and access protocols |
+| describe | — | The tuskdb.v1 minor version and what this deployment serves for the caller’s tenant: update types, event types, error kinds, access protocols and matcher versions with their candidate floor and maximum candidates |
 | rejections (later) | a rejection ID; or an entry or session, listing those not yet expired | Rejected submissions: failure kind, base, the commits they conflicted with, and the submitted updates, which the client can fix and commit again. Readable by their principal and by anyone with read grants on every entry they touch |
 
-**Session and visibility.** Validate session ownership, lifetime and current credentials on every call. Capture the session base and the exact set of its own visible commits for the first page. A cursor or open directory freezes that set. Resolve and read members against it even if the session subsequently writes or refreshes. A fresh listing uses the updated session. Enforce current grants, labels, erasure and redaction for every read, including older snapshots and cached responses. A provider that cannot establish current visibility must wait or fail the read.
+**Session and visibility.** Validate session ownership, lifetime and current credentials on every call. Capture the session base and the exact set of its own visible commits for the first page. A cursor or open directory freezes that set. `query` and `ls` return an opaque `snapshot` even on a single page. For a separate member read, pass this value in `options.snapshot` on `read` or `read.snapshot` on `read_file`. It pins the base commit ID and exact own commits. A sequence number alone cannot reproduce that overlay. Validate the binding and current access on reuse. A snapshot token replaces `at` and `session` on that request. Reject conflicting selectors with `invalid_query` and an invalid continuation with `invalid_cursor`. Resolve and read members against it even if the session subsequently writes or refreshes. A fresh listing uses the updated session. Enforce current grants, labels, erasure and redaction for every read, including older snapshots and cached responses. A provider that cannot establish current visibility must wait or fail the read.
 
 **What a read never does.** It never extracts from a raw file, never re-anchors, and never changes a status; statuses change only through commits by TuskDB’s own processes, which show in history.
 
-**Freshness of derived indexes.** `search` and search folders reject `at` with `invalid_query`. The text and vector indexes are updated asynchronously. Report `indexed_through` for each index used. For a combined query report the lower watermark as overall progress. Each index must reach `min_commit`. Use the commit of each hit to read its matching version. Never combine scores for different versions of one entry. Search does not apply a session overlay.
+**Freshness of derived indexes.** `search` has no `at`, and search folders under a past commit are refused with `invalid_query`. The text and vector indexes are updated asynchronously. Report `indexed_through` for each index used. For a combined query report the lower watermark as overall progress. Each index must reach `min_commit`. Use the commit of each hit to read its matching version. Never combine scores for different versions of one entry. Search does not apply a session overlay.
 
 Example: an agent answering “what does Northwind plan for batteries?”.
 
 ```
-GET /v1/search?q=northwind+battery+plans&kind=Summary&k=3
+POST /v1/search
+{ "q": "northwind battery plans", "kind": "Summary", "k": 3 }
+
 200 OK
-{ "at": 43, "indexed_through": 43,
-  "hits": [ { "entry": "ent_rm", "slug": "northwind-battery-roadmap",
+{ "at": {"seq":"43","id":"0195…"},
+  "indexed_through": {"seq":"43","id":"0195…"},
+  "text_indexed_through": {"seq":"43","id":"0195…"},
+  "hits": [ { "entry": {"entry_id":"ent_rm","slug":"northwind-battery-roadmap",
+                         "version":{"seq":"43","id":"0195…"}},
               "block": "b7", "score": 7.4 } ] }
 
-GET /v1/provenance?entry=ent_rm&block=b7
+POST /v1/provenance
+{ "block": {"entry":{"entry_id":"ent_rm"}, "block":"b7"} }
+
 200 OK
-{ "at": 43,
-  "citations": [ { "anchor": "A1", "state": "current", "status": "exact", "matcher_version": "2",
-                   "quote": "target 450 Wh/kg cells by 2028", "page": 4,
-                   "source": "src_9f", "revision": "src_9f/r1", "commit": 43,
-                   "raw": "/raw/reports/northwind-battery-2026.pdf" } ] }
+{ "at": {"seq":"43","id":"0195…"},
+  "citations": [ { "entry_id":"ent_rm", "block":"b7", "anchor":"A1", "state":"current",
+    "matcher_version":"2", "commit":{"seq":"43","id":"0195…"},
+    "proposal":{"source":"src_9f", "revision":"src_9f/r1", "representation_id":"rep_42",
+      "selectors":[{"type":"FragmentSelector","value":"page=4"},
+                   {"type":"TextPositionSelector","representation_id":"rep_42","start":"10412","end":"10442"},
+                   {"type":"TextQuoteSelector","exact":"target 450 Wh/kg cells by 2028",
+                    "prefix":"solid-state roadmap, we ","suffix":". Pilot lines in"}]},
+    "raw":"raw/reports/northwind-battery-2026.pdf" } ] }
 ```
 
 ### Entry queries
 
-`query` and `explain` accept the same `EntryQuery`. Files, HTTP and MCP use one evaluator. For example, ask which technologies Northwind’s partners in the battery topic develop at c53.
+POST `/v1/query` and `/v1/explain` accept the same `EntryQuery` directly as the JSON body. The generated RPC requests wrap it in the `query` field. Files, HTTP and MCP use one evaluator. For example, ask which technologies Northwind’s partners in the battery topic develop at c53.
 
 ```json
 {
-  "at": "c53",
+  "at": {"seq": "53"},
   "steps": [
     {"filter": {"namespace": "property", "name": "domain", "value": "energy"}},
     {"filter": {"namespace": "outgoing", "name": "in_topic", "value": "batteries"}},
@@ -247,10 +279,13 @@ GET /v1/provenance?entry=ent_rm&block=b7
 
 ```json
 {
-  "at": "c53",
+  "at": {"seq": "53", "id": "019b…"},
+  "snapshot": "snap_53",
+  "available": {"field": {"namespace":"outgoing","name":"develops"},
+                "can_filter": true, "can_follow": true},
   "values": [
-    {"value": "lfp-battery", "count": 1, "narrows": true},
-    {"value": "solid-state-battery", "count": 2, "narrows": false}
+    {"value": "lfp-battery", "count": "1", "narrows": true},
+    {"value": "solid-state-battery", "count": "2", "narrows": false}
   ]
 }
 ```
@@ -269,7 +304,7 @@ For example, append `{"follow":{"direction":"outgoing","name":"develops"}}` to t
 | `values` | `group_by` specifies a relation or a non-relation field unused since the last hop | Distinct visible values in type then value order. Count distinct current IDs satisfying the additional predicate. Return `narrows` when the count is positive and below the full current set size. Include shared values and omit zero counts |
 | `children` | Ordered `layout` array of field descriptors, possibly empty | For the [entry namespace](#entry-namespace), return directory values first in typed order, then uncovered files by ascending slug. If grouping stops, return all members by ascending slug |
 
-Strings sort by UTF-8 bytes and compare exactly, including case. Scalar types sort in the order boolean, number, string. False precedes true and numbers sort numerically. Property filters address top-level scalar values. Null, arrays, objects and missing properties contribute no value. A well-formed query with no visible match returns an empty page. This includes an unknown application field, relation or an unreadable target. An unknown namespace, unknown system field or malformed request gives `invalid_query`. Selection-specific options apply only to the row that lists them above.
+Strings sort by UTF-8 bytes and compare exactly, including case. Scalar types sort in the order boolean, number, string. False precedes true and numbers sort numerically. Property filters address top-level scalar values. JSON numbers use finite binary64 values with magnitude below 2⁵³ for interoperability with `google.protobuf.Value`. Use strings for identifiers or decimals that must preserve their exact digits. Null, arrays, objects and missing properties contribute no value. A well-formed query with no visible match returns an empty page. This includes an unknown application field, relation or an unreadable target. An unknown namespace, unknown system field or malformed request gives `invalid_query`. Selection-specific options apply only to the row that lists them above.
 
 | `namespace` | `name` | What supplies a value |
 | --- | --- | --- |
@@ -278,17 +313,17 @@ Strings sort by UTF-8 bytes and compare exactly, including case. Scalar types so
 | `outgoing` | Registered relation type | Target of an outgoing edge |
 | `incoming` | Same registered type | Source of an incoming edge. Use the forward type name in both directions. Symmetric types traverse either way and appear once per direction |
 | `extracted` | Extracted property name | A representation of the source’s latest visible revision. Multiple extracted filters must match one representation |
-| `system` | `access_label` | Label recorded on the selected entry version. Access still depends on its current label |
+| `system` | `access_label` | Label recorded on the selected entry version. Access still depends on the current one |
 | `system` | `cited_source_id`, `citation_state`, `anchor_status` | Cited source ID, open edge state (`current`, `stale`, `dropped`), or match status (`exact`, `fuzzy`, `orphaned`) under the rules below |
-| `system` | `missing_embedding` | Registered space with missing or outdated vectors for the entry’s current text targets, as defined in the [embedding rules](01%20TuskDB%20design%20overview.md#search-as-infrastructure) |
+| `system` | `missing_embedding` | (With search) registered space with missing or outdated vectors for the entry’s current text targets, as defined in the [embedding rules](01%20TuskDB%20design%20overview.md#search-as-infrastructure) |
 
 Relation values are slugs or aliases. Resolve them and follow redirects at the snapshot, then compare IDs. Enumerate each target by its live slug. `system.cited_source_id` uses the source entry ID. Both ends of every edge must be readable, including for discovery, counts and direct file lookups.
 
 **Citation scope.** Within a single run, all citation filters, including a value being counted, must match one open derivation edge and its anchor. For `system.anchor_status` use the source’s latest revision as of the snapshot. The cited revision itself has an exact match. For a later revision, use only comparisons committed by the snapshot for that revision. In v1 any matching representation checked by the active matcher qualifies. A page can therefore occur in more than one status group. A missing comparison contributes no status. For an erased source only authorized audit reads expose the retained comparison metadata. Field discovery, membership and counts exclude its citations and extracted fields, even in historical queries. Never fall back to an older revision. Use `provenance` for the block IDs, representation, revision, matcher version and individual results. A status describes a text comparison. Applications decide its significance.
 
-**Bounds and paging.** Allow eight filters and four follow steps across the whole request, including filters implied by directories. Page size is 1–100, default 100. On exhausting a budget, omit that action from `fields`. At eight filters stop grouping children and allow remaining hops. Any further step of an exhausted kind returns `too_large`. Structured `values` requests on an eligible field remain available for inspection, even when no more filters can be applied. File listings omit actions that would exceed a budget. Apply the deadline to the full page. Never substitute partial counts.
+**Bounds and paging.** Allow eight filters and four follow steps across the whole request, including filters implied by directories. Page size is 1–100, default 100. On exhausting a budget, omit that action from `fields`. At eight filters stop grouping children and allow remaining hops. Any further step of an exhausted kind returns `too_large`. Structured `values` requests on an eligible field remain available for inspection, even when no more filters can be applied. File listings omit actions that would exceed a budget. Apply the deadline to the full page. Never substitute partial counts. A page of `entries` without a hop stops after its last row. With one it first finds every entry that the steps before the last hop select. `fields`, `values` and grouped `children` count exactly, so they read every member of the selection once per page: narrow a large wiki first.
 
-The cursor binds tenant, normalized steps, remaining filter and hop budgets, selection and its options, layout when used, snapshot with session overlay, effective access and last sort key including row category. Invalidate it on a changed request, snapshot, layout, restore or relevant changes to grants, labels, erasure or redaction. Return `invalid_cursor` and restart with a fresh request. Lost credentials still fail authentication. Recheck access on every page and open. For example, one `domain=energy` filter and eight copies of it select the same IDs. Only the first request can still group them by topic. Their cursors are incompatible.
+A nonfinal page returns `next_cursor` for the next request’s `cursor`. The cursor holds the snapshot with its session overlay, a digest of the whole request and the last key. A changed request, a commit that a restore removed or text that is no cursor returns `invalid_cursor`: restart with a fresh request. `provenance` and `history` page the same way. Every page and open checks access, erasure and redaction again, so what a caller may no longer read is missing from the next page and the listing goes on. For example, one `domain=energy` filter and eight copies of it select the same IDs. Only the first request can still group them by topic. Their cursors are incompatible.
 
 ### Entry namespace
 
@@ -365,7 +400,7 @@ Reading a descriptor gives its typed field and action as JSON. A test also repor
 {"filter":{"namespace":"property","name":"domain","value":"energy"},"count":2,"narrows":false}
 ```
 
-The last example comes from `.fields/domain/domain=energy` in the two-partner selection with only `works_with=northwind-energy` applied. After `energy/` the domain is already fixed. Omit `domain` from discovery until a hop starts a new run. The same rule applies to every non-relation field. For a requested field, compile the eligibility checks from `fields` and the counts from `values` into one page query. Put the optional traversal first, then values in typed order. Pin the snapshot across pages and include the row category in the file cursor. A field with just a traversal needs no value scan. A filterable relation can still offer other targets after the first condition. Keep shared values visible and mark them `narrows: false`. Readers may use any valid condition directly.
+The last example comes from `.fields/domain/domain=energy` in the two-partner selection with only `works_with=northwind-energy` applied. After `energy/` the domain is already fixed. Omit `domain` from discovery until a hop starts a new run. The same rule applies to every non-relation field. For a requested field, compile the eligibility checks from `fields` and the counts from `values` into one page query. Put the optional traversal first, then values in typed order. Pin the snapshot across pages and include the row category in the file cursor. For a requested `group_by`, `values` also returns the eligible actions as `available` when the field is visible. A field with just a traversal needs no value scan. A filterable relation can still offer other targets after the first condition. Keep shared values visible and mark them `narrows: false`. Readers may use any valid condition directly.
 
 Expose only actions within the remaining budgets and the caller’s access. Configuration alone never makes a field visible. Discovery is explicit lookup only. Ordinary enumeration follows the bounded layout and its member files. Even an explicit recursive walk of `.fields/` stops at the descriptors. Use `query` with `select: entries` to list every match regardless of grouping.
 
@@ -410,8 +445,6 @@ The feed is pull-based. A consumer reads commits in order and acknowledges what 
 
 **Retention.** The outbox keeps commits for the retention period in the deployment configuration and never waits for slow consumers. A subscribe from a seq older than the oldest retained returns feed\_truncated with that oldest seq; the consumer reloads from `snapshot(at)` and subscribes from `at + 1` with that snapshot’s commit ID. The same answer comes when `after_commit`, or the commit ID a named cursor stored, is not the commit at that seq. That happens only after the database was restored to an earlier point, and it is how every consumer learns that history went back.
 
-**Kafka copy (later).** subscribe is always served from the outbox. When a log system is configured, a relay also copies every item into Kafka, one topic per deployment with the tenant as the partition key, for consumers that read Kafka directly: they track Kafka offsets, deduplicate by tenant and commit ID, and see each tenant’s items in seq order. Kafka cannot seek to one tenant’s seq inside a shared partition, so it never serves subscribe.
-
 **Event catalog.**
 
 | Event | Emitted by | Payload |
@@ -432,17 +465,18 @@ The feed is pull-based. A consumer reads commits in order and acknowledges what 
 | embeddings.put | A commit with put-embeddings | Space, targets and text hashes; the vectors are read from the query service |
 | source.erased | process:erasure | Source entry, and every entry and block that cited it |
 | entry.redacted | process:erasure | Entry, and the versions redacted |
-| catalog.changed | Catalog commits | New catalog version, and the schemas, relation types, access labels, embedding spaces, settings or grants that changed |
+| history.truncated | truncate\_history | The cut point |
+| catalog.changed | Catalog commits | Catalog version after the change, which only a change to definitions or settings advances, and the schemas, relation types, access labels, embedding spaces, settings or grants that changed |
 
 **Interpreting source changes.** `upstream_changed` reports a match against a later source representation. `citation.stale` reports a change to the citing block’s normalized text. A citation can remain `current` against r1 while its anchor has a `fuzzy` match on r2. Even an exact match can appear in a different context. Applications that review every revision should subscribe to `source.revised`.
 
 An application can record its decision with `set-properties` using a field from its own schema, such as `review_status`. TuskDB assigns no review status in response to these events.
 
-Example item:
+Event filter names use the catalog spelling, such as `source.erased`. In a generated `Event` oneof, replace the dot with an underscore. `upstream_changed` has no dot and is spelled the same in both. The following item shows the JSON form.
 
 ```json
-{ "tenant_id": "t-nw", "seq": 56, "commit_id": "01a2…",
-  "events": [ { "source.erased": { "source": "src_9f",
+{ "tenant_id": "t-nw", "seq": "56", "commit_id": "01a2…",
+  "events": [ { "source_erased": { "source": "src_9f",
                 "cited_by": [ { "entry": "ent_rm", "block": "b7" } ] } } ] }
 ```
 
@@ -463,6 +497,7 @@ TuskDB has no job protocol and runs no processor. Turning a raw file into text i
 - A key has one content for good: the same key with identical text, layout and extracted properties commits nothing, and a change to any of them is refused, so a representation that a citation points to never changes.
 - The commit is the extractor’s own, under its principal and credential, and history shows it. A credential can be scoped to reading sources and writing representations only.
 - TuskDB checks the form of what it is given (UTF-8 text; a layout map in the contract’s format) and nothing about how it was made or whether it is faithful to the file.
+- A layout blob is a binary `TextLayout` message. Each box maps a nonempty UTF-8 byte range in the original representation text to a one-based page. Use finite coordinates in page fractions from the upper left. Require positive width and height and keep the box within the page.
 - After the commit, TuskDB re-anchors the source’s existing citations against the new text. That is its own work, on stored text only.
 - Embeddings follow the same pattern: the upper layer computes the vectors with its own model and inserts them with put-embeddings. TuskDB stores them and answers similarity queries; it never runs a model.
 
@@ -477,53 +512,62 @@ POST /v1/commit
       "extracted": { "title": "NW-BATT-ROADMAP_final_v3", "page_count": 18 } } } ] }
 
 200 OK
-{ "commit": { "seq": 42, "id": "0194…" }, "representation_id": "rep_42" }
+{ "commit": { "seq": "42", "id": "0194…" }, "representation_ids": ["rep_42"] }
 ```
 
 ## 8. Admin operations
+
+[Administrative requests](../contracts/proto/tuskdb/v1/admin.proto) use `manage_tenant` for lifecycle operations, `change_catalog` for one catalog change, `get_setting` for a tenant setting, `erase_source`, `redact_versions` and `truncate_history`. Use `define_kind` with the complete desired schema and mode for registration and later versions. `admin` must cover the whole tenant, in the grant and in the key. Changes that concern an account name it: revoking a key or a grant takes the account's ID as well. A successful credential issuance returns the secret once. Store only the assigned ID in replay results.
+
+**The operator.** Whoever runs the server is the operator. The operator's accounts live in one reserved tenant, which holds no entries and which no `manage_tenant` call can touch. They are ordinary accounts with ordinary API keys and a grant of `admin`, and in that tenant `admin` means managing the others.
+
+- `tuskdb-server operator-key`, run on the server itself, prints a new operator key. The first run also creates the reserved tenant and its account. It needs no key, because whoever can run it can already read the database file or its password. It is also the way back in after the key is lost or the account was closed. For a tenant, `issue_admin_key` is.
+- An operator key may call `manage_tenant` and `truncate_history`, which name the tenant they act on. Any other key gets `permission_denied` for them, a tenant's administrator included.
+- A key belongs to one tenant, so an operator key reads no page, source or history of another tenant. Creating a tenant returns the key of its first administrator, once. If that answer is lost, or a tenant has lost all its keys, `issue_admin_key` opens another administrator account in it and returns its key, once. That is a commit in the tenant’s own history, so its members can see it.
 
 The admin API manages tenants and what lives in their control plane. Changes to a tenant’s schemas and settings are commits in that tenant’s history, so they are ordered with the writes they govern and appear in the feed.
 
 | Area | Operations | Notes |
 | --- | --- | --- |
-| Tenants | create, suspend, resume, delete | Delete erases every source first, then drops the tenant’s rows and keys |
-| Principals | create (kind account or system), disable | Principals are never deleted, so history keeps naming them |
-| Credentials | issue (with scopes and expiry), revoke | A revoked credential fails from the next call; past commits keep its ID |
-| Grants | grant, revoke a permission on a tenant, a kind or an access label | Checked on every call; an entry is readable with a grant on its kind and on its label; a read at any commit uses the current label; no per-entry grants in tuskdb.v1 |
-| Access labels | define, retire | A label in use cannot be retired; `default` always exists |
+| Tenants | create (name, expiry of the first key), issue an administrator key (expiry), suspend, resume, delete | The operator's. The first administrator holds `admin` and nothing else, and gives itself or others more. A tenant that is not active refuses every call, starting with authentication. Delete puts the tenant in state `deleting`, frees its name for another tenant and, from step 11, retires every blob it has. From then on every call of the tenant is refused, and its rows go after its last blob is collected, because collection finds blobs through them |
+| Principals | create an account, disable | Principals are never deleted, so history keeps naming them |
+| Credentials | issue (with permissions and expiry), revoke | Each permission lists the kinds it covers; an empty list covers every kind the principal’s grants cover. A permission that is not listed is refused. A revoked credential fails from the next call; past commits keep its ID |
+| Grants | grant, revoke a permission on a tenant, a kind or an access label | The permissions are `read`, `write`, `represent` (put-representation), `embed` (put-embeddings) and `admin` (this section), and none implies another. A credential names the same permissions. Checked on every call; an entry is readable with a `read` grant on its kind and on its label, and writable with `write` on both; `represent` applies to the Source entry and `embed` to the target’s entry in the same way; a grant on the tenant covers every kind and label; a read at any commit uses the current kind and label; no per-entry grants in tuskdb.v1 |
+| Access labels | define, retire | A label that an entry has, live or deleted, cannot be retired. Defining a retired label brings it back. `default` always exists |
 | Embedding spaces | define (name, dimension, distance), retire | Retiring a space deletes its vectors |
 | Kind schemas | define, evolve (add optional property, widen a type), set mode (off, warn, enforce) | A narrowing change applies to later writes; entries written under an older version are read as that version |
-| Relation types | define (allowed kinds at each end, strong or weak, symmetric flag, optional inverse display name), retire | `same_as` is defined here by tenants that want it |
-| Tenant settings | get, set | Only names declared as tenant settings are accepted; deployment configuration is neither visible nor settable here |
+| Relation types | define (allowed kinds at each end, strong or weak, symmetric flag, optional inverse display name), retire | `same_as` is defined here by tenants that want it. Defining a type again replaces it, except its symmetric flag, which the stored order of the ends depends on |
+| Tenant settings | get, set | Only names declared as tenant settings are accepted, so far `capture.source_kind`, the name of a kind with the interface `Source`; deployment configuration is neither visible nor settable here |
 | Erasure | erase source; redact entry versions | Commits by process:erasure. erase source returns the commit and the source.erased event, which lists every entry and block that cited the source. A redaction order names versions of an entry, the live one included if wanted, and emits entry.redacted |
-| Backup | back up a tenant | Writes a consistent copy of the tenant’s metadata to a given location and returns the commit it reflects. The operator controls scheduling and retention and must reapply outstanding erasure and redaction orders before serving restored data |
+| History | truncate history before a commit | The operator's; TuskDB never schedules it. A commit by process:truncation records the cut and emits history.truncated. From then on a read, snapshot, session base, commit base or revert at a commit before the cut gets `history_truncated`. A redaction can still name any version that the cut kept, by the commit that wrote it, because a page unchanged since before the cut is readable after it. Only a version the cut removed gets `history_truncated`. Removal follows the data design, section 9.3: closed versions, change sets, outbox rows and idempotency outcomes before the cut go; current rows, commit identities, sources, revisions, representations and anchors stay |
 
-Deployment configuration (storage backends, database, the Kafka copy of the feed, retention) is not in the API: it is read at start-up, as a database reads its configuration file.
+Deployment configuration (storage backends, database, retention) is not in the API: it is read at start-up, as a database reads its configuration file.
 
 ## 9. Error catalog
 
-Errors use the gRPC status code and an `error` kind that tells the client what to do; HTTP/JSON maps each kind to the status in the table, which differs from the default transcoding where noted. Include commit progress and resource details only when known and authorized. Authentication failures disclose no tenant metadata.
+Over HTTP/JSON `ErrorDetail.error` carries the protobuf enum name, such as `ERROR_KIND_NOT_FOUND`; this document writes each kind in lowercase without the prefix for short. Errors use the gRPC status code and an `error` kind that tells the client what to do; HTTP/JSON maps each kind to the status in the table, which differs from the default transcoding where noted. Include commit progress and resource details only when known and authorized. Authentication failures disclose no tenant metadata.
 
 | Kind | gRPC code (HTTP) | Meaning | What the client does |
 | --- | --- | --- | --- |
 | write\_conflict | ABORTED (409) | A row carrying one of this commit’s conflict keys was written after its base by another session, or a revert would undo a later commit it does not list. The writer keeps its draft; later, the refused updates are also kept as a rejected submission the error names | Refresh the session, re-read, commit again |
 | precondition\_failed | FAILED\_PRECONDITION (409) | An `entry-at` or `absent` precondition (later also `head-at`) did not hold, or the session base moved during staging | Re-read; the writer decides whether to retry |
-| name\_taken | ALREADY\_EXISTS (409) | A slug or alias is held by a live entry | Choose another name, or merge |
-| idempotency\_mismatch | ALREADY\_EXISTS (409) | The key was used before with a different request | Use a new key |
+| name\_taken | ALREADY\_EXISTS (409) | A slug or alias is held by a live entry, or a tenant or label has the name | Choose another name, or merge |
+| idempotency\_mismatch | ALREADY\_EXISTS (409) | This principal used the key before with a different request | Use a new key |
 | schema\_violation | INVALID\_ARGUMENT (422) | Properties break the kind’s schema in enforce mode | Fix the properties |
 | blob\_missing | INVALID\_ARGUMENT (422) | An update names a blob that is not in storage | Upload it with put\_blob, then commit again |
 | too\_large | INVALID_ARGUMENT (422) | Commit limits exceeded, too many filters, hops, layout fields or rows requested, or a name exceeds the mount limit | Split the commit, reduce the request or use structured `query` |
-| strong\_reference | FAILED\_PRECONDITION (409) | Delete of an entry that a live strong relation points at | Remove or retarget the relation first |
+| strong\_reference | FAILED\_PRECONDITION (409) | Delete of an entry that a live strong relation from a live entry points at. It names the relation only if the caller can read its other end | Remove or retarget the relation first |
 | quote\_not\_found | INVALID\_ARGUMENT (422) | A citation’s quote is not in the representation | Re-read the representation and propose again |
 | block\_not\_found | INVALID\_ARGUMENT (422) | A block target is absent from the resulting map, or a citation footnote has no marked paragraph | Supply a mapped ID or include its range in `put`. Removing an existing dropped citation only requires its edge. |
-| session\_expired | FAILED\_PRECONDITION (409) | The session passed its expiry | Open a new session |
+| session\_expired | FAILED\_PRECONDITION (409) | The session passed its expiry, was closed or never existed | Open a new session |
 | feed\_truncated | OUT\_OF\_RANGE (410) | `from_seq` is older than the oldest retained, or the consumer’s last commit is no longer in history | Reload from a snapshot |
+| history\_truncated | OUT\_OF\_RANGE (410) | The request reads or builds on a commit before the history cut | Read at or after the cut; refresh the session |
 | representation\_exists | ALREADY\_EXISTS (409) | A put-representation names a key that exists with different content | Use a new producer version or configuration hash |
-| not\_found | NOT\_FOUND (404) | No such entry, name, commit, blob, revision, label, relation type, embedding space or citation at that commit | — |
-| erased | NOT\_FOUND (404) | The bytes were removed by an erasure | — |
+| not\_found | NOT\_FOUND (404) | No such entry, name, commit, blob, revision, kind, label, relation type, setting, principal, credential, grant, tenant, embedding space or citation at that commit | — |
+| erased | NOT\_FOUND (404) | A write names a source that was erased. To a read, the source does not exist | — |
 | `ambiguous_quote` | FAILED_PRECONDITION (409) | A quote identifies several passages or representations | Choose a returned proposal and cite it with its selectors |
 | `invalid_query` | INVALID_ARGUMENT (422) | Malformed query, invalid path component, conflicting values for one non-relation field within a run or unsupported snapshot option | Correct the request |
-| `invalid_cursor` | FAILED_PRECONDITION (409) | The listing no longer has the same query, snapshot or visibility | Restart the listing |
+| `invalid_cursor` | FAILED_PRECONDITION (409) | The cursor or snapshot belongs to another request, or to commits that are no longer in history | Restart the listing |
 | invalid\_update | INVALID\_ARGUMENT (422) | An update breaks a rule of its row: an invalid block map (ID, order, overlap, bounds or UTF-8), a kind the relation type does not allow, a vector of the wrong dimension, a blob not in the contract’s form | Fix the update |
 | relation\_exists | ALREADY\_EXISTS (409) | A live relation of that type already joins the same ends | Nothing to do |
 | not\_live | FAILED\_PRECONDITION (409) | An update names an entry that is deleted or redirected, or a merge would form a redirect cycle | Resolve the name and retry |
@@ -531,8 +575,8 @@ Errors use the gRPC status code and an `error` kind that tells the client what t
 | permission\_denied | PERMISSION\_DENIED (403) | The principal lacks a grant | — |
 | unauthenticated | UNAUTHENTICATED (401) | Missing, expired or revoked credential | Get a new credential |
 | rate\_limited | RESOURCE\_EXHAUSTED (429) | The deployment’s rate limit for the tenant is reached; carries retry-after | Wait and retry |
-| overloaded | UNAVAILABLE (503) | Admission is full or a store is briefly unavailable; carries retry-after | Retry with backoff |
-| not\_yet\_applied | DEADLINE\_EXCEEDED (504) | `min_commit` not reached before the deadline | Retry later |
+| overloaded | UNAVAILABLE (503) | A store is briefly unavailable, or later admission is full; carries retry-after | Retry with backoff |
+| not\_yet\_applied | DEADLINE\_EXCEEDED (504) | `min_commit` is not in this history, or a search index did not reach it before the deadline | Retry later |
 | deadline\_exceeded | DEADLINE\_EXCEEDED (504) | The call’s deadline passed before it finished | Retry keyed writes with the same key. Follow section 1 for other calls |
 | internal | INTERNAL (500) | A fault TuskDB did not foresee; logged with the trace ID | Report it and follow the operation’s retry rules |
 
@@ -572,17 +616,19 @@ Each access protocol is a translation onto the core operations above and adds no
 
 ### File saves
 
+The file operations carry a logical `path` and optional `options` (`FileOptions`). A write carries `data`, an idempotency key and exactly one of the original `binding` or `create: true`. Reject duplicate short-name keys before conversion to a map. Omitted options use the configured defaults. An explicitly empty options object disables both layout and short names.
+
 An open handle retains the tenant, principal, original live entry ID, version commit, read snapshot and rendering context. `read_file` returns an opaque binding for `write_file` with the same path, layout and short names. Validate it against the authenticated caller and original read. Without a valid original binding, reject replacement with `invalid_update` and require a fresh read. Never select a replacement target by resolving the slug again. Recheck current write access, liveness, redaction and erasure in the normal commit path.
 
 - **Replace.** Use `put` against the original ID, `entry-at` on its read version and any new `cite` updates in one commit. A concurrent page edit conflicts even if the session refreshed. A relation removal alone can change a new listing without invalidating an open edit. Never recreate the relation. A redirected or deleted ID cannot receive the save. A successful property patch may move the file out of its group.
-- **Editor saves.** Keep temporary files local to the mount. A temporary rename onto an existing file uses its original binding, including through a filtered path. Refuse an ambiguous replacement. A save that changes nothing creates no commit. Advance the handle’s binding on success. Separate opens keep separate versions.
+- **Editor saves.** Keep temporary files local to the mount. A temporary rename onto an existing file uses its original binding, including through a filtered path. Refuse an ambiguous replacement. A save that changes nothing creates no commit. Advance the handle’s binding, including the commit’s snapshot, on success. Separate opens keep separate versions.
 - **Create.** Require a new slug with `absent` on that name. Read the initial kind and properties from the supplied header regardless of replacement mode. Allow empty steps or filters on kind and supplied scalar properties that the new entry satisfies. Validate against the proposed version. Never infer properties, relations or citations from a directory. Return `invalid_update` if the supplied description does not match. Return `read_only` for creation requiring other predicates or hops. Use `commit` for those changes.
 - **Rename and delete.** Only explicit operations on unfiltered live members translate to `move` or `delete` with the original ID and version. A move must stay in the unfiltered selection. Refuse other moves, unlinks, directory mutations and links with `read_only`. To change classification use explicit property or relation updates. Historical paths, descriptors and ranked results are always read-only.
 
 **Markdown file codec.** FUSE, HTTP and MCP file calls share these rules. They also apply to the later S3 entry-file gateway. Direct `read` and `commit` calls use the block map contract in sections 4–5.
 
 1. Render each mapped paragraph with a trailing space and `^id`. Insert any visible citation references before that space. For example, the file line `Northwind targets 500 Wh/kg cells by 2029.[^s1] ^b7` represents the 42-byte sentence and block `b7` at `[0, 42)` when it starts the body.
-2. On save, separate front matter (ignore with a warning by default, or apply as a patch). Remove the marker and its separating space, recognized citation references and their definitions before measuring offsets. A marker is a space followed by a caret and a nonempty ID of letters, digits, underscores or hyphens at the end of a paragraph. It names the whole paragraph, excluding blank-line separators. An unmarked paragraph has no block. A trailing group of new citation definitions consumes its separating blank line. The codec preserves all other body bytes.
+2. Render the YAML front matter from the data of `read`, and on save separate it (ignore with a warning by default, or apply as a patch). Remove the marker and its separating space, recognized citation references and their definitions before measuring offsets. A marker is a space followed by a caret and a nonempty ID of letters, digits, underscores or hyphens at the end of a paragraph. It names the whole paragraph, excluding blank-line separators. An unmarked paragraph has no block. A trailing group of new citation definitions consumes its separating blank line. The codec preserves all other body bytes.
 3. A new definition `[^x]: <source>/<revision> "<quote>"` referenced by a marked paragraph requests a `cite` on its ID. A missing ID fails with `block_not_found`. An ambiguous quote fails the save with `ambiguous_quote`. A writer can select the specific proposal through `commit`. Reserved labels such as `s1` render existing citations. Saving or removing these references never adds or removes an edge. Removing a marker drops the ID from the map and can leave a dropped citation. A save that changes only the map still commits. Only `uncite` removes the edge.
 4. Before allowing edits, the codec must be able to encode and decode the existing body and map losslessly. For instance, a range within a sentence, an ID containing spaces or ambiguous literal marker text may have no faithful paragraph rendering. In that case expose the body as a read-only file without synthesized block markers or footnotes. File writes return `read_only`. The core API still reads and writes the full map.
 

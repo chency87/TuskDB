@@ -45,3 +45,88 @@ message Proposal {
   string representation_id = 3;
   repeated Selector selectors = 4;
 }
+
+message EntryBlock {
+  EntryRef entry = 1;
+  string block = 2;
+}
+message RepresentationSpan {
+  string revision = 1;
+  string representation_id = 2;
+  optional uint64 start = 3;
+  optional uint64 end = 4;
+}
+message EmbeddingTarget {
+  oneof target {
+    EntryRef entry = 1;
+    EntryBlock block = 2;
+    RepresentationSpan span = 3;
+  }
+}
+message Embedding {
+  EmbeddingTarget target = 1;
+  repeated float vector = 2;
+}
+
+// Layout blobs encode a list of original UTF-8 ranges and their page boxes.
+message TextLayout {
+  repeated PageBox boxes = 1;
+}
+message PageBox {
+  optional uint64 start = 1;
+  optional uint64 end = 2;
+  uint32 page = 3;
+  double x = 4;
+  double y = 5;
+  double width = 6;
+  double height = 7;
+}
+
+// Structured gRPC error detail. HTTP/JSON carries the same names.
+enum ErrorKind {
+  ERROR_KIND_UNSPECIFIED = 0;
+  ERROR_KIND_WRITE_CONFLICT = 1;
+  ERROR_KIND_PRECONDITION_FAILED = 2;
+  ERROR_KIND_NAME_TAKEN = 3;
+  ERROR_KIND_IDEMPOTENCY_MISMATCH = 4;
+  ERROR_KIND_SCHEMA_VIOLATION = 5;
+  ERROR_KIND_BLOB_MISSING = 6;
+  ERROR_KIND_TOO_LARGE = 7;
+  ERROR_KIND_STRONG_REFERENCE = 8;
+  ERROR_KIND_QUOTE_NOT_FOUND = 9;
+  ERROR_KIND_BLOCK_NOT_FOUND = 10;
+  ERROR_KIND_SESSION_EXPIRED = 11;
+  ERROR_KIND_FEED_TRUNCATED = 12;
+  ERROR_KIND_REPRESENTATION_EXISTS = 13;
+  ERROR_KIND_NOT_FOUND = 14;
+  ERROR_KIND_ERASED = 15;
+  ERROR_KIND_AMBIGUOUS_QUOTE = 16;
+  ERROR_KIND_INVALID_QUERY = 17;
+  ERROR_KIND_INVALID_CURSOR = 18;
+  ERROR_KIND_INVALID_UPDATE = 19;
+  ERROR_KIND_RELATION_EXISTS = 20;
+  ERROR_KIND_NOT_LIVE = 21;
+  ERROR_KIND_READ_ONLY = 22;
+  ERROR_KIND_PERMISSION_DENIED = 23;
+  ERROR_KIND_UNAUTHENTICATED = 24;
+  ERROR_KIND_RATE_LIMITED = 25;
+  ERROR_KIND_OVERLOADED = 26;
+  ERROR_KIND_NOT_YET_APPLIED = 27;
+  ERROR_KIND_DEADLINE_EXCEEDED = 28;
+  ERROR_KIND_INTERNAL = 29;
+  ERROR_KIND_UNSUPPORTED_UPDATE = 30;
+  ERROR_KIND_HISTORY_TRUNCATED = 31;
+}
+
+message ErrorDetail {
+  ErrorKind error = 1;
+  optional string hint = 2;
+  optional string entry = 3;
+  optional uint64 changed_at = 4;
+  optional uint64 base = 5;
+  optional uint64 oldest_retained = 6;
+  optional uint64 retry_after_ms = 7;
+  CommitRef applied = 8;
+  repeated Proposal candidates = 9;
+  repeated CommitRef conflicts = 10;
+}

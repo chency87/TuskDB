@@ -505,4 +505,22 @@ INSERT INTO checked VALUES
         INTERSECT SELECT entry FROM citation WHERE status='fuzzy')),
     ('same citation gives the right answer', NOT EXISTS (
         SELECT 1 FROM citation WHERE source='A' AND status='fuzzy'));
+-- missing_embedding is evaluated at the request snapshot, even after a replacement.
+-- Fix tenant, space and target kind for this fixture. Vectors stand in for float32 bytes.
+CREATE TEMP TABLE embedding (
+    entry_id TEXT, block_id TEXT, text_hash TEXT, seq INTEGER, vector BLOB,
+    PRIMARY KEY (entry_id, block_id, text_hash, seq)
+);
+INSERT INTO embedding VALUES ('roadmap','b7','h1',43,X'0000803F'),
+                             ('roadmap','b7','h1',44,X'00000040');
+CREATE TEMP VIEW vector_at AS
+    WITH versions(at_seq, hash) AS (VALUES (42,'h1'), (43,'h1'), (44,'h1'), (45,'h2'))
+    SELECT at_seq, (SELECT vector FROM embedding
+                    WHERE entry_id='roadmap' AND block_id='b7' AND text_hash=hash AND seq<=at_seq
+                    ORDER BY seq DESC LIMIT 1) AS vector FROM versions;
+INSERT INTO checked VALUES
+    ('replacement retains previous vector', (SELECT vector=X'0000803F' FROM vector_at WHERE at_seq=43)),
+    ('newest matching vector wins', (SELECT vector=X'00000040' FROM vector_at WHERE at_seq=44)),
+    ('missing before upload and after edit', (SELECT count(*)=2 FROM vector_at WHERE vector IS NULL));
+
 SELECT count(*) AS checks_passed FROM checked;

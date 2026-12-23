@@ -1,0 +1,162 @@
+syntax = "proto3";
+
+package tuskdb.v1;
+
+import "google/api/annotations.proto";
+import "tuskdb/v1/types.proto";
+
+service FeedService {
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse) {
+    option (google.api.http) = {
+      post: "/v1/subscribe"
+      body: "*"
+    };
+  }
+  rpc Ack(AckRequest) returns (AckResponse) {
+    option (google.api.http) = {
+      post: "/v1/ack"
+      body: "*"
+    };
+  }
+  rpc Cursor(CursorRequest) returns (CursorResponse) {
+    option (google.api.http) = {
+      post: "/v1/cursor"
+      body: "*"
+    };
+  }
+}
+
+message SubscribeRequest {
+  optional string consumer = 1;
+  optional uint64 from_seq = 2;
+  optional string after_commit = 3;
+  repeated string event_types = 4;
+  optional uint32 batch_size = 5;
+}
+message SubscribeResponse {
+  string tenant_id = 1;
+  uint64 seq = 2;
+  string commit_id = 3;
+  repeated Event events = 4;
+}
+message AckRequest {
+  string consumer = 1;
+  uint64 seq = 2;
+  string commit_id = 3;
+}
+message AckResponse {
+  CommitRef acknowledged = 1;
+}
+message CursorRequest {
+  string consumer = 1;
+}
+message CursorResponse {
+  CommitRef acknowledged = 1;
+  uint64 oldest_retained = 2;
+}
+
+message EntryChange {
+  string entry_id = 1;
+  string kind = 2;
+  string slug = 3;
+  repeated string changed_parts = 4;
+}
+message MergeChange {
+  string from = 1;
+  string into = 2;
+  repeated string relations = 3;
+  repeated string aliases = 4;
+}
+message RelationChange {
+  string relation_id = 1;
+  string type = 2;
+  string from = 3;
+  string to = 4;
+}
+message AliasChange {
+  string name = 1;
+  string entry = 2;
+}
+message SourceRevision {
+  string source = 1;
+  string revision = 2;
+  string blob = 3;
+  string media_type = 4;
+}
+message RepresentationReady {
+  string representation_id = 1;
+  string revision = 2;
+  string blob = 3;
+  string producer = 4;
+  string producer_version = 5;
+  string config_hash = 6;
+}
+message BlockRef {
+  string entry = 1;
+  string block = 2;
+}
+message AnchorChange {
+  string anchor = 1;
+  string source = 2;
+  string revision = 3;
+  string representation_id = 4;
+  string matcher_version = 5;
+  optional string status = 6;
+  repeated BlockRef cited_by = 7;
+}
+message CitationChange {
+  string entry = 1;
+  string block = 2;
+  repeated string anchors = 3;
+}
+message EmbeddingChange {
+  string space = 1;
+  repeated EmbeddingTarget targets = 2;
+  repeated string text_hashes = 3;
+}
+message SourceErased {
+  string source = 1;
+  repeated BlockRef cited_by = 2;
+}
+message EntryRedacted {
+  string entry = 1;
+  repeated CommitRef versions = 2;
+}
+message CatalogChange {
+  uint64 version = 1;
+  repeated string schemas = 2;
+  repeated string relation_types = 3;
+  repeated string access_labels = 4;
+  repeated string embedding_spaces = 5;
+  repeated string settings = 6;
+  repeated string grants = 7;
+}
+message HistoryTruncated {
+  CommitRef before = 1;
+}
+message Event {
+  oneof kind {
+    EntryChange entry_created = 1;
+    EntryChange entry_updated = 2;
+    EntryChange entry_deleted = 3;
+    MergeChange entry_merged = 4;
+    RelationChange relation_added = 5;
+    RelationChange relation_removed = 6;
+    AliasChange alias_added = 7;
+    AliasChange alias_removed = 8;
+    SourceRevision source_revised = 9;
+    RepresentationReady representation_ready = 10;
+    AnchorChange anchor_created = 11;
+    AnchorChange anchor_status_changed = 12;
+    AnchorChange upstream_changed = 13;
+    CitationChange citation_stale = 14;
+    CitationChange citation_dropped = 15;
+    CitationChange citation_current = 16;
+    CitationChange citation_removed = 17;
+    EmbeddingChange embeddings_put = 18;
+    SourceErased source_erased = 19;
+    EntryRedacted entry_redacted = 20;
+    CatalogChange catalog_changed = 21;
+    HistoryTruncated history_truncated = 22;
+  }
+}

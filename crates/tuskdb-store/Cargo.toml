@@ -9,5 +9,30 @@ publish.workspace = true
 workspace = true
 
 [features]
-memory = []
-sqlite = []
+sqlite = ["dep:rusqlite", "dep:tokio", "dep:hex", "dep:hashlink", "dep:tracing"]
+duckdb = ["dep:duckdb", "dep:tokio", "dep:hex", "dep:hashlink", "dep:tracing"]
+postgres = ["dep:postgres", "dep:tokio", "dep:hex", "dep:bytes", "dep:hashlink", "dep:tracing"]
+
+[dependencies]
+tuskdb-common.workspace = true
+tuskdb-security.workspace = true # Permission policy only.
+thiserror.workspace = true
+futures-util.workspace = true
+tokio = { workspace = true, optional = true, features = ["rt"] }
+serde_json.workspace = true
+uuid.workspace = true
+# Metadata drivers. Each can be compiled without the others.
+rusqlite = { version = "0.44", optional = true, features = ["bundled"] }
+duckdb = { version = "1.20001", optional = true, features = ["bundled"] }
+serde = { workspace = true, features = ["derive", "rc"] }
+hex = { version = "0.4", optional = true } # Canonical SQL digest keys.
+postgres = { version = "0.19", optional = true } # Synchronous client for the blocking pool.
+bytes = { workspace = true, optional = true } # Text parameter encoding for PostgreSQL.
+hashlink = { version = "0.12", optional = true } # Bounded catalog and PostgreSQL statement caches.
+# Causes of driver failures, which callers see only as a StoreError.
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3" # Disposable database files for recovery tests.
+dotenvy = "0.15" # Load the PostgreSQL test URL from .env.
+tokio = { workspace = true, features = ["macros", "time", "test-util", "rt"] }

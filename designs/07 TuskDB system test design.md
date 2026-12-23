@@ -2,7 +2,7 @@
 
 Dec 22, 2026 · @Boss · Version 5.0, draft
 
-**Scope.** This document covers the full design. Version 1 is released on the invariant checkers, the property tests and the workflow scenarios in simulation and on the single binary; the TLA+ models, the Jepsen runs and the staging environment belong to the distributed deployment (design overview, Version 1 and later). Steps and cases marked (later) are not part of the version 1 gate.
+**Scope.** This document covers the full design. Version 1 is released on the invariant checkers, the property tests and the workflow scenarios in simulation and on the single binary; TLA+ models, Jepsen runs and the staging environment belong to [Several servers](09%20TuskDB%20later%20several%20servers.md). Steps and cases marked (later) are not part of the version 1 gate.
 
 TuskDB is correct when every requirement (R1–R5) and every invariant (I1–I9) holds after any mix of concurrent writes, crashes and upgrades; this document says how that is shown. It also walks through the system’s eight end-to-end workflows, because each system test follows one of them.
 
@@ -23,18 +23,18 @@ A system test passes only when its expected result holds and all nine invariant 
 
 | Level | What it proves | Runs against | Main tools |
 | --- | --- | --- | --- |
-| L1 Unit and property | Pure logic gives the same answer everywhere: anchoring, preconditions, entry queries, path encoding, policy | common-\* crates | Property-based tests |
-| L2 Component and conformance | Each service is right with in-memory providers; each backend meets its trait | One service; one backend | Conformance suites, anchoring corpus |
+| L1 Unit and property | Pure logic gives the same answer everywhere: anchoring, preconditions, entry queries, path encoding, policy | common-\* and security-policy crates | Property-based tests |
+| L2 Component and conformance | Each service is right on SQLite and local blobs; each backend and driver meets its trait | One service; one backend | Conformance suites, anchoring corpus |
 | L3 Contract | Core API, feed events and published SQL schemas stay compatible | contracts/ | Protocol Buffers breaking-change check, SQL schema diff |
-| L4 System workflow | Each end-to-end workflow (section 3) gives its expected result and keeps I1–I9 | Whole data plane, in simulation, on the single binary and on staging | Workflow scenarios (section 6), invariant checkers |
-| L5 Consistency under faults | I1–I3 and I7 hold under crashes, delays, reordering and concurrency | Simulation; the single binary with process kills; later: TLA+ models and staging with fault injection | Deterministic simulation and Elle; later: TLA+ and Jepsen |
-| L6 Non-functional | Throughput ceiling, latency, isolation between tenants, safe upgrades | The single binary; staging | Load generator, migration drills |
+| L4 System workflow | Each end-to-end workflow (section 3) gives its expected result and keeps I1–I9 | Whole data plane, in simulation and on the single binary | Workflow scenarios (section 6), invariant checkers |
+| L5 Consistency under faults | I1–I3 and I7 hold under crashes, delays, reordering and concurrency | Simulation; the single binary with process kills | Deterministic simulation and Elle |
+| L6 Non-functional | Throughput ceiling, latency, isolation between tenants, safe upgrades | The single binary | Load generator, migration drills |
 
 Principles:
 
-- **Invariants are the oracles.** Each invariant has an executable checker that reads only the stores, so it runs after any test, any fault run and on production replicas.
+- **Invariants are the oracles.** Each invariant has an executable checker that reads only the stores, so it runs after any test, any fault run and against a live deployment.
 - **Determinism first.** The data plane runs in one process with a simulated clock, network and storage; a failing seed replays exactly, so every bug found becomes a permanent regression test.
-- **One scenario, every environment.** Each workflow scenario runs in simulation (fast, with faults), on the single binary (SQLite), on staging (PostgreSQL, an S3-compatible store, Kafka) and as a history check against a live deployment.
+- **One scenario, every environment.** Each workflow scenario runs in simulation (fast, with faults), on the single binary (SQLite, DuckDB and PostgreSQL) and as a history check against a live deployment.
 - **Black box at the edge.** System tests drive TuskDB only through the core API and access protocols, as an upper layer would; they never write to the metadata database directly.
 
 Out of scope: the quality of upper-layer content, ranking quality of search (only I8 equivalence is tested), and upper-layer interfaces.
@@ -57,26 +57,25 @@ Read the figure top down: the test driver acts as the upper layer, writes go thr
 | W4 Source update and impact | A new revision re-anchors citations and flags blocks whose anchors no longer match exactly | Re-anchoring worker, feed, commit engine |
 | W5 Identity | Aliases, merge as redirect, revert, cycle and strong-relation rules | Commit engine |
 | W6 Read paths agree | File paths and entry queries agree at one snapshot. History uses the requested commit and search reports index progress. All enforce current access. File saves use the commit engine | Query service, policy, projections, file adapters, commit engine |
-| W7 Change feed consumers | Consumers subscribe, resume, fall behind and resynchronize, before and after the Kafka copy is added | Feed publisher, outbox, Kafka copy |
-| W8 Erasure, collection and restore | Erasing sources, collecting garbage blobs, restoring a backup | Commit engine, storage, projections; keys where turned on |
+| W7 Change feed consumers | Consumers subscribe, resume, fall behind and resynchronize | Feed publisher, outbox |
+| W8 Erasure and collection | Erasing sources, collecting garbage blobs | Commit engine, storage, projections; keys where turned on |
 
 ## 4. Test environment, harness and fixture corpus
 
-Every system test runs in three environments built from the same application code; only the providers and the composition root differ. A fourth row, the live check, only observes.
+Every system test runs in two environments built from the same application code; only the providers differ. A third row, the live check, only observes.
 
 | Environment | Stores and transports | Faults | Used for |
 | --- | --- | --- | --- |
-| Simulation | In-memory providers for every trait; simulated clock, network and storage; one process | Crashes, delays, reordering, lost messages, partial writes, all driven by a seed | L4 and L5 on every change (1,000 seeds per workflow); 100,000 seeds a night |
-| Single binary | The default deployment: one `tuskdb-server` process with SQLite and the local file system blob store | Process kills, a full disk, restore from a backup | L4 and L5 on every change, on real storage |
-| Staging | PostgreSQL primary with a synchronous standby and two read replicas cascading from it, an S3-compatible store (MinIO), Kafka as the optional feed copy, every deployment unit as in production | Network fault proxy, process kills, database failover, storage outage | L4, L5 and L6 before each release |
+| Simulation | The SQLite metadata store and local blobs in a temporary directory, wrapped to delay and fail; simulated clock and network; one process | Crashes, delays, reordering, lost messages, partial writes, all driven by a seed | L4 and L5 on every change (1,000 seeds per workflow); 100,000 seeds a night |
+| Single binary | The default deployment: one `tuskdb-server` process with SQLite and the local file system blob store | Process kills, a full disk | L4 and L5 on every change, on real storage |
 | Live check | A production deployment, one canary tenant | None injected | History checking (Elle) and the invariant checkers, continuously |
 
 The harness has five parts, all outside TuskDB and all using client-rs, as an upper layer would:
 
 1. **Workload driver.** Plays personas: extractor, embedder, ingest agent, gardener agent, reviewer, an administrator, and a restricted principal that must see nothing it is not granted.
 2. **History recorder.** Logs every call with its invocation and completion time, arguments, result and the commit it returned, in the format the Elle checker reads.
-3. **Fault controller.** In simulation, a seeded scheduler; on staging, the fault proxy and the process and failover scripts.
-4. **Invariant runner.** Runs the nine checkers of section 5 after each scenario, after each fault run, and on a timer against live replicas.
+3. **Fault controller.** In simulation, a seeded scheduler; on the single binary, scripts that kill the process or fill the disk.
+4. **Invariant runner.** Runs the nine checkers of section 5 after each scenario, after each fault run, and on a timer against the live check.
 5. **Fixture loader.** Builds the Northwind corpus below through the core API, so fixtures are themselves a test of the write path.
 
 **Northwind fixture corpus (tenant acme).**
@@ -109,7 +108,7 @@ Each invariant has a checker that reads the stores and returns violations; an em
 | I3 Head moves only through valid commits | Elle on the recorded history; plus the write-conflict query below | A lost update, or a commit that changed an entry another session changed after its base |
 | I4 Citations true when made | Recheck each unredacted anchor against its representation with the recorded matcher. For each unredacted entry version, independently validate its map, slice the body and recompute normalized hashes. Compare each edge against the map at the same commit. | Quote mismatch, invalid range or hash, current edge without a matching block, stale edge without a differing hash or dropped edge with a mapped ID |
 | I5 Names unambiguous | Live slugs and aliases are unique in their shared namespace. Redirect chains are acyclic | Any query below returns a row |
-| I6 No dangling strong relations | Live strong relations whose target’s current version is not in state live | Any row |
+| I6 No dangling strong relations | Live strong relations from a live entry whose target’s current version is not in state live | Any row |
 | I7 Revisions append-only | Each revision row and its blob hash compared with the previous checkpoint’s copy; erasure may retire and later delete a revision’s blobs, or destroy their keys where keys are on; the revision row and its hash stay | A revision changed or disappeared |
 | I8 Projections equal a replay | Rebuild each projection into a scratch instance from a snapshot at commit c plus the feed; run a fixed query set on both | Exact answers differ; for vector search, the top-k sets differ beyond the tolerance set per projection |
 | I9 No unauthorized disclosure | Every principal × access protocol × query in a fixed matrix; compare results with the set computed directly from grants, applying the both-ends rule to relations, counts and hits | Any result outside the computed set |
@@ -129,7 +128,7 @@ SELECT c.tenant_id, c.seq, v.entry_id
 FROM hist.commits c
 JOIN kb.entry_versions v ON v.tenant_id = c.tenant_id AND v.to_seq = c.seq
 JOIN hist.commits w     ON w.tenant_id = v.tenant_id AND w.seq = v.from_seq
-WHERE v.from_seq > c.base_seq AND (c.session_id IS NULL OR w.session_id IS DISTINCT FROM c.session_id);
+WHERE v.from_seq > c.base_seq AND NOT (w.seq = ANY (c.seen_own));
 
 -- I5: duplicate live names, including a slug and alias of the same entry
 WITH names AS (
@@ -153,13 +152,17 @@ The I3 example checks whole-entry replacements. Apply the same base and session 
 
 ## 6. End-to-end workflow test cases
 
+Before the workflows, decode the interface specification’s JSON examples with the generated Rust types. Check core, file and admin HTTP bindings, the exclusion of private RPCs, both stream directions and the update cases. Compare the wire query from each spelling of the partner path with the structured example. These checks cover the contracts and path translation only.
+
+**What runs today.** The [system tests](../crates/tuskdb-sim/tests/system/main.rs) run this story on SQLite, DuckDB and PostgreSQL with real files: setup by the operator and an administrator, W1, W2 and W3, the capture half of W4, the entry queries, grouped listings, snapshots and history of W6, permissions and a second tenant. Every step is the JSON body that a client would post, with a real API key, and no agent, model or network is involved. All parts are closed and opened again between chapters, and a checker looks for violations of I1, I2, I4, I5 and I7. It calls none of the services, but it reads through the same store and uses the same functions for block hashes and text normalization, so a wrong rule in those would escape it. It checks the state at the head, with the hash of every stored blob, and slugs but not aliases. The story fails if an operation, update or administrative change that is built was never used in it. It numbers commits as they come instead of starting at c40.
+
 The workflow tests run in order as one script on the Northwind corpus: W1 starts at c40, and each later workflow starts where the previous one ended. Commit numbers below are the ones the scenario expects; a different number is itself a failure, because it means a commit was added or lost. Every scenario ends with the checkers it names.
 
 ### W1 Capture and representation (ST-W1)
 
 | Step | Call | Expected |
 | --- | --- | --- |
-| 1 | capture(origin raw/reports/northwind-battery-2026.pdf, bytes sha256:a1b2…) by a connector | c41 by process:capture; src\_9f created with revision r1, blob a1b2; blob state referenced; outbox event source.revised at seq 41 |
+| 1 | capture(origin raw/reports/northwind-battery-2026.pdf, bytes sha256:a1b2…) by a connector | c41 by the connector; src\_9f created with revision r1, blob a1b2; blob state referenced; outbox event source.revised at seq 41 |
 | 2 | Feed delivers c41 to extractor-agent, which reads the raw bytes of r1 through the core API | The bytes as captured; TuskDB has created no job and parsed nothing |
 | 3 | extractor-agent uploads the text and layout with put\_blob and commits put-representation(src\_9f/r1, pdf-text@3, config 7e1c) | c42 by extractor-agent; one representation row with that key; outbox event representation.ready at seq 42 |
 | 4 | capture of the same bytes from the same origin | No commit; the response names r1 with created: false |
@@ -214,14 +217,14 @@ Checkers: I1, I2, I4, I8.
 | 2 | s-21 commits a property change on northwind-energy | c44 |
 | 3 | s-17 commits a change to northwind-energy | 409 write conflict naming northwind-energy and c44; nothing written to history; head still c44. (Later: the refused updates kept as a rejected submission, readable with rejections and under /history/northwind-energy/rejected/, with no seq and no outbox row) |
 | 4 | s-17 refreshes (base c44), re-reads, commits again | c45 |
-| 5 | s-17 commits a second batch that changes northwind-energy again | c46: the session’s own c45 is not a conflict |
+| 5 | s-17 commits a second batch that changes northwind-energy again, sending the snapshot returned with c45 | c46: c45 is in the writer’s snapshot, so it is not a conflict |
 | 6 | s-17 retries step 5 with the same idempotency key | The response names c46; no c47 |
 
 On a separate copy at c43, one session changes the range of `b7` without changing the body blob. A second session at the same base attempts to cite `b7`. Expect 409 `write_conflict` with no new edge or outbox row.
 
 On another copy, remove two different `works_with` relations in concurrent sessions, each checking `entry-at` on the other endpoint. Both commits can succeed because neither changes an entry version. Repeat with both sessions removing the same relation. The second commit must return `409 write_conflict`. Separately, change an entry checked by `entry-at` without touching the second writer’s update keys. The second commit must return `409 precondition_failed`.
 
-Force two requests with the same key to miss the first lookup. Let one commit before the other acquires the head lock. Identical requests return the same IDs with one outbox item. Change the second map or requester and expect `idempotency_mismatch` without the winner’s IDs. Retry after session expiry and check that current authorization still applies. Race refresh against a new write staged at the old base. A refresh that wins must cause `precondition_failed`. A write with an explicit base must detect intervening writes even when both session IDs are null.
+Force two requests with the same key to miss the first lookup. Let one commit before the other acquires the head lock. Identical requests return the same IDs with one outbox item. Change the second map and expect `idempotency_mismatch` without the winner’s IDs. The same key from another principal is a new request. Two agents share one session at base c43: the first commits a change to northwind-energy; the second, sending a snapshot without that commit, gets 409 `write_conflict`. Retry after session expiry and check that current authorization still applies. Race refresh against a new write staged at the old base. A refresh that wins must cause `precondition_failed`. A write with an explicit base must detect intervening writes even when both session IDs are null.
 
 Block-level writes (later): two sessions at one base each change a different block of northwind-energy with put-block, and both commit; when they change the same block, or one of them puts the whole body, the second gets 409.
 
@@ -260,6 +263,9 @@ Negative cases:
 - Deleting northwind-energy while the roadmap’s about relation (strong) points at it: 409.
 - A revert of c52 after a later commit removed one of the moved relations: 409 write\_conflict naming that commit, unless the request lists it in over.
 - Merging two entries that both have works\_with to the same entry, or to each other: one live relation remains and none joins the surviving entry to itself; the revert restores every relation.
+- After c52, add a relation to ent\_nw and remove one moved relation; unmerge ent\_nb: ent\_nb is live with its other recorded rows back, and the result lists the removed relation as unmoved and the new one as added.
+
+On a separate copy add an alias, delete its owner and check that the name is free. Reuse the alias and try to revert the deletion. The revert must respect the new owner and historical resolution must still find the original owner at the earlier commit.
 
 Checkers: I5, I6.
 
@@ -309,13 +315,15 @@ Steps 7 to 16 run on a copy of the tenant taken at c54, so W7 and W8 continue fr
 | Field isolation | Give a property and a relation the same name, and add a property called `access_label`. Check `property`, `outgoing` and `system` independently. Reverse the endpoints of `works_with` in a second insert and verify it cannot duplicate the symmetric edge. Check that both traversal directions still find it. Two extracted conditions matching different representations of one revision yield no entry |
 | Citation scope | Give one page an exact citation of A and a fuzzy comparison for B. `/entries/system:cited_source_id=src_9f/system:anchor_status=fuzzy/` (A is `src_9f`) excludes it. Add two fuzzy citations of A and count the page once. Capture a newer revision of A. While unchecked and then when exact, the earlier fuzzy comparisons no longer qualify. A historical query before capture still finds them |
 | Visibility | Relabel Factorial confidential. For bob, the solid-state count becomes 1 and LFP disappears from the partner value listing, including in historical listings. Check field discovery, direct opens, alias resolution, counts and `explain` for disclosures. Unknown and unreadable relation targets both give empty listings |
-| Paging | With page size 1, add a new matching entry between pages. The original listing stays fixed and the next listing sees the change. Page across a group/file boundary. Changing steps, selection, layout or ordering, restoring, revoking a relevant grant, relabelling or redacting an entry invalidates the old cursor. Recheck after warming a cache when available |
+| Paging | With page size 1, add a new matching entry between pages. The original listing stays fixed and the next listing sees the change. Page across a group/file boundary. Changing steps, selection, layout or ordering, or restoring, invalidates the old cursor. After revoking a grant or relabelling an entry the listing goes on without what the caller may no longer read. Recheck after warming a cache when available |
 | File namespaces | Round-trip properties named `kind`, `outgoing`, `about` and `citations` alongside an `about` relation. Patch `properties.about` and verify the relation survives. Reject duplicate YAML keys and edits to the computed relation list. Test field names containing dots, slashes, `.fields` and `system`. A property named `.fields` must be listed as `property:%2Efields`, separate from the discovery directory. A group value `report.md` appears as `report%2Emd/` beside `report.md`. Escape a colon inside a field name as `%3A`. Case and Unicode variants must stay distinct or fail explicitly on an incompatible mount |
 | Representation names | For one input, insert outputs under the same producer and version with different configuration hashes. Both files and IDs must remain distinct. Test a producer containing `@` or `/`. A quote shared by both outputs gives `ambiguous_quote` until a unique proposal is chosen. Reject a proposal pointing to an unrelated revision |
 | Encoding and limits | Round-trip `R/D`, `%2F`, `a=b`, Unicode, empty string, dots, booleans and the distinct values `"2026"` and `2026`. Reject malformed escapes, multiple raw equals signs, unknown namespaces and conflicting non-relation values within one run with `invalid_query`. A literal equals sign in data uses `%3D`. Compare one `domain=energy` condition with eight copies. Membership agrees, but only the first listing groups by topic. Reject cursor reuse between them with `invalid_cursor`, including after caching. A ninth filter or layout field, fifth hop or page size 101 gives `too_large`. At each bound test that the other action remains available within its own budget. A timeout returns no partial counts |
 | Ranking | Change the index between a search listing and a new lookup. A changed rank and slug pairing fails instead of opening a different entry. An already opened file retains its version subject to current visibility |
 
-Freeze a session listing, then commit and refresh that session. Continue paging the original snapshot with its original overlay. Delay a replica and revoke a grant on the primary. A subsequent read, search, open or feed batch must wait or fail until it can enforce the revocation. Repeat for a relabel and redaction. Hold one search index below `min_commit` while the other catches up. Expect `not_yet_applied` on timeout.
+Insert a vector and replace it in a later commit without changing the target text. Read and export at each commit and replay the two projection events after the replacement. Each must receive its own vector. Redact one entry version that shares its bytes and target hash with another version and verify only authorized, unredacted uses remain.
+
+Freeze a session listing, then commit and refresh that session. Pass the original snapshot to a separate member read after refresh and verify that it uses the original overlay. Continue paging the original snapshot with its original overlay. Revoke a grant while a listing is open. The next page, open, search or feed batch must enforce the revocation. Repeat for a relabel and redaction. Hold one search index below `min_commit` while the other catches up. Expect `not_yet_applied` on timeout.
 
 Checkers: I3, I4, I5, I8, I9.
 
@@ -326,7 +334,6 @@ Checkers: I3, I4, I5, I8, I9.
 | 1 | Consumer analytics subscribes from seq 1 and acknowledges every 10 commits | Apply seqs 1–54 in order, once per commit |
 | 2 | In a separate replay kill the consumer after applying 34 with ack 30. Resume as analytics | Delivery resumes at 31; redelivered commits are ignored by commit ID |
 | 3 | Prune the outbox below seq 40; a consumer whose cursor is 20 subscribes | Error feed\_truncated, naming the oldest kept seq; it resynchronizes from a snapshot at c54 and subscribes from 55 |
-| 4 | (Later) Add the Kafka copy while commits continue; a second consumer reads Kafka directly, then resumes at the next sequence with the last applied commit ID | subscribe consumers see no change; the Kafka consumer sees each tenant’s seqs in order, applies each once, and continues on subscribe with no gap or duplicate |
 
 With the oldest retained sequence at 40, resume after c39 using its ID from history. The first item must be c40. Deliver c42 before c41 and verify that the projection waits for the missing item. Crash after applying c41 before acknowledgement. Replaying c41 leaves the index unchanged. Restore a different c41 under the same sequence. Keep the old index offline until a pinned rebuild and verify that the next subscription starts at the successor of the rebuilt commit.
 
@@ -334,20 +341,21 @@ Checkers: I2, I8.
 
 On a separate copy, have two principals use the name `analytics`. Acknowledging c30 as one must leave the other’s cursor unchanged. Restore to c29 and create a different c30. Replaying the original acknowledgement must return `feed_truncated` and leave the cursor unchanged.
 
-### W8 Erasure, collection and restore (ST-W8)
+### W8 Erasure and collection (ST-W8)
 
 | Step | Call | Expected |
 | --- | --- | --- |
-| 1 | Erase src\_b7 (its bytes a1b2 are shared with src\_9f r1) | Commit by process:erasure; src\_b7’s anchors redacted (no quote or selectors; IDs and edges kept); a1b2 and `rep_42` remain readable through `src_9f` r1 only. Even historical reads through `src_b7` return `erased` |
-| 2 | Erase src\_9f | The blobs a1b2 and c3d4 and their text and layout outputs are retired in the erasure commit, so no read returns them, and are deleted once the backup retention delay has passed; a backup restored inside the delay still refuses them; anchor references cleared before deleting the last unshared representation rows with foreign keys enabled. Anchors A1 and A7 remain redacted; the source.erased event names northwind-battery-roadmap b7; reading r1 or r2 at any commit returns “erased” |
-| 3 | Session s-30 uploads a blob, never commits, and expires | The blob is collected once its session has expired and no other holder (another session’s put\_blob of the same bytes) is still open; a retired blob stays until the backup retention delay has passed |
-| 4 | Take a backup at c56; restore it into an empty deployment | All nine checkers pass; rebuilt projections answer the fixed query set as before |
-| 5 | gardener-agent commits a new body for northwind-battery-roadmap without the cited text; then redact its earlier versions | Commit by process:erasure; those versions read as redacted at every commit, with no body, properties or block map; identity, relations and derivation edges stay; entry.redacted is emitted and search no longer returns the old text; the body blobs are retired and deleted once the backup retention delay has passed |
-| 6 | (Later) Steps 1 and 2 again on a deployment with a KeyManager | The key of a1b2 is kept in step 1; both keys are destroyed in step 2, so the bytes and their text outputs are unreadable at once, in storage and in a restored backup alike |
+| 1 | Erase src\_b7 (its bytes a1b2 are shared with src\_9f r1) | Commit by process:erasure; src\_b7’s anchors redacted (no quote or selectors; IDs and edges kept); a1b2 and `rep_42` remain readable through `src_9f` r1 only. Even historical reads through `src_b7` return `not_found` |
+| 2 | Erase src\_9f | The blobs a1b2 and c3d4 and their text and layout outputs are retired in the erasure commit, so no read returns them, and are deleted by the next collection; anchor references cleared before deleting the last unshared representation rows with foreign keys enabled. Anchors A1 and A7 remain redacted; the source.erased event names northwind-battery-roadmap b7; reading r1 or r2 at any commit returns `not_found`, and the provenance of b7 no longer lists them |
+| 3 | Session s-30 uploads a blob, never commits, and expires | The blob is collected once its session has expired and no other holder (another session’s put\_blob of the same bytes) is still open |
+| 4 | gardener-agent commits a new body for northwind-battery-roadmap without the cited text; then redact its earlier versions | Commit by process:erasure; those versions read as redacted at every commit, with no body, properties or block map; identity, relations and derivation edges stay; entry.redacted is emitted and search no longer returns the old text; the body blobs are retired, and deleted by the next collection |
+| 5 | (Later) Steps 1 and 2 again on a deployment with a KeyManager | The key of a1b2 is kept in step 1; both keys are destroyed in step 2, so the bytes and their text outputs are unreadable at once |
+
+On a separate copy, truncate history before c50, then reopen the tenant. Reads and reverts before c50 return `history_truncated`, and so does redacting a version that the cut removed. Redacting a page written before c50 and still live succeeds. Reads at c50 and later, provenance of every anchor and an unmerge of a merge before the cut still work; commit identities before c50 are listed as truncated; all checkers pass on the retained history.
 
 Attempt to revert both the erasure and the redaction and to restore a redacted version through a revert of a later edit. Each fails with `invalid_update` and leaves history unchanged.
 
-On a separate copy, restore a backup from before either erasure. Verify the tenant stays offline until both orders are reapplied. Attempt a new capture at an erased origin and a citation using an old proposal. Both must fail.
+Attempt a new capture at an erased origin and a citation using an old proposal. Both must fail.
 
 Checkers: I1, I4, I7, I8, I9.
 
@@ -359,44 +367,36 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | --- | --- | --- | --- |
 | Commit engine dies after the database commit, before replying | Between COMMIT and the response | Client times out; the retry with the same idempotency key returns the original commit | I2, I3 |
 | Commit engine dies after put\_blob, before commit | After the blob write | No commit; the blob is collected after its session expires | I1 |
-| Primary fails over during a commit | Inside the transaction | That commit either committed once or not at all; seq has no gap | I2, I3 |
-| Primary fails right after its local flush, before the standby confirms | Between the primary’s flush and the standby’s acknowledgement | The commit was never acknowledged, and no replica or consumer saw it, because they replicate from the standby; the retry with the same idempotency key commits it once | I2, I3 |
-| Replica lags | Read path | Reads with min\_commit wait or time out; none returns an older commit than asked | I8 |
 | Object storage unavailable | Storage provider | Metadata reads, queries and SQL work; captures and new bodies fail cleanly; no row names a missing blob | I1 |
-| Feed publisher or relay dies | Mid-stream | Consumers resume from their cursors; Kafka gets no gap after the relay restarts | I2 |
+| A feed stream breaks | Mid-stream | Consumers resume from their cursors | I2 |
 | Projection builder dies or is wiped | Mid-apply | It resumes from its verified sequence and commit ID, or rebuilds; answers match a fresh rebuild | I8 |
 | The re-anchoring worker dies or falls behind | Mid-run | Anchors keep their last status; the worker resumes from its feed cursor and each status commits once; commits and reads continue | I2 |
-| Network partition between services and the database | Fault proxy | Requests fail within their deadline; no partial commit | I2, I3 |
+| Connection to PostgreSQL lost | During a transaction | Requests fail within their deadline; no partial commit | I2, I3 |
 | Duplicate and reordered messages | Simulated network | Effects applied once per seq | I2, I8 |
 | Single binary killed during a commit | Inside the SQLite transaction | After the restart that commit landed once or not at all; seq has no gap | I2, I3 |
-| Single-binary host lost, restored from the last backup | The whole node | Reapply subsequent erasure and redaction orders before serving. Other commits after the backup are gone. A consumer whose last commit is gone gets feed\_truncated and rebuilds; all checkers pass on the restored state | I1, I2 |
+| The database is restored to an earlier point | The whole node | Commits after that point are gone. A consumer whose last commit is gone gets feed\_truncated and rebuilds | I2 |
 
 **Isolation, checked with Elle.** The workload driver records many concurrent sessions over a few hot entries, treating each property as a register and each entry’s set of relations as a list. Under the default rule Elle must find no lost update, no dirty or aborted read and no read older than min\_commit; write skew may appear unless the writers listed the entries they read, in which case the history must be serializable.
-
-**Models (TLA+, with the distributed deployment).** Three specifications are model-checked before the distributed deployment is built, and kept in step with it:
-
-1. The commit protocol: head lock, write-conflict check, preconditions and outbox row in one transaction (I2, I3).
-2. Blob collection with open sessions, retained backups and crashes at each step (I1).
-3. Erasure with shared raw blobs: retirement, and per-blob keys (I1, I7).
 
 **Simulation budget.** Every change runs 1,000 seeds of each workflow with random faults; the nightly run uses 100,000. A failing seed is saved with its trace and added to the regression set.
 
 ## 8. Component, conformance and contract tests
 
-These run on every change, before any system test, and catch most faults where they are cheapest to fix.
+These run on every change, before any system test, and catch most faults where they are cheapest to fix. Built so far: the blob and metadata suites, embedded recovery and history access without the measurements, the Protocol Buffers check, seeded random tests of the commit path, and one SQLite test that no read scans a table. The anchoring corpus, the plan corpus on three drivers, the generated common-library properties and the composition-root tests are planned.
 
 | Suite | What every case asserts | Catches |
 | --- | --- | --- |
 | Common-library properties | For random inputs: a quote lookup\_quote finds is accepted by the commit’s re-check; preconditions combine as specified; each listed value round-trips through lookup, equivalent filter orders yield one normalized query; policy hides a relation or count unless both ends are visible; the same body and map yield identical slices and hashes in the commit engine, query service and projections | Disagreement between the query service, commit engine and re-anchoring; leaks through derived data |
 | BlobStore conformance | Read after acknowledged write; bytes returned exactly as put; no partially written blob ever visible; delete then get fails cleanly | A blob store that shows a partial write |
-| Metadata store conformance | Every provider (SQLite, PostgreSQL, the in-memory one, and any added later, such as DuckDB) gives the same result for every method of the store traits: a serial order of a tenant’s commits, snapshot reads at a commit and at a session’s base, unique names, versioned block maps on shared blobs, the outbox in commit order | A provider that shows half a commit, or orders two commits differently |
-| FeedSink conformance | Publishing the same commit ID twice is harmless; durable once publish returns; a tenant’s events stay in order | A sink that reorders or loses a tenant’s events |
-| Projection conformance | Replay a map-only edit with a shared blob. Check that moved or removed block hits and vectors match a snapshot rebuild. Applying a commit twice equals applying it once; incremental apply equals a rebuild at the same commit | Drift between a live index and a rebuild (I8) |
+| Metadata store conformance | Every driver (SQLite, DuckDB and PostgreSQL) gives the same result for every method of the store traits: a serial order of a tenant’s commits, snapshot reads at a commit and at a session’s base, unique names, versioned block maps on shared blobs, the outbox in commit order | A driver that shows half a commit, or orders two commits differently |
+| Embedded recovery | Run the [same metadata suite](../crates/tuskdb-store/src/conformance/metadata.rs) on fresh SQLite and DuckDB files. Reopen after acknowledged writes and after erasure. Force a second SQL insert to fail and check both writes rolled back | Partial commits, lost cursors or recovered content after redaction |
+| Embedded history access | Reopen a database whose tenant holds an unreadable historical payload. A lookup for a different version must succeed. Confirm the bad payload fails when explicitly selected. Vary retained versions independently of live rows and measure first read, peak memory and page latency | Replaying every change on open or decoding unrelated history |
+| Projection conformance (step 12) | Replay a map-only edit with a shared blob. Check that moved or removed block hits and vectors match a snapshot rebuild. Applying a commit twice equals applying it once; incremental apply equals a rebuild at the same commit | Drift between a live index and a rebuild (I8) |
 | KeyManager conformance (where keys are turned on) | A destroyed key can never decrypt again, including from cached handles; the key table is replicated and keeps no old copies | Erasure that leaves data readable |
 | Anchoring corpus | A fixed corpus of representations and revised representations runs through the matcher twice; statuses and candidates are identical both times, and equal to the approved ones for that matcher version | A matcher change that alters a status without a new version |
-| Entry query plan regression | The generated SQL and the database plan for a fixed corpus of structured entry queries and equivalent directory requests match the approved ones, for SQLite and for PostgreSQL; every scan carries the permission predicate | A compiled query that drops the permission predicate; a plan that stops using the relation index |
+| Entry query plan regression | The generated SQL and the database plan for a fixed corpus of structured entry queries and equivalent directory requests match the approved ones, for SQLite, DuckDB and PostgreSQL; every scan carries the permission predicate | A compiled query that drops the permission predicate; a plan that stops using the relation index |
 | Contract compatibility | Protocol Buffers breaking-change check on the core API and feed events; schema diff on kb\_v1 and sys\_v1 | A field removed or retyped within a major version |
-| Composition roots | Each deployment unit starts with its production providers against disposable PostgreSQL, MinIO and Kafka; the single binary starts with SQLite and the local file system | Wiring and configuration errors before release |
+| Composition roots | The server starts with SQLite and the local file system, and with disposable PostgreSQL and an S3-compatible server | Wiring and configuration errors before release |
 
 
 ## 9. Security, performance and upgrade tests
@@ -405,8 +405,8 @@ These run on every change, before any system test, and catch most faults where t
 
 | Case | Expected |
 | --- | --- |
-| A request without a valid credential, on each protocol (API key, OAuth token, S3 SigV4, database login) | Refused at the adapter |
-| An adapter forwards a wider scope than the credential carries | The core service re-checks and refuses |
+| A request without a valid credential, on each protocol (API key, OAuth token, S3 SigV4, database login) | Refused by the guard, with the same error on every protocol |
+| An adapter claims another caller or a wider scope than the credential carries | No effect: the guard takes the caller and the scope from the credential alone |
 | An agent’s delegated credential asks for more than its person’s grants | Refused; the scope stays within the person’s grants |
 | An id from tenant globex used in tenant acme, on every read and write | Not found; nothing about globex is revealed |
 | SQL endpoint: an INSERT, or a SELECT on hist or ops tables | Refused; only kb\_v1 and sys\_v1 are readable |
@@ -414,6 +414,7 @@ These run on every change, before any system test, and catch most faults where t
 | A revoked credential, mid-session | The next call is refused; earlier commits still name it |
 | A reader without a grant on a source’s label asks for the provenance of a block that cites it | That citation is not shown: no quote, no source and no count |
 | An entry is relabelled from internal to confidential; bob reads it at an earlier commit and under /history/ | Refused: every read uses the entry’s current label |
+| An entry moves to a kind that bob has no grant on; bob reads a version from before the move | Refused: every read uses the entry’s current kind |
 | An entry is relabelled from confidential to internal; bob reads a version written while it was confidential | Allowed: relabelling applies to the whole history, and what it opens is the relabeller’s decision |
 
 ### Performance and capacity
@@ -421,15 +422,15 @@ These run on every change, before any system test, and catch most faults where t
 | Measure | Method | Pass mark |
 | --- | --- | --- |
 | Namespace pages | Measure first-page, direct member open and full walk separately on uneven and multi-valued layouts. Compare short paths and explicit steps under identical snapshots and grants | Equal membership and counts, bounded traversal, one selection statement per page. Report latency and duplicate appearances separately |
-| Commit ceiling per tenant | Concurrency 1 to 512 on one tenant, on SQLite and on PostgreSQL; lock hold time p50 and p99; the measurements that decide whether group commit is ever needed | Measured and recorded; the sizing’s 4 commits per second sustained with 500 open sessions |
-| Pooling | 500 sessions through 8 adapter instances | At most 64 primary connections in use |
+| Commit ceiling per tenant | Concurrency 1 to 512 on one tenant and spread over many tenants, on SQLite, whose single writer serves every tenant, and on PostgreSQL; lock hold time p50 and p99; the measurements that decide whether group commit is ever needed | Measured and recorded; the sizing’s 4 commits per second sustained with 500 open sessions |
+| Pooling | 500 sessions on one server | No more connections in use than the pool’s size; reads keep their latency while writers queue |
 | Rate limit | One tenant exceeds the deployment’s rate limit while another reads | The first gets rate\_limited with a retry-after hint; the second’s latency stays within its target |
 | Bulk import | 100,000 captures in batches of 1,000 while agents commit on the same tenant | 100 capture commits; the test’s extractor inserts representations 100 per commit, about 1,000 more. The agents’ commit latency during the import is measured and recorded; pacing a bulk load is the importer’s job |
 | Read latency per protocol, projection lag | Fixed read mix at rising load | Targets still open in the architecture |
 
 ### Upgrade and schema evolution
 
-1. **Expand, migrate, contract drill.** Each step is deployed while the workflow scenarios run, with old and new versions of the units side by side; the checkers run between steps, and a failed step is rolled back without data loss.
+1. **Expand, migrate, contract drill.** Each step is deployed while the workflow scenarios run, with the old and the new version in turn; the checkers run between steps, and a failed step is rolled back without data loss.
 2. **Kind schema change.** Entity v2 adds a required property; entries written under v1 keep kind\_version 1 and read as before; the next commit to such an entry is validated against v2 in the mode v2 sets.
 3. **Contract versions.** A new major version of feed events runs beside the old one; consumers of both see the same seqs.
 
@@ -440,12 +441,12 @@ Every requirement and invariant is covered by at least one workflow test and one
 | Item | Workflow tests | Other tests |
 | --- | --- | --- |
 | R1 Traceable claims | W2, W3, W4, W6, W8 | Common-library properties; I4 checker |
-| R2 Safe concurrent writing | W3, W5 step 3, W6 member saves | Elle; TLA+ commit protocol; fault matrix |
+| R2 Safe concurrent writing | W3, W5 step 3, W6 member saves | Elle; fault matrix |
 | R3 Stable identity | W5, W6 namespace cases | I5 checker; merge-then-revert property test |
 | R4 Versioned sources and impact | W1, W4 | I7 checker |
-| R5 History, audit and erasure | W4 step 6, W6 steps 2 and 5, W8 | BlobStore conformance (delete); later: TLA+ erasure model, KeyManager conformance |
-| I1 Referenced blobs exist | W1, W8 | TLA+ collection model; BlobStore conformance; fault matrix |
-| I2 Change feed complete and ordered | W1–W4, W7 | Metadata store conformance (the outbox in commit order); later: TLA+ commit protocol, FeedSink conformance |
+| R5 History, audit and erasure | W4 step 6, W6 steps 2 and 5, W8 | BlobStore conformance (delete); later: KeyManager conformance |
+| I1 Referenced blobs exist | W1, W8 | I1 checker; BlobStore conformance; fault matrix |
+| I2 Change feed complete and ordered | W1–W4, W7 | Metadata store conformance (the outbox in commit order) |
 | I3 Head moves only through valid commits | W3, W5 step 3, W6 member saves | Elle; write-conflict query |
 | I4 Citations true when made | W2, W3, W4, W6, W8 | Common-library properties |
 | I5 Names unambiguous | W5, W6 namespace cases | I5 checker |
@@ -454,11 +455,11 @@ Every requirement and invariant is covered by at least one workflow test and one
 | I8 Projections equal a replay | W2, W6, W7, W8 | Projection conformance |
 | I9 No unauthorized disclosure | W6 step 4 and visibility cases | Security cases; permission matrix; entry query plan regression |
 
-**Entry criteria for system tests.** Levels L1–L3 pass; for the distributed deployment, the TLA+ model of any changed protocol is checked; the Northwind corpus loads through the core API with all checkers clean.
+**Entry criteria for system tests.** Levels L1–L3 pass; the Northwind corpus loads through the core API with all checkers clean.
 
 **Exit criteria for a release.**
 
-- Every workflow scenario passes on the single binary and on 1,000 simulation seeds, and on staging for a release of the distributed deployment; the nightly 100,000-seed run shows no new failure.
+- Every workflow scenario passes on the single binary and on 1,000 simulation seeds; the nightly 100,000-seed run shows no new failure.
 - Elle finds no anomaly outside what the default rule allows.
 - The checkers stay clean on the canary tenant through the release candidate’s soak period.
 - The performance pass marks in section 9 are met, and no critical defect is open.
@@ -467,12 +468,12 @@ Each run records its seed, trace, checker output and environment, so any failure
 
 **Testability requirements on the design.**
 
-- Each commit records the base its write-conflict check used (`hist.commits.base_seq`), so the I3 checker can verify every commit after the fact.
+- Each commit records the base and the own commits its write-conflict check used (`hist.commits.base_seq` and `seen_own`), so the I3 checker can verify every commit after the fact.
 - Every provider takes its clock and id generator from the composition root, so simulation can control both.
-- Faults are injected only through providers and the fault proxy; the services carry no test-only code paths.
+- Faults are injected only through providers; the services carry no test-only code paths.
 
 **Open issues.**
 
 - Latency and projection-lag targets are still open in the architecture; section 9 records measurements until they are set.
 - The tolerance for I8 on vector-search projections is set per projection, and still undecided.
-- How often the checkers run against production replicas, and whether they sample, depends on their cost at scale.
+- How often the checkers run against a live deployment, and whether they sample, depends on their cost at scale.

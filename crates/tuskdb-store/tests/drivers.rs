@@ -1,0 +1,639 @@
+//! Run the same contract on a fresh database per test and check recovery on new
+//! connections. PostgreSQL tests read the server URL from `TUSKDB_TEST_POSTGRES_URL`,
+//! also loaded from `.env`, and create and drop one database per test.
+#![cfg(any(feature = "sqlite", feature = "duckdb", feature = "postgres"))]
+
+use std::num::NonZeroUsize;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime};
+
+use futures_util::future::join_all;
+use tuskdb_common::clock::Clock;
+use tuskdb_common::model::{BlobKey, Deadline, EntryId, Seq, SessionId, TenantId};
+use tuskdb_store::conformance::metadata;
+use tuskdb_store::feed::{FeedError, OutboxReader};
+use tuskdb_store::model::{Catalog, RowKey};
+use tuskdb_store::traits::{CatalogStore, CommitTx, MetadataStore, SnapshotStore, StoreError};
+use uuid::Uuid;
+
+#[derive(Clone, Copy)]
+struct TestClock;
+
+impl Clock for TestClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+    fn wall_time(&self) -> SystemTime {
+        SystemTime::now()
+    }
+    async fn sleep_until(&self, deadline: Deadline) {
+        tokio::time::sleep_until(deadline.0.into()).await;
+    }
+}
+
+// Enough for a held commit, a waiting competitor and a concurrent read.
+const POOL: NonZeroUsize = NonZeroUsize::new(4).expect("positive pool size");
+const WRITER_WAIT: Duration = Duration::from_secs(10);
+const HOUR: Duration = Duration::from_secs(3600);
+
+// Every table, for checking that reads write nothing.
+const TABLES: [&str; 19] = [
+    "commits",
+    "outcomes",
+    "outbox",
+    "catalogs",
+    "principals",
+    "tenants",
+    "sessions",
+    "blobs",
+    "cursors",
+    "versions",
+    "properties",
+    "names",
+    "live_names",
+    "entry_access",
+    "erased",
+    "conflicts",
+    "touches",
+    "replacements",
+    "row_changes",
+];
+
+fn session_ids() -> impl Fn() -> SessionId + Send + Sync + 'static {
+    let next = AtomicU64::new(1);
+    move || SessionId(Uuid::from_u128(next.fetch_add(1, Ordering::Relaxed).into()))
+}
+
+fn deadline() -> Deadline {
+    Deadline(Instant::now() + Duration::from_secs(30))
+}
+
+/// Statements that make history the checked reads must not decode unreadable.
+fn unreadable(statements: &[(&str, &str)]) -> String {
+    let tenant = Uuid::from_u128(1);
+    statements
+        .iter()
+        .map(|(table, filter)| {
+            format!(
+                "UPDATE {table} SET payload = 'invalid' WHERE tenant_id = '{tenant}' AND {filter};"
+            )
+        })
+        .collect()
+}
+
+async fn verify_selective_reads(store: &impl metadata::Provider, tenant: TenantId) {
+    let d = deadline();
+    let head = store
+        .applied_head(tenant, d)
+        .await
+        .expect("open")
+        .expect("head");
+    assert_eq!(head.seq, Seq(4));
+    let events = store.read(tenant, Seq(3), 1, d).await.expect("one event");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].at.seq, Seq(3));
+    assert_eq!(
+        store.read(tenant, Seq(4), 1, d).await,
+        Err(FeedError::Unavailable)
+    );
+
+    let mut tx = store.begin(tenant, d).await.expect("begin");
+    assert_eq!(tx.lock_head().await, Ok(head.seq));
+    let key = RowKey::Entry(EntryId(Uuid::from_u128(5)));
+    let rows = tx.current(&[key]).await.expect("current version");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].at, head);
+    assert_eq!(
+        tx.changes_of(Seq(4)).await.expect("latest changes").len(),
+        1
+    );
+    assert_eq!(tx.changes_of(Seq(2)).await, Err(StoreError::Constraint));
+}
+
+macro_rules! database_tests {
+    ($provider:ident, $store:ident, $fixture:ty) => {
+        mod $provider {
+            use super::*;
+            use tuskdb_store::$provider::$store;
+
+            async fn open(
+                fixture: &$fixture,
+                pool: NonZeroUsize,
+            ) -> $store<TestClock, impl Fn() -> SessionId + Send + Sync + 'static> {
+                let location = fixture.location();
+                $store::open(location, TestClock, session_ids(), pool, WRITER_WAIT)
+                    .await
+                    .expect("open database")
+            }
+
+            #[tokio::test]
+            async fn waiting_writer_fails_after_the_configured_wait() {
+                let fixture = <$fixture>::new();
+                // Zero is raised to the shortest wait. PostgreSQL would never time out on it.
+                for wait in [Duration::ZERO, Duration::from_millis(50)] {
+                    let location = fixture.location();
+                    let store = $store::open(location, TestClock, session_ids(), POOL, wait)
+                        .await
+                        .expect("open database");
+                    let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
+                    let mut holder = store.begin(tenant, d).await.expect("begin");
+                    assert_eq!(holder.lock_head().await, Ok(Seq(0)));
+
+                    // Unavailable, not Timeout: the wait ends before the request's deadline.
+                    let mut waiting = store.begin(tenant, d).await.expect("begin");
+                    assert_eq!(waiting.lock_head().await, Err(StoreError::Unavailable));
+                }
+            }
+
+            #[tokio::test]
+            async fn metadata_conforms() {
+                let fixture = <$fixture>::new();
+                let db = open(&fixture, POOL).await;
+                metadata::check(&db, &TestClock).await;
+                drop(db);
+                let db = open(&fixture, POOL).await;
+                metadata::verify_scrubbed(&db, &TestClock).await;
+            }
+
+            #[tokio::test]
+            async fn tenants_are_isolated() {
+                let fixture = <$fixture>::new();
+                metadata::check_tenants(&open(&fixture, POOL).await, &TestClock).await;
+            }
+
+            #[tokio::test]
+            async fn lapsed_delete_claim_resumes_after_reopen() {
+                let fixture = <$fixture>::new();
+                let first = open(&fixture, POOL).await;
+                let d = deadline();
+                let key = BlobKey {
+                    tenant: TenantId(Uuid::from_u128(19)),
+                    sha256: [1; 32],
+                };
+                first
+                    .hold_blobs(key.tenant, &[key], TestClock.wall_time(), d)
+                    .await
+                    .expect("pending record");
+                // The first process stops holding a claim whose lease has lapsed.
+                assert_eq!(first.claim_blob(key, Duration::ZERO, d).await, Ok(true));
+                drop(first);
+                let second = open(&fixture, POOL).await;
+                assert_eq!(second.claim_blob(key, HOUR, d).await, Ok(true));
+                assert_eq!(second.claim_blob(key, HOUR, d).await, Ok(false));
+                assert_eq!(second.finish_delete(key, d).await, Ok(()));
+            }
+
+            #[tokio::test]
+            async fn acknowledged_writes_survive_reopen() {
+                let fixture = <$fixture>::new();
+                let first = open(&fixture, POOL).await;
+                let session = metadata::seed(&first, &TestClock).await;
+                drop(first);
+                let reopened = open(&fixture, POOL).await;
+                metadata::verify_reopened(&reopened, &TestClock, session).await;
+            }
+
+            #[tokio::test]
+            async fn reopen_and_point_reads_skip_unrelated_history() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                metadata::seed(&store, &TestClock).await;
+                drop(store);
+
+                // Make decoding a superseded version or an event beyond the requested
+                // page fail deterministically, without a timing or RAM threshold.
+                fixture.execute(&unreadable(&[
+                    ("commits", "seq = 1"),
+                    ("versions", "seq = 2"),
+                    ("row_changes", "seq = 2"),
+                    ("outbox", "seq = 4"),
+                ]));
+
+                let reopened = open(&fixture, POOL).await;
+                verify_selective_reads(&reopened, TenantId(Uuid::from_u128(1))).await;
+            }
+
+            #[tokio::test]
+            async fn historical_reads_skip_unrelated_history() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                let session = metadata::seed(&store, &TestClock).await;
+                metadata::merge(&store, &TestClock).await;
+                drop(store);
+
+                // Leave only the versions and commits that the checked reads return. Access
+                // comes from the reader's own row, never from the catalog.
+                fixture.execute(&unreadable(&[
+                    ("commits", "seq < 6"),
+                    ("catalogs", "revision = 1"),
+                    ("versions", "seq = 2"),
+                ]));
+
+                let reopened = open(&fixture, POOL).await;
+                metadata::verify_merged(&reopened, &TestClock, session).await;
+            }
+
+            #[tokio::test]
+            async fn dropped_commit_is_absent_after_cold_reopen() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                let session = metadata::seed(&store, &TestClock).await;
+
+                metadata::abandon(&store, &TestClock).await;
+                drop(store);
+
+                let reopened = open(&fixture, POOL).await;
+                metadata::verify_reopened(&reopened, &TestClock, session).await;
+            }
+
+            #[tokio::test]
+            async fn reading_an_unknown_tenant_writes_nothing() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                let tenant = TenantId(Uuid::from_u128(77));
+                let d = deadline();
+
+                let head = store.applied_head(tenant, d).await;
+                let catalog = store.catalog(tenant, d).await;
+                let events = store.read(tenant, Seq(1), 1, d).await;
+                drop(store);
+
+                assert_eq!(head, Ok(None));
+                assert_eq!(catalog, Ok(Arc::new(Catalog::default())));
+                assert_eq!(events, Ok(vec![]));
+                assert_eq!(fixture.rows(&TABLES), 0);
+            }
+
+            #[tokio::test]
+            async fn waiting_writers_leave_connections_to_reads() {
+                let fixture = <$fixture>::new();
+                let store = Arc::new(open(&fixture, POOL).await);
+                let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
+                let mut holder = store.begin(tenant, d).await.expect("begin");
+                assert_eq!(holder.lock_head().await, Ok(Seq(0)));
+                let waiting = (0..2 * POOL.get())
+                    .map(|_| {
+                        let store = store.clone();
+                        tokio::spawn(async move {
+                            let mut tx = store.begin(tenant, d).await.expect("begin");
+                            tx.lock_head().await
+                        })
+                    })
+                    .collect::<Vec<_>>();
+                // Every writer is in the queue before the read starts.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+
+                let read = Deadline(Instant::now() + Duration::from_secs(2));
+                assert_eq!(store.applied_head(tenant, read).await, Ok(None));
+                assert!(waiting.iter().all(|writer| !writer.is_finished()));
+
+                drop(holder);
+                for writer in waiting {
+                    assert_eq!(writer.await.expect("writer task"), Ok(Seq(0)));
+                }
+            }
+
+            #[tokio::test]
+            async fn constraint_violation_is_not_reported_as_unavailable() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                metadata::seed(&store, &TestClock).await;
+                drop(store);
+                fixture.execute(&format!(
+                    "INSERT INTO row_changes (tenant_id, seq, ordinal, row_key, payload)
+                     VALUES ('{}', 5, 0, '', '')",
+                    Uuid::from_u128(1)
+                ));
+
+                let store = open(&fixture, POOL).await;
+                assert_eq!(
+                    metadata::publish_next(&store, &TestClock).await,
+                    Err(StoreError::Constraint)
+                );
+                let head = store
+                    .applied_head(TenantId(Uuid::from_u128(1)), deadline())
+                    .await
+                    .expect("store still serves reads")
+                    .expect("head");
+                assert_eq!(head.seq, Seq(4));
+            }
+
+            #[tokio::test]
+            async fn edits_that_keep_a_name_add_no_name_rows() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                metadata::seed(&store, &TestClock).await;
+                drop(store);
+
+                // Commit 2 claims three names. Commit 3 releases two and claims one.
+                // Commit 4 edits an entry without renaming it.
+                assert_eq!(fixture.rows(&["names"]), 6);
+            }
+
+            #[tokio::test]
+            async fn requests_beyond_the_pool_size_wait_and_complete() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, NonZeroUsize::new(2).expect("two")).await;
+                let d = deadline();
+                let key = |id| BlobKey {
+                    tenant: TenantId(Uuid::from_u128(id)),
+                    sha256: [1; 32],
+                };
+                let writes = (1..=8).map(async |id| {
+                    let upload = [key(id)];
+                    let until = TestClock.wall_time();
+                    store.hold_blobs(key(id).tenant, &upload, until, d).await
+                });
+                let reads = (1..=8).map(|id| store.applied_head(key(id).tenant, d));
+                let (writes, reads) = tokio::join!(join_all(writes), join_all(reads));
+                assert!(writes.iter().all(Result::is_ok), "{writes:?}");
+                assert!(reads.iter().all(|head| head == &Ok(None)), "{reads:?}");
+                for id in 1..=8 {
+                    assert_eq!(store.claim_blob(key(id), HOUR, d).await, Ok(true));
+                }
+            }
+        }
+    };
+}
+
+#[cfg(any(feature = "sqlite", feature = "duckdb"))]
+macro_rules! file_fixture {
+    ($name:ident, $file:literal, $connection:path) => {
+        /// A temporary directory holding one database file.
+        struct $name(tempfile::TempDir);
+
+        impl $name {
+            fn new() -> Self {
+                Self(tempfile::tempdir().expect("test directory"))
+            }
+
+            fn location(&self) -> std::path::PathBuf {
+                self.0.path().join($file)
+            }
+
+            // Open only after the store is dropped: DuckDB locks its file.
+            fn execute(&self, sql: &str) {
+                <$connection>::open(self.location())
+                    .expect("open database file")
+                    .execute_batch(sql)
+                    .expect("run statements");
+            }
+
+            fn rows(&self, tables: &[&str]) -> u64 {
+                let db = <$connection>::open(self.location()).expect("open database file");
+                tables
+                    .iter()
+                    .map(|table| {
+                        db.query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                            row.get::<_, i64>(0)
+                        })
+                        .expect("count rows")
+                        .unsigned_abs()
+                    })
+                    .sum()
+            }
+        }
+    };
+}
+
+#[cfg(feature = "sqlite")]
+file_fixture!(SqliteFile, "metadata.sqlite", ::rusqlite::Connection);
+#[cfg(feature = "sqlite")]
+database_tests!(sqlite, SqliteStore, SqliteFile);
+
+#[cfg(feature = "sqlite")]
+#[tokio::test]
+async fn unchanged_catalog_is_decoded_once() {
+    let fixture = SqliteFile::new();
+    let store = tuskdb_store::sqlite::SqliteStore::open(
+        fixture.location(),
+        TestClock,
+        session_ids(),
+        POOL,
+        WRITER_WAIT,
+    )
+    .await
+    .expect("open database");
+    metadata::seed(&store, &TestClock).await;
+    let tenant = TenantId(Uuid::from_u128(1));
+    let first = store.catalog(tenant, deadline()).await.expect("catalog");
+
+    fixture.execute(&unreadable(&[("catalogs", "revision = 1")]));
+
+    let second = store.catalog(tenant, deadline()).await.expect("catalog");
+    assert!(Arc::ptr_eq(&first, &second));
+}
+
+#[cfg(feature = "duckdb")]
+file_fixture!(DuckDbFile, "metadata.duckdb", ::duckdb::Connection);
+#[cfg(feature = "duckdb")]
+database_tests!(duckdb, DuckDbStore, DuckDbFile);
+
+#[cfg(feature = "postgres")]
+mod server {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use postgres::{Client, Config, NoTls};
+
+    // The synchronous client must not run on the test's asynchronous thread.
+    fn off_runtime<T: Send>(work: impl FnOnce() -> T + Send) -> T {
+        std::thread::scope(|scope| scope.spawn(work).join().expect("database thread"))
+    }
+
+    fn connect(config: &Config) -> Client {
+        config.connect(NoTls).expect("connect to PostgreSQL")
+    }
+
+    /// One database per test, created with the byte-order collation the driver needs
+    /// and dropped afterwards, so tests and reruns never share tenants.
+    pub struct Database {
+        admin: Config,
+        config: Config,
+        name: String,
+    }
+
+    impl Database {
+        pub fn new() -> Self {
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let _ = dotenvy::dotenv();
+            let url = std::env::var("TUSKDB_TEST_POSTGRES_URL").expect(
+                "TUSKDB_TEST_POSTGRES_URL must name a PostgreSQL server, in the environment or .env",
+            );
+            let admin: Config = url.parse().expect("valid TUSKDB_TEST_POSTGRES_URL");
+            let started = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("clock after epoch")
+                .as_nanos();
+            let name = format!(
+                "tuskdb_test_{}_{started}_{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            );
+            off_runtime(|| {
+                connect(&admin)
+                    .batch_execute(&format!(
+                        "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'
+                         LC_COLLATE 'C' LC_CTYPE 'C'"
+                    ))
+                    .expect("create test database");
+            });
+            let mut config = admin.clone();
+            config.dbname(&name);
+            Self {
+                admin,
+                config,
+                name,
+            }
+        }
+
+        pub fn location(&self) -> Config {
+            self.config.clone()
+        }
+
+        pub fn execute(&self, sql: &str) {
+            off_runtime(|| {
+                connect(&self.config)
+                    .batch_execute(sql)
+                    .expect("run statements");
+            });
+        }
+
+        pub fn rows(&self, tables: &[&str]) -> u64 {
+            off_runtime(|| {
+                let mut db = connect(&self.config);
+                tables
+                    .iter()
+                    .map(|table| {
+                        db.query_one(&format!("SELECT COUNT(*) FROM {table}"), &[])
+                            .expect("count rows")
+                            .get::<_, i64>(0)
+                            .unsigned_abs()
+                    })
+                    .sum()
+            })
+        }
+    }
+
+    impl Drop for Database {
+        fn drop(&mut self) {
+            off_runtime(|| {
+                connect(&self.admin)
+                    .batch_execute(&format!(
+                        "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                        self.name
+                    ))
+                    .expect("drop test database");
+            });
+        }
+    }
+}
+
+#[cfg(feature = "postgres")]
+database_tests!(postgres, PostgresStore, server::Database);
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_writers_of_different_tenants_do_not_wait() {
+    use tuskdb_store::postgres::PostgresStore;
+
+    let fixture = server::Database::new();
+    let store = PostgresStore::open(
+        fixture.location(),
+        TestClock,
+        session_ids(),
+        POOL,
+        WRITER_WAIT,
+    )
+    .await
+    .expect("open database");
+    let d = deadline();
+    let mut first = store
+        .begin(TenantId(Uuid::from_u128(1)), d)
+        .await
+        .expect("begin");
+    assert_eq!(first.lock_head().await, Ok(Seq(0)));
+    let mut second = store
+        .begin(TenantId(Uuid::from_u128(2)), d)
+        .await
+        .expect("begin");
+    assert_eq!(second.lock_head().await, Ok(Seq(0)));
+}
+
+/// A writer that waited for the lock must see what the holder committed.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_writers_ignore_the_default_isolation_level() {
+    use tuskdb_common::model::{Name, PrincipalId};
+    use tuskdb_store::model::{IdempotencyKey, StoredOutcome};
+    use tuskdb_store::postgres::PostgresStore;
+
+    let fixture = server::Database::new();
+    let location = fixture.location();
+    let database = location.get_dbname().expect("test database");
+    fixture.execute(&format!(
+        "ALTER DATABASE {database} SET default_transaction_isolation = 'repeatable read'"
+    ));
+    let store = PostgresStore::open(location, TestClock, session_ids(), POOL, WRITER_WAIT)
+        .await
+        .expect("open database");
+    let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
+    let outcome = StoredOutcome {
+        key: IdempotencyKey {
+            requester: PrincipalId(Uuid::from_u128(2)),
+            name: Name::new("retry").expect("name"),
+        },
+        request_hash: [0; 32],
+        commit: None,
+        base: Seq(0),
+        results: vec![],
+    };
+    let mut holder = store.begin(tenant, d).await.expect("begin");
+    assert_eq!(holder.lock_head().await, Ok(Seq(0)));
+    holder.record_noop(&outcome).await.expect("stage");
+    let waiter = async {
+        let mut tx = store.begin(tenant, d).await.expect("begin");
+        assert_eq!(tx.lock_head().await, Ok(Seq(0)));
+        tx.prior_outcome(&outcome.key).await
+    };
+    let release = async {
+        // The waiter is in line for the lock by then.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        holder.commit().await
+    };
+    let (seen, released) = tokio::join!(waiter, release);
+    assert_eq!(released, Ok(()));
+    assert_eq!(seen, Ok(Some(outcome)));
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_stops_abandoned_statements() {
+    use tuskdb_store::postgres::PostgresStore;
+
+    let fixture = server::Database::new();
+    let location = fixture.location();
+    let one = NonZeroUsize::MIN;
+    let store = PostgresStore::open(location, TestClock, session_ids(), one, WRITER_WAIT)
+        .await
+        .expect("open database");
+    // Every read of the outbox now takes a minute.
+    fixture.execute(
+        "ALTER TABLE outbox RENAME TO stored;
+         CREATE VIEW outbox AS SELECT pg_sleep(60)::text AS tenant_id, seq, payload
+         FROM (VALUES (1::bigint, '')) AS slow (seq, payload);",
+    );
+    let tenant = TenantId(Uuid::from_u128(1));
+    let after = |time| Deadline(Instant::now() + time);
+    let short = Duration::from_millis(300);
+    let read = store.read(tenant, Seq(1), 1, after(short)).await;
+    assert!(matches!(read, Err(FeedError::Timeout(_))), "{read:?}");
+    // The only connection is free again long before the minute is over.
+    let head = store.applied_head(tenant, after(Duration::from_secs(20)));
+    assert_eq!(head.await, Ok(None));
+    let read = store.read(tenant, Seq(1), 1, after(HOUR));
+    assert!(tokio::time::timeout(short, read).await.is_err());
+    let head = store.applied_head(tenant, after(Duration::from_secs(20)));
+    assert_eq!(head.await, Ok(None));
+}

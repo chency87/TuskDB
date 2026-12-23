@@ -123,7 +123,7 @@ To request just the technology files from `develops/`, a structured client would
 
 ```json
 {
-  "at": "c53",
+  "at": {"seq": "53"},
   "steps": [
     {"filter": {"namespace": "property", "name": "domain", "value": "energy"}},
     {"filter": {"namespace": "outgoing", "name": "in_topic", "value": "batteries"}},
@@ -151,7 +151,7 @@ The same bound steps support entries, fields, counted values and grouped directo
 An empty sequence selects all readable live entries. A children page returns directories in typed
 value order followed by uncovered files by ascending slug.
 Bind the cursor to the normalized steps, remaining filter and hop budgets, selection options,
-tenant, snapshot, session overlay and effective access. Pin layout and short names for file calls. Keep the caller's original component order for `..`. Recheck current grants,
+tenant, snapshot and session overlay. Pin layout and short names for file calls. Keep the caller's original component order for `..`. Recheck current grants,
 labels, redaction and erasure, including on historical reads.
 
 ### Where the merger happens
@@ -187,6 +187,29 @@ Use explicit commits for relation changes and reclassification. Preserve histori
 read-only access. Partial documents would require their own update semantics, as illustrated by
 [Padioleau and Ridoux's follow-up on file parts](https://www.usenix.org/legacy/events/usenix05/tech/general/full_papers/short_papers/padioleau/padioleau_html/index.html).
 
+## From the papers to the code
+
+| Idea | From | In TuskDB | Checked by |
+| --- | --- | --- | --- |
+| A path is a query, and `/` means AND in any order | Both | The [path codec](../../crates/tuskdb-files/src/path.rs) turns each component into one step of an `EntryQuery` | `a_path_is_a_query` |
+| A field shows every value in use | SFS | `select: values`, with counts | `a_directory_suggests_and_hides_nothing` |
+| The fields in use can be listed | SFS | `select: fields`: only those that the next step can use | The same |
+| A directory suggests conditions that narrow | LISFS | `narrows` on each value. A value that all members share stays visible, unlike in LISFS | The same |
+| Files that no suggestion covers stay visible | LISFS | `select: children`: groups first, then every member without a group | `covers`, for each kind of directory |
+| The whole answer is always reachable (`.ext`) | LISFS | `select: entries` over the same steps | The same |
+| Attributes come from a program for each file type | SFS | An extractor outside TuskDB inserts them. `extracted:author=Northwind` finds the report | `sources_are_found_by_what_was_extracted` |
+| A path can move on to linked pages | TuskDB | A bare relation is a `follow` step | `a_path_is_a_query` |
+| The tree can be read as it was | TuskDB | `/@c53/` in front of the path | `the_past_has_the_same_tree` |
+| Nothing hidden shows, not even in a count | TuskDB | Access is part of every scan | `hidden_targets_are_not_suggested` |
+
+The tests are in the [browsing story](../../crates/tuskdb-sim/tests/system/browsing.rs), on SQLite, DuckDB
+and PostgreSQL. Open are the file calls themselves (`ls`, `read_file`, `write_file`) with the descriptor files
+of `.fields/`, saving through a path, search folders and the mount.
+
+On 23 December 2026 the first page of 19 listings was timed over 5,000 linked pages, with up to four hops or six
+filters. The slowest took 30 ms on SQLite, 65 ms on DuckDB and about 180 ms on PostgreSQL. All members are
+counted, so expect the time to grow with the selection.
+
 ## Evidence and remaining checks
 
 Run from the repository root with a recent SQLite CLI.
@@ -196,7 +219,7 @@ sqlite3 :memory: < designs/research_notes/namespace.sql
 ```
 
 The experiment extends the Northwind fixture with topics, a domain, an unclassified page and a
-synthetic relation removal at c54. It checks 67 assertions. A small parser compares 23 valid paths with
+synthetic relation removal at c54. It checks 70 assertions, including vector eligibility before upload, after replacement and after an edit. A small parser compares 23 valid paths with
 independently specified requests and rejects seven invalid paths. Cases include a bare property,
 an unbound value after a hop, conflicting conditions and both step limits. At eight filters the
 listing still offers a traversal. At four hops it still offers conditions.

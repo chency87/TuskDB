@@ -1,9 +1,7 @@
-//! Blob storage interface, shared processing stages and backends.
+//! Compiled-in byte backends and reusable stages. Only the root selects a backend.
 
-pub mod traits {}
-pub mod conformance {}
-pub mod stages {}
-#[cfg(feature = "localfs")]
-pub mod localfs {}
-#[cfg(feature = "s3")]
-pub mod s3 {}
+pub mod conformance;
+#[cfg(feature = "object")]
+pub mod object;
+pub mod stages;
+pub mod traits;

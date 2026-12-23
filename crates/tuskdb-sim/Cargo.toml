@@ -7,3 +7,33 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[features]
+# More databases for the system tests. SQLite always runs.
+duckdb = ["tuskdb-store/duckdb"]
+postgres = ["tuskdb-store/postgres"]
+
+[dependencies]
+tuskdb-store = { path = "../tuskdb-store", features = ["sqlite"] }
+tuskdb-blob = { path = "../tuskdb-blob", features = ["local"] }
+tuskdb-common.workspace = true
+tokio = { workspace = true, features = ["time"] }
+uuid.workspace = true
+
+[dev-dependencies]
+# Services under test, composed as a server would.
+tuskdb-core = { path = "../tuskdb-core" }
+tuskdb-files = { path = "../tuskdb-files" }
+tuskdb-contracts.workspace = true
+tuskdb-security.workspace = true
+base64 = "0.22" # File bytes inside JSON.
+dotenvy = "0.15" # Loads the PostgreSQL test URL from .env.
+futures-util.workspace = true
+postgres = "0.19" # Creates a database for each run.
+prost.workspace = true # Decodes stored events.
+secrecy = "0.10" # Presents a new key.
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11" # Addresses of blobs.
+tempfile = "3" # Disposable directories per run.
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

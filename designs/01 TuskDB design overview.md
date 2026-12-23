@@ -64,13 +64,13 @@ Each failure points to one requirement. The rest of the document refers to them 
 2. **R2 Safe concurrent writing.** Many writers change many pages at once; changes land whole or not at all, and collisions are reported.
 3. **R3 Stable identity.** Each entity and concept has one identity that survives renames, alternative names and merges, and a wrong merge can be undone.
 4. **R4 Versioned sources and impact.** Keep old source versions. When a new representation arrives, flag the blocks whose cited passages can no longer be matched exactly.
-5. **R5 History, audit and erasure.** Any past state can be read, every change names its author, and deleting a source finds everything that cites it.
+5. **R5 History, audit and erasure.** Any past state after the operator’s history cut can be read, every change names its author, and deleting a source finds everything that cites it.
 
 ## The design in one page
 
 The design rests on three ideas.
 
-1. **Two stores, each the single truth for its part.** S3 holds bytes: raw files, page text and text extracted from files. Bytes are never changed in place; each distinct byte sequence has a blob named by its content hash. A transactional database, the metadata layer, holds everything else and is the only place a change becomes real. The database is reached through a provider interface, so which database is a choice: SQLite is the default provider, one file per tenant, inside a single TuskDB binary; PostgreSQL is the provider for deployments that need replicas and failover; and any other database, such as DuckDB, can be added as a provider that passes the same conformance suite.
+1. **Two stores, each the single truth for its part.** S3 holds bytes: raw files, page text and text extracted from files. Bytes are never changed in place; each distinct byte sequence has a blob named by its content hash. A transactional database, the metadata layer, holds everything else and is the only place a change becomes real. One metadata implementation runs on three database drivers with the same schema, SQL and conformance suite, so which database is a choice: SQLite is the default, inside a single TuskDB binary; DuckDB is a second embedded driver; and PostgreSQL lets tenants commit in parallel. One database holds every tenant, with the tenant ID leading every key.
 2. **Query and edit the wiki through paths.** A property describes a page. A relation connects it to another page. Combine conditions with `/` to select pages, then follow a relation to read the linked pages. Every path to a page shares its ID and history. Structured clients submit the same steps. Search indexes can be rebuilt and report their own progress.
 3. **Applications maintain the knowledge.** TuskDB detects write conflicts, checks quotes against stored representations and reports changes to recorded dependencies. Applications decide whether a claim still holds and whether to act.
 
@@ -125,7 +125,7 @@ This replays the four-month story on TuskDB, one step at a time, and shows what 
 
 ### Step 1. September 14: the report arrives
 
-A crawler uploads `raw/reports/northwind-battery-2026.pdf`. The bytes go to S3 under their hash; the metadata layer records a source and its first revision in commit c41, by process:capture.
+A crawler uploads `raw/reports/northwind-battery-2026.pdf`. The bytes go to S3 under their hash; the metadata layer records a source and its first revision in commit c41, with the crawler as its author.
 
 ```
 source   src_9f   origin: raw/reports/northwind-battery-2026.pdf   media_type: application/pdf
@@ -316,9 +316,9 @@ An export that needs each page once uses `query` with `select: entries`. A recur
 2. **Knowledge maintenance belongs to the application.** Applications judge whether claims are true, sources are trustworthy or entries describe the same entity. They decide whether and when to review, rewrite, invalidate, reconcile or remove knowledge. They make changes through the same interfaces as any other writer.
 3. **Agents and people are both principals.** An agent acts with the permissions of the person or service it works for, through a narrower credential.
 4. **One home per fact.** Each field has exactly one authoritative home; files, directories and indexes are derived and can be rebuilt.
-5. **Portable by construction.** Storage is reached through four operations (get, put, delete, list), so TuskDB runs on S3, R2, MinIO or GCS.
+5. **Portable by construction.** Storage is reached through five operations (put if absent, get, head, delete, list), so TuskDB runs on S3, R2, MinIO or GCS.
 6. **Mechanism over policy.** TuskDB offers preconditions, events and statuses; writers choose how strict to be.
-7. **Applications and operators set policy.** TuskDB enforces access labels, executes redaction orders and provides consistent backups. Applications choose labels and identify versions to redact. Operators schedule backups and set retention periods.
+7. **Applications and operators set policy.** TuskDB enforces access labels and executes redaction orders. Applications choose labels and identify versions to redact. Operators set retention periods, and back up the database and S3 with the tools made for them.
 
 ## Data model
 
@@ -330,7 +330,7 @@ Everything a writer creates is an entry with a permanent ID, a kind, properties,
 | --- | --- | --- |
 | Entry | Permanent ID, kind, properties, body, optional block map, relations | `ent_nw`, kind Entity, body “Northwind is a battery maker…” |
 | Kind | A named type in an open set | Entity, Concept, Summary, Source |
-| Interface | Shared properties and behaviour several kinds implement | `Source` (origin, revisions), defined by TuskDB; `Named` (title, aliases), an example a tenant might register |
+| Interface | Shared properties and behaviour several kinds implement | `Source` (origin, revisions), defined by TuskDB; the only one so far; a tenant cannot register others |
 | Schema mode | Per kind: `off`, `warn` or `enforce` | Entity at `warn`: missing `title` is reported, not rejected |
 | Block | A writer-assigned ID and a range of bytes within one version of the body | `b7` covers bytes `[0, 42)` of the roadmap summary |
 
@@ -360,7 +360,7 @@ A relation type has a forward name, an optional inverse display name and a stren
 | Strength | Meaning on delete of the target | Use |
 | --- | --- | --- |
 | Strong | Delete is refused while the relation exists | `about` |
-| Weak | Relation becomes dangling and is reported | Loose `see also` links |
+| Weak | Delete lands. The relation stays in history and no longer appears, because one of its ends is not live | Loose `see also` links |
 
 Citations have separate derivation edges from blocks to source anchors. Their state depends on the [cited block](#addressing-text-within-an-entry).
 
@@ -369,8 +369,8 @@ Link syntax in a body, such as `[[northwind-energy]]`, is never interpreted by T
 ### Identity
 
 - **Permanent IDs.** An entry’s ID never changes; slugs and titles can.
-- **Aliases.** “Northwind” resolves to `ent_nw`. Aliases are unique in the tenant’s shared slug and alias namespace, checked under the tenant head lock and backed by unique indexes.
-- **Merge as redirect.** Merging ent\_nb into ent\_nw records a redirect for ent\_nb’s ID and moves its relations, aliases and slug to ent\_nw in the same commit, so every name and every relation filter on that name finds the surviving entry. A moved relation that would repeat one the surviving entry already has, or join it to itself, is closed instead. Merges are undone by reverting the commit. Two concurrent merges of the same entry conflict: the second is rolled back.
+- **Aliases.** “Northwind” resolves to `ent_nw`. Aliases are unique in the tenant’s shared slug and alias namespace, checked under the tenant head lock and backed by a table of live names keyed by tenant and name.
+- **Merge as redirect.** Merging ent\_nb into ent\_nw records a redirect for ent\_nb’s ID and moves its relations, aliases and slug to ent\_nw in the same commit, so every name and every relation filter on that name finds the surviving entry. A moved relation that would repeat one the surviving entry already has, or join it to itself, is closed instead. Merges are undone by reverting the commit, or by `unmerge`, which moves back only the rows the merge moved that are still as it left them and lists the rest for the writer. Two concurrent merges of the same entry conflict: the second is rolled back.
 - **Split (later).** Splitting an entry returns the list of referrers; reassigning them is the writer’s decision.
 - **Soft identity is the tenant’s.** To record that two entries describe the same thing without merging them, a tenant registers a relation type such as `same_as`; TuskDB stores it like any other relation and gives it no meaning of its own.
 - **Redirect history** is part of the API, so a client can tell that a slug it holds was merged or renamed.
@@ -385,9 +385,9 @@ Every cited block can be traced to a checked span in one revision of a raw file,
 | Source revision | Source + revision number, pointing to a blob hash | Capture only | r1 = `sha256:a1b2…`, r2 = `sha256:c3d4…` |
 | Representation | (blob hash, producer@version, config hash) | The upper layer, through `put-representation` | `pdf-text@3` text of r2, with a layout map to pages and boxes |
 | Anchor | Anchor ID, pointing to one source revision | `cite` (checked by TuskDB) | A7: page 4 of r2, quote “target 500 Wh/kg cells by 2029” |
-| Derivation edge | Entry + block → anchor, with a hash of the block’s text and a state (current, stale, dropped) | `cite` only | `northwind-battery-roadmap b7` → A7 |
+| Derivation edge | Entry + block → anchor, with a hash of the block’s text and a state (current, stale, dropped) | Created by `cite`; TuskDB updates its state when the block’s text changes | `northwind-battery-roadmap b7` → A7 |
 
-New bytes from the same origin create a new revision of the same source; earlier revisions are never overwritten. Identical bytes from different origins share one blob, and whether they are the same source is a writer’s decision (a merge, or a tenant relation such as `same_as`).
+New bytes from the same origin create a new revision of the same source; earlier revisions are never overwritten. Identical bytes from different origins share one blob, and whether they are the same source is a writer’s decision, recorded with a tenant relation such as `same_as`. Sources are never merged or deleted, only erased.
 
 ### Anchors
 
@@ -396,14 +396,14 @@ An anchor follows the W3C Web Annotation model and stores several selectors, tri
 ```json
 { "anchor": "A7", "source": "src_9f", "representation_id": "rep_48", "revision": "src_9f/r2",
   "selectors": [
-    { "type": "FragmentSelector", "value": "page=4&bbox=72,410,520,436" },
+    { "type": "FragmentSelector", "value": "page=4" },
     { "type": "TextPositionSelector", "representation_id": "rep_48", "start": 10412, "end": 10442 },
     { "type": "TextQuoteSelector", "exact": "target 500 Wh/kg cells by 2029",
       "prefix": "solid-state roadmap, we ", "suffix": ". Pilot lines in" } ],
   "status": "exact" }
 ```
 
-Re-anchoring runs when a later revision and its representation are available. Creating an anchor on an older revision also triggers comparisons with later representations already present. It records `exact`, `fuzzy` or `orphaned` for that anchor, revision, representation and matcher version. For a fuzzy result it saves up to five candidate passages with their scores. A revision that reuses an existing representation also triggers the comparison. The citation stays on the original revision. A writer may leave it there, cite a new passage or remove the citation.
+Re-anchoring runs when a later revision and its representation are available. Creating an anchor on an older revision also triggers comparisons with later representations already present. It records `exact`, `fuzzy` or `orphaned` for that anchor, revision, representation and matcher version. For a fuzzy result it saves up to five candidate passages with their scores, each at or above the floor its matcher version declares. A revision that reuses an existing representation also triggers the comparison. The citation stays on the original revision. A writer may leave it there, cite a new passage or remove the citation.
 
 Quotes are compared in normalized form, so differences that text extraction introduces do not break a citation: a ligature matches its letters, a run of white space matches one space, and a word hyphenated at a line end matches the whole word. The anchor still stores the source’s own text, and the normalization rules are part of the matcher version. The full list of rules is in the components document, section 3.
 
@@ -417,7 +417,7 @@ cite(entry: northwind-battery-roadmap, block: b7,
 → found on page 4 of pdf-text@3 → anchor A7 (exact) + derivation edge
 
 cite(…, quote: "target 450 Wh/kg cells by 2028")
-→ not found in r2 → rejected, hint: "found in r1, page 4"
+→ not found in r2 → rejected, hint: "update 2", the one with the quote
 ```
 
 `cite` is a convenience over two steps, as the system architecture describes: `lookup_quote` on the query service finds the quote and returns a proposal (source, revision, representation ID and selectors), and the commit re-checks that proposal before it writes the anchor. If more than one passage or representation matches, the writer must choose a proposal. The engine never chooses between matches.
@@ -511,7 +511,7 @@ All writes are commits: one database transaction that checks the writer’s prec
 
 ### Sessions
 
-`open_session()` returns a session that pins a base commit. Like a database transaction under snapshot isolation, the session reads the knowledge base as of its base plus its own commits; a commit that changes a row another session wrote after the base is rolled back, and the client refreshes the session to move its base forward. Body blobs are uploaded to S3 during the session; they become visible only when a commit references them.
+`open_session()` returns a session that pins a base commit. Like a database transaction under snapshot isolation, the session reads the knowledge base as of its base plus its own commits; a commit that changes a row written after the base by a commit the writer had not read is rolled back, and the client refreshes the session to move its base forward. Body blobs are uploaded to S3 during the session; they become visible only when a commit references them.
 
 ### Commit
 
@@ -527,17 +527,17 @@ commit(session, preconditions[], updates[], message, idempotency_key)
 | entry-at | An entry still has the version the writer read | c50 requires northwind-battery-roadmap as of c43 |
 | absent | No live entry, slug or alias has the name yet | Creating solid-state-battery, or claiming “Northwind”, once |
 
-Updates: put (body and optional block map), set-properties, set-label, move, delete, add-relation, remove-relation, add-alias, remove-alias, merge, cite, uncite, put-representation, put-embeddings, revert. Later: put-block, remove-block and split. A schema version needs no precondition, because every commit is checked against the catalog version it records, and adding a relation that already exists is refused by the update itself.
+Updates: put (body and optional block map), set-properties, set-label, move, delete, add-relation, remove-relation, add-alias, remove-alias, merge, cite, uncite, put-representation, put-embeddings, revert, unmerge. Later: put-block, remove-block and split. A schema version needs no precondition, because every commit is checked against the catalog version it records, and adding a relation that already exists is refused by the update itself.
 
 ### Conflicts and isolation
 
 - Conflicts are reported immediately, never merged silently. A 409 names the entry, the session’s base and the commit that changed it. The writer still holds its own draft, refreshes its session and commits again. Keeping the refused updates on the server as a **rejected submission**, as Plan 9’s wikifs kept refused edits beside a page’s history, is a later item: a draft is the writer’s to keep.
-- By default the commit engine rolls a commit back when another session wrote, after the session’s base, a row the commit changes: an entry, a block’s text or citations, a relation or a name. The first committer wins and no update is lost; the session’s own earlier commits never count as conflicts, and adding a relation does not change either entry, so writers linking to one hub entry never collide. Two writers that put the same page do collide; put-block, a later item, would let writers of different blocks avoid that. Writers can guard entries they only read with `entry-at` checks. These protect entry versions only. Concurrent changes to separate relations can still produce write skew.
+- By default the commit engine rolls a commit back when another session wrote, after the session’s base, a row the commit changes: an entry, a block’s text or citations, a relation or a name. The first committer wins and no update is lost; the session’s own earlier commits count only when they are not in the snapshot the writer read, so two agents sharing a session still see each other’s conflicts, and adding a relation does not change either entry, so writers linking to one hub entry never collide. Two writers that put the same page do collide; put-block, a later item, would let writers of different blocks avoid that. Writers can guard entries they only read with `entry-at` checks. These protect entry versions only. Concurrent changes to separate relations can still produce write skew.
 - Retries with the same idempotency key return the original result, so a timed-out agent can safely retry.
 
 ### Visibility
 
-A commit is durable once it commits; each read path shows it once its replica or projection has applied it, and the client library sends the latest commit it has seen with every read, so a client’s reads never go back in time. Every read accepts `min_commit`, so a writer can read its own writes from any access protocol, waiting for slower projections if needed. There are no branches: workstreams share the tenant’s one history, isolated by sessions and given their own selections by entry queries. Review before a change lands is the upper layer’s workflow: it keeps the proposed updates, shows them to a reviewer, and commits them with `entry-at` checks on the versions the reviewer saw; if anything changed meanwhile, the commit is rolled back.
+A commit is durable once it commits; reads of the metadata show it at once, and search shows it once its index has applied it, and the client library sends the latest commit it has seen with every read, so a client’s reads never go back in time. Every read accepts `min_commit`, so a writer can read its own writes from any access protocol, waiting for slower projections if needed. There are no branches: workstreams share the tenant’s one history, isolated by sessions and given their own selections by entry queries. Review before a change lands is the upper layer’s workflow: it keeps the proposed updates, shows them to a reviewer, and commits them with `entry-at` checks on the versions the reviewer saw; if anything changed meanwhile, the commit is rolled back.
 
 ## Read and query operations
 
@@ -570,13 +570,13 @@ When writes are available, replacement requires an ETag covering the ID, version
 
 ### MCP tools
 
-`open_session`, `refresh_session`, `close_session`, `put_blob`, `search`, `read`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured entry query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
+`describe`, `open_session`, `refresh_session`, `close_session`, `put_blob`, `resolve`, `search`, `read`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured entry query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
 
 ### Search as infrastructure
 
 - TuskDB computes no embedding. The upper layer computes vectors with its own model and inserts them with `put-embeddings`, each for a block, a whole entry or a span of a representation, in an embedding space the tenant registered: a name, a dimension and a distance.
 - TuskDB stores the vectors and computes similarity, as a vector database does: `search` takes a query vector and a space and returns the nearest targets. A text query is answered by the text index. TuskDB cannot turn text into a vector, so a caller that wants both sends both, and the two rankings are fused.
-- A vector is bound to the text it was computed from. When a block’s normalized text changes, its old vector is no longer served. `/entries/system:missing_embedding=<space>/` lists entries missing a current vector in that space for any mapped block, or for the whole body when there are no mapped blocks. Entries without bodies and spans of representations are outside this selection. A new model uses a new space.
+- A vector is bound to the text it was computed from. A replacement becomes visible at its commit. Historical reads and projection replay use the latest matching vector visible at their snapshot. When a block’s normalized text changes, its old vector is no longer served. `/entries/system:missing_embedding=<space>/` lists entries missing a current vector in that space for any mapped block, or for the whole body when there are no mapped blocks. Entries without bodies and spans of representations are outside this selection. A new model uses a new space.
 - Permission filtering happens inside the vector search, never after the top-k cut.
 - Results report the commit they reflect.
 
@@ -642,7 +642,7 @@ Use `..` to retrace the path. Following `develops` in reverse can bring in other
 
 ```json
 {
-  "at": "c53",
+  "at": {"seq": "53"},
   "steps": [
     {"filter": {"namespace": "property", "name": "domain", "value": "energy"}},
     {"filter": {"namespace": "outgoing", "name": "in_topic", "value": "batteries"}},
@@ -671,8 +671,8 @@ In S3, bytes are stored once under their hash and never moved. Every name a pers
 
 | What a reader sees | Where it really is |
 | --- | --- |
-| `/entries/northwind-energy.md` | Entry `ent_nw` (metadata rows) + body blob `blobs/sha256/3f/a9…` |
-| `/raw/reports/northwind-battery-2026.pdf` | Source `src_9f`, current revision r2 → blob `blobs/sha256/c3/d4…` |
+| `/entries/northwind-energy.md` | Entry `ent_nw` (metadata rows) + body blob `t/acme/b/3f/a9/…` |
+| `/raw/reports/northwind-battery-2026.pdf` | Source `src_9f`, current revision r2 → blob `t/acme/b/c3/d4/…` |
 | `/entries/works_with=northwind-energy/` | A selection computed from relations |
 
 So reorganizing never touches S3. Renaming Northwind Energy to Northwind Energy Inc. is one transaction: the slug changes, the old slug becomes an alias, and every link still resolves. In a plain folder on S3 the same rename would copy and delete each S3 object (S3 has no rename) and break every page that linked to the old path.
@@ -695,7 +695,7 @@ $ ls /@c43/entries/system:cited_source_id=src_9f/        # what cited the report
 northwind-battery-roadmap.md
 ```
 
-The listing cursor pins the snapshot, including the session’s own writes. A later file open checks membership again. To keep several operations on c43, use the same historical prefix throughout. Current permissions and redactions still apply. If visibility changes during paging, restart the listing.
+The listing cursor pins the snapshot, including the session’s own writes. A later file open checks membership again. To keep several operations on c43, use the same historical prefix throughout. Current permissions and redactions still apply. What the caller may no longer read is missing from the next page.
 
 One entry’s past is browsable the same way. `/history/northwind-energy/` lists one file per commit that changed that entry (`c44.md`, `c45.md`, …), each the entry as it stood after that commit. Plan 9’s wikifs served a wiki’s page history as directories in the same spirit; here the listing is computed from versioned rows, so it needs no copy of old pages and stays consistent with `/@<commit>/`.
 
@@ -730,7 +730,7 @@ $                             # on close, one commit: put + cite(b8, src_9f, r2,
 
 The translation lives in the file protocol, not in the core: the commit engine still never reads meaning out of a body, and a citation asked for in a file passes the same quote check as one sent through MCP. Files can add checked citations but never remove them, for the same reason a file write can never delete a relation.
 
-**The file system does not need a mount.** Many agent sandboxes cannot mount a file system, so the file tree is first a set of paths with a codec, and a mount is one way to reach it. MCP and HTTP serve the same tree through `ls`, `read_file` and `write_file`: the same paths, the same rendered files, and a `write_file` replacement carries the original `read_file` binding through the same codec, footnote citations included. The FUSE mount (NFS on macOS) is built on those calls and adds nothing they lack.
+**The file system does not need a mount.** Many agent sandboxes cannot mount a file system, so the file tree is first a set of paths with a codec, and a mount is one way to reach it. MCP and HTTP serve the same tree through `ls`, `read_file` and `write_file`: the same paths, the same rendered files, and a `write_file` replacement carries the original `read_file` binding through the same codec, footnote citations included. The FUSE mount (NFS on macOS) runs the same codec on the client over the core API, and its files behave as those calls do.
 
 ### What we do not take, and what we add
 
@@ -755,10 +755,12 @@ Grants apply to a tenant, to one kind of entry or to one access label, and every
 | Record | What it is | Example |
 | --- | --- | --- |
 | Principal | A person or a service | Bob; `ingest-agent` |
-| Credential | A key or token scoped down from a principal’s rights | `ingest-agent` may write Summary and Source entries, read everything |
+| Credential | A key or token that narrows a principal’s rights: for each permission, the kinds it covers | One credential of `ingest-agent` lists `write` on Summary and Source, and `read` on every kind |
 | Session | One unit of work under one credential | Session `s-17` of `ingest-agent` |
 
-An agent acting for Bob uses a credential scoped from Bob’s rights, so it can never read or write more than Bob.
+An agent acting for Bob uses a credential of Bob’s that lists only what the agent needs. A permission the credential does not list is refused, and one it lists still reaches no further than Bob’s own grants, so the agent can never read or write more than Bob.
+
+The permissions are `read`, `write`, `represent` (insert representations), `embed` (insert embeddings) and `admin`. None implies another, so an extractor that holds `read` and `represent` cannot edit a page.
 
 ### Access labels
 
@@ -767,7 +769,7 @@ Every entry, sources included, carries one access label from a small set the ten
 - A source gets its label at capture, from the capture call, or the label `default`. An entry gets its label from `put` and changes it with `set-label`.
 - A citation is derived data and follows the both-ends rule: a reader who cannot read the source sees neither the quote nor the source of that citation.
 - Which labels may quote which is the upper layer’s rule to apply: it sees the label of the page and of the source when it cites. TuskDB keeps the two apart for readers, and `/entries/system:cited_source_id=<source>/system:access_label=<label>/` lists the pages with one label that cite a source.
-- A read at a past commit, or under `/history/`, is authorized against the entry’s current label, whatever label that version had. So relabelling applies to the whole history of a page: a stricter label closes it and a looser one opens it. Which label a page should carry, and what a relabelling exposes, is the upper layer’s decision; redaction removes old versions that must not follow.
+- A read at a past commit, or under `/history/`, is authorized against the entry’s current kind and label, whatever that version had. So a new label or kind applies to the whole history of a page: a stricter one closes it and a looser one opens it. Which label a page should carry, and what a relabelling exposes, is the upper layer’s decision; redaction removes old versions that must not follow.
 
 ### The derived-data rule in the example
 
@@ -783,7 +785,7 @@ A future query cache must distinguish tenant, normalized steps, remaining action
 
 ## Operations
 
-Applications insert representations and request erasure. Operators initiate backups. TuskDB runs garbage collection by fixed rules. All four operations rely on immutable content in S3 and the references recorded in the metadata layer.
+Applications insert representations and request erasure. TuskDB runs garbage collection by fixed rules. All of this relies on immutable content in S3 and the references recorded in the metadata layer.
 
 ### Representations
 
@@ -796,17 +798,13 @@ put-representation(src_9f/r1, producer: pdf-text, producer_version: "3", config_
 
 A representation is keyed by (blob hash, producer, producer version, config hash). `pdf-text@3` is shorthand for two fields. The producer name and version are labels the extractor gives itself, and the config hash covers whatever shaped the output, such as the model, prompt and parameters of an LLM-based extractor. A key names one output for good: inserting the same key with the same content does nothing, and with different content it is refused, so a representation that a citation points to never changes. Which files to extract, with which tools, and when to extract them again with better ones, is the upper layer’s to decide. A new representation of a later revision triggers re-anchoring. All revisions sharing an input blob can use its representations, subject to the named source’s current permissions and erasure state.
 
-### Backup and restore
-
-A restore point is a metadata-layer snapshot plus every blob it references. Blobs are immutable, so S3 needs no snapshot; it needs a guarantee that referenced blobs are not deleted: a blob is deleted only after it was retired and the backup retention delay has passed. The `backup` operation writes a consistent copy of the metadata; TuskDB has no backup schedule. The backup retention delay is a deployment setting, and the operator must keep it, and its backups, no longer than the erasure deadline it has to meet. The operator reapplies outstanding erasure and redaction orders before opening the restored copy. When a restore takes history back, feed consumers learn of it because the commit they last read is no longer there.
-
 ### Garbage collection
 
-A pending blob is deleted once the session that uploaded it has expired, so uploads that never commit are cleaned up. A committed blob is deleted only after it is retired, by erasure or redaction, and the backup retention delay has passed.
+A pending blob becomes eligible for collection once every upload hold has expired, so uploads that never commit are cleaned up. A committed blob is deleted only after it is retired, by erasure or redaction.
 
 ### Erasure
 
-Erasing a source closes access through that source at every commit. TuskDB redacts the anchors, preserves the citation history and emits `source.erased` with the entries and blocks that cited it. Another authorized source with identical bytes retains its own access. Only the last holder’s erasure removes the shared representations and their vectors. Collection deletes retired blobs after the backup retention delay. With per-blob keys enabled, the key manager destroys keys for unshared inputs after the erasure commit. Before serving a restored backup, the operator must replay later erasure and redaction orders as described in [the data design](04%20TuskDB%20data%20design%20IEEE%201016.md#92-erasure).
+Erasing a source closes access through that source at every commit. TuskDB redacts the anchors, preserves the citation history and emits `source.erased` with the entries and blocks that cited it. Another authorized source with identical bytes retains its own access. Only the last holder’s erasure removes the shared representations and their vectors. Collection then deletes the retired blobs. With per-blob keys enabled, the key manager destroys keys for unshared inputs after the erasure commit. [The data design](04%20TuskDB%20data%20design%20IEEE%201016.md#92-erasure) has the steps.
 
 Erasing a source does not by itself remove the pages written from it: their text is the writer’s, and old versions stay readable at past commits. A **redaction** removes that text. It is an admin operation, recorded as a commit by process:erasure, that names entry versions; for each, the body is retired and the properties and block map are emptied, while the entry’s identity, relations and citations stay, so history keeps its shape and a read of that version says it was redacted. Which versions to redact is not TuskDB’s decision, because what counts as derived from a source is a judgment. `source.erased` names every entry and block that cited the source; a writer commits new text for the live pages; whoever carries out the erasure then orders the redaction of the earlier versions that must go, including any that used the source without citing it, which TuskDB cannot find. A redaction removes whole versions, the live one included if the order names it: TuskDB does not write body text, so it does not blank single paragraphs, and a redacted live page reads as redacted until a writer commits a new body.
 
@@ -819,14 +817,14 @@ Each decision below trades simplicity for one of the requirements R1–R5. The t
 | Where truth lives | Metadata layer for fields, identity, citations and history; S3 for bytes | Markdown files on S3 as the truth (via a mount); a graph database as the truth | Files cannot give multi-page transactions or identity (R2, R3); a graph database does not store raw files or move between clouds easily |
 | How a block is addressed | A writer-supplied ID and UTF-8 range on the entry version | Recognize Markdown markers in the commit engine | A structured editor and a file client can address the same text without sharing an editor format |
 | How bytes are stored | Immutable, named by content hash | Files edited in place under readable paths | Old versions must survive (R4, R5); S3 has no rename, so readable paths would make every reorganization a mass copy |
-| Which database | A provider interface with a conformance suite. SQLite is the default provider, one file per tenant, in a single binary; PostgreSQL is the provider for the distributed deployment; any other database, such as DuckDB, can be added as a provider | One fixed database; an interface with no conformance suite | A tenant’s commits already run one at a time, which is SQLite’s single writer, so the default needs no database server. PostgreSQL adds replicas and failover. The store’s guarantees are strong, so a database becomes a provider by passing the suite, not by being on a list |
+| Which database | One metadata implementation with a conformance suite, on SQLite, DuckDB and PostgreSQL drivers. SQLite is the default, in a single binary; one database holds every tenant | One fixed database; a separate provider per database; a database per tenant; an interface with no conformance suite | The default needs no database server: SQLite’s single writer serializes all tenants’ commits, which the expected commit rate allows. PostgreSQL takes an advisory lock per tenant, so tenants commit in parallel. One implementation keeps one code path, and a database becomes a driver by passing the suite, not by being on a list |
 | Who extracts content from raw files | The upper layer. TuskDB stores raw bytes and the representations an extractor inserts, and never opens a raw file | Processors, a job queue and a processor registry inside TuskDB | Choosing and running extractors is management of content, not storage of it. Without them TuskDB holds no untrusted parser, and any tool in any language can supply the text |
 | Who computes embeddings | The upper layer computes and inserts them; TuskDB stores them and computes similarity, as a vector database does | An embedding model inside TuskDB | Choosing and running a model is management of content. Storing vectors and finding the nearest ones is storage and query, and doing it here lets permission filters run inside the search |
 | How provider features are used | S3 Vectors, S3 Metadata and similar only as projections | Building on them as the source of truth | Portability to R2, MinIO and GCS; projections can be rebuilt elsewhere |
 | Concurrency | Optimistic commits: lost updates prevented by default, checks on what was only read chosen by the writer | Locks; making every writer work serially, with `head-at` on every commit | Locks do not work across machines on S3; serial sessions would stall hundreds of agents, while commits themselves are short and apply one at a time per tenant; preconditions let each writer choose how strict to be (R2) |
 | Citations | Created only by `cite`, which checks the quote | Free-text citations in frontmatter | An unchecked citation can point to text that does not exist (R1) |
 | Frontmatter on write | Read-only by default, patch on request | Read-write, where a missing key deletes | Agents rewriting a page would silently delete relations and citations |
-| Merges | A redirect for the merged ID, with its relations, aliases and slug moved in the same commit; undone by revert | Rewriting the links inside page bodies | A wrong merge must be reversible (R3) |
+| Merges | A redirect for the merged ID, with its relations, aliases and slug moved in the same commit; undone by revert or unmerge | Rewriting the links inside page bodies | A wrong merge must be reversible (R3) |
 | Judging meaning | Left to writers; TuskDB emits events and statuses | An LLM inside TuskDB decides contradictions and merges | Keeps TuskDB predictable and auditable; any pipeline can be the judge |
 | Querying | One entry namespace with filters and traversal | Separate browse and query trees | Clients can refine any selection and save the member they opened. Graph reads retain edges and search ranks matches |
 
@@ -834,7 +832,7 @@ Each decision below trades simplicity for one of the requirements R1–R5. The t
 
 ## Related work and positioning
 
-Each capability exists somewhere already; no single system found combines span-level provenance, safe concurrent writers, first-class identity, full history and open access protocols on object storage. That sentence, and not “state of the art”, is the claim this design can defend today: nothing is built yet, no public benchmark measures these properties, and several systems lead on single capabilities. The comparison with existing systems, as of December 2026, is in [reports/TuskDB state of the art comparison.md](reports/TuskDB%20state%20of%20the%20art%20comparison.md). Graph-RAG systems and semantic search layers fit on top of or beside TuskDB rather than replacing it.
+Each capability exists somewhere already; no single system found combines span-level provenance, safe concurrent writers, first-class identity, full history and open access protocols on object storage. That sentence, and not “state of the art”, is the claim this design can defend today: the database cannot yet serve requests, no public benchmark measures these properties, and several systems lead on single capabilities. The comparison with existing systems, as of December 2026, is in [reports/TuskDB state of the art comparison.md](reports/TuskDB%20state%20of%20the%20art%20comparison.md). Graph-RAG systems and semantic search layers fit on top of or beside TuskDB rather than replacing it.
 
 | Work | What it does | What we take | What it lacks for our goals |
 | --- | --- | --- | --- |
@@ -921,8 +919,7 @@ Each concern below is assigned to one side of the boundary with the upper layer.
 | The work of a refused commit | The writer’s draft | Say exactly what conflicted | Keep the draft and try again |
 | Search answers are good | Judgment | Keep the text index current; store inserted vectors and compute similarity; filter both by permission | Computing embeddings, choosing the model, reranking and answer quality |
 | A save through a mount overwrites a change the writer never saw | Mechanical | `entry-at` on the version the file was read at | Nothing |
-| A page is relabelled | Management: who may see what | Apply the current label to every read of the page, at any commit | Choose the label; redact old versions first if a looser label must not open them |
-| A restored backup must still open its sources | Mechanical | No key that a backup lacks, unless the deployment turned per-blob keys on | Nothing |
+| A page is relabelled | Management: who may see what | Apply the current kind and label to every read of the page, at any commit | Choose the label; redact old versions first if a looser label must not open them |
 
 ### Interface and management
 
@@ -933,13 +930,14 @@ TuskDB’s side of every area is an interface and a record. The decisions about 
 | Citations | `cite` and `uncite`; the states current, stale and dropped; anchor statuses with their candidates; the queries and events that list them | Whether a quote supports a claim; when to cite again, uncite or restore a block |
 | Organization | Group visible entries, refine selections, follow relations, check membership and save by ID | Choose layout fields, decide what belongs under each topic and maintain classifications |
 | Conflicts | Detection, and an exact report of what conflicted | Retrying, merging text, keeping drafts |
-| Identity | Aliases, merge and revert | Deciding that two entries are the same; reviewing merges |
+| Identity | Aliases, merge, revert and unmerge | Deciding that two entries are the same; reviewing merges |
 | Sources | `capture`, revisions that are never overwritten, re-anchoring | What to capture, and when to capture it again |
 | Extraction | Raw bytes on read; `put-representation`, which stores the text, layout and properties an extractor produced | Running extractors: which files, with which tools, and when to do it again |
 | Embeddings | Embedding spaces, `put-embeddings`, similarity search over the stored vectors, the list of entries missing current vectors for their text targets | Choosing the model, computing the vectors, and computing them again when the text or the model changes |
 | Access | Labels, grants, and their enforcement on every read | Which label a page or a source carries, who gets which grant, and what a relabelling opens or closes |
 | Erasure | `erase source`, the list of what cited it, redaction of the versions an order names | What to erase and redact, and when; rewriting the pages |
-| Backup | A `backup` operation that writes a consistent copy; detection of a restore | When backups run, where they are kept and for how long |
+| History | `truncate_history`, which removes history before a cut and keeps current rows, commit identities and sources | When to truncate and how far |
+| Backup | Nothing. Commit IDs show when a restored database went back in history | Backing up and restoring the database and the object store, with the tools made for them |
 | Load | One rate limit per tenant, and refusal with a retry-after hint when the service is full | Quotas, priorities between workloads, capacity |
 | Review | `entry-at`, so a change lands only on the versions a reviewer saw | Holding proposed changes and approving them |
 
@@ -947,18 +945,18 @@ TuskDB’s side of every area is an interface and a record. The decisions about 
 
 | Area | In version 1 | Later, and what brings it in |
 | --- | --- | --- |
-| Deployment | A single binary; SQLite, one file per tenant; blobs on the local file system or S3 | The PostgreSQL provider and the units deployed apart, when a deployment needs failover or read replicas; other providers, such as DuckDB, when someone needs them |
-| Writing | Commits, sessions, conflict detection, idempotency; put with an optional block map, set-properties, set-label, move, delete, relations, aliases, merge, cite, uncite, put-representation, put-embeddings, revert; `entry-at` and `absent` | put-block and remove-block, if the measured conflict rate on shared pages is high; rejected submissions; `head-at`; split |
+| Deployment | A single binary; one metadata database for all tenants on SQLite (the default), DuckDB or PostgreSQL; blobs on the local file system or S3 | [Several servers](09%20TuskDB%20later%20several%20servers.md), when a deployment needs failover or read scaling |
+| Writing | Commits, sessions, conflict detection, idempotency; put with an optional block map, set-properties, set-label, move, delete, relations, aliases, merge, cite, uncite, put-representation, put-embeddings, revert, unmerge; `entry-at` and `absent` | put-block and remove-block, if the measured conflict rate on shared pages is high; rejected submissions; `head-at`; split |
 | Citations | `cite` by quote or proposal, normalization, stale and dropped citations, re-anchoring with saved candidates, `upstream_changed` | Several matcher versions side by side; citing a block of another entry, so impact follows page-to-page derivation, if upper layers write pages from pages |
 | Sources | Capture with snapshots; `put-representation` for content the upper layer extracted | Reference-only capture |
 | Reading | read, resolve, entry queries with fields, counts, grouping, up to eight filters and four hops, history, provenance, the change feed, text search, registered embedding spaces and similarity search over inserted embeddings, graph reads to depth 4 as recursive queries | A graph engine, a query cache |
 | File system | The file tree over MCP and HTTP (`ls`, `read_file`, `write_file`) and as a mount; a session per mount, configurable layouts and editing through member paths, footnote citations, search folders, `/@<commit>/`, `/history/` | Pinned mounts; one commit over several files; the S3 gateway, read-only first |
-| Operations | The `backup` operation and restore; garbage collection; one rate limit per tenant | Nothing planned |
-| Protocols | HTTP/JSON generated from the contracts, MCP, the file mount | gRPC between units, the SQL endpoint, the Kafka copy of the feed |
-| Access | Principals, scoped credentials, grants on tenants, kinds and labels, the current label applied to every read | Grants on single entries |
-| Erasure | Retire at once and delete after the backup retention delay; redaction of named versions | Per-blob keys and the key table, when erased bytes must be unreadable at once in backups |
+| Operations | Garbage collection; history truncation; one rate limit per tenant | Nothing planned |
+| Protocols | HTTP/JSON generated from the contracts, MCP, the file mount | The SQL endpoint; gRPC between servers and the Kafka copy of the feed ([Several servers](09%20TuskDB%20later%20several%20servers.md)) |
+| Access | Operator accounts that manage tenants without reading them; principals, scoped credentials, grants on tenants, kinds and labels, the current kind and label applied to every read | Grants on single entries |
+| Erasure | Retire at once, then delete; redaction of named versions | Per-blob keys and the key table, when erased bytes must be unreadable at once in backups |
 | Storage | Entry bodies stored as blobs, like every other content | Small bodies kept inline in the metadata database, if reading bodies from object storage measures slow |
-| Verification | The invariant checkers, property tests, the eight workflow scenarios, a seeded simulation of the commit path | TLA+ models and Jepsen runs, with the distributed deployment, where they have something to find |
+| Verification | The invariant checkers, property tests, the eight workflow scenarios, a seeded simulation of the commit path | TLA+ models and Jepsen runs, with [Several servers](09%20TuskDB%20later%20several%20servers.md), where they have something to find |
 
 Version 1 keeps the traits, the contracts and the data model of the full design, so each later item is an addition and none is a rewrite.
 
@@ -968,12 +966,12 @@ The most serious risks are silent ones: identity mistakes that later commits bui
 
 | Drawback | Caused by | Mitigation | What remains |
 | --- | --- | --- | --- |
-| Identity mistakes are costly to undo | First-class identity; merges are redirects | Merges reviewed by the upper layer before they are committed; revert, with the list of later commits that touched the surviving entry | Unmerging after later commits needs writer judgment |
+| Identity mistakes are costly to undo | First-class identity; merges are redirects | Merges reviewed by the upper layer before they are committed; revert, with the list of later commits that touched the surviving entry | Rows unmerge cannot move back cleanly need writer judgment |
 | Permissions leak through derived data | Relations, counts and vectors span entries | Both-ends rule; per-principal counts; filtering inside search | Weaker caching; every surface must apply the rule |
-| The metadata layer is the bottleneck and the real dependency | It is the commit point | Smaller commits; system commits batched; read replicas for queries; group commit later, only if measurements call for it | Without it, S3 holds only unnamed blobs |
+| The metadata layer is the bottleneck and the real dependency | It is the commit point | Smaller commits; system commits batched; group commit later, only if measurements call for it | Without it, S3 holds only unnamed blobs |
 | Read paths disagree right after a commit | Asynchronous projections | `min_commit`; results report their commit | Waiting costs latency |
 | Lineage and anchors are approximate | TuskDB sees text, not meaning | Declared edges through `cite`; anchor statuses with saved candidates | Uses of a source that no one cites are invisible; a fuzzy status only lists candidates, and choosing among them is the writer’s work |
-| Backup and erasure span two stores | Immutable, content-addressed blobs | GC tied to backup retention; erased blobs are retired at once and deleted after the backup retention delay; per-blob keys are optional | By default erased bytes stay in backups until the retention delay passes; with keys turned on, a key table that must be durable yet keep no old copies |
+| Erasure spans two stores | Immutable, content-addressed blobs | Erased blobs are retired in the commit, so no read returns them, and deleted afterwards by collection | The bytes exist for a short time after the erasure, and for longer in copies the operator keeps |
 | Many concepts | Breadth of capability | Layered API; defaults (no preconditions, schema off) | Concepts surface on conflicts and fuzzy anchors |
 | Small blobs on S3 | Bodies and representations as separate blobs | Immutable blobs are cached; keeping small bodies inline in the metadata database is a later item, if reading bodies from object storage measures slow | A small representation still costs one storage request |
 

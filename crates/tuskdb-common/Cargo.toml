@@ -9,4 +9,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
+serde = { workspace = true, features = ["derive"] }
+thiserror.workspace = true
+futures-util.workspace = true
+serde_json.workspace = true
+sha2 = "0.11" # Block and quote hashes.
+unicode-normalization = "0.1" # Compatibility forms of extracted text.
+# Kind schemas. Default features would fetch remote references.
+jsonschema = { version = "0.67", default-features = false }

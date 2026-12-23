@@ -1,0 +1,190 @@
+syntax = "proto3";
+
+package tuskdb.v1;
+
+import "google/api/annotations.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
+import "tuskdb/v1/feed.proto";
+import "tuskdb/v1/query.proto";
+import "tuskdb/v1/types.proto";
+
+// ManageTenant and TruncateHistory are the operator's and name their tenant. For every
+// other operation the credential selects it.
+service AdminService {
+  rpc ManageTenant(ManageTenantRequest) returns (ManageTenantResponse) {
+    option (google.api.http) = {
+      post: "/v1/manage_tenant"
+      body: "*"
+    };
+  }
+  rpc ChangeCatalog(ChangeCatalogRequest) returns (ChangeCatalogResponse) {
+    option (google.api.http) = {
+      post: "/v1/change_catalog"
+      body: "*"
+    };
+  }
+  rpc GetSetting(GetSettingRequest) returns (GetSettingResponse) {
+    option (google.api.http) = {
+      post: "/v1/get_setting"
+      body: "*"
+    };
+  }
+  rpc EraseSource(EraseSourceRequest) returns (EraseSourceResponse) {
+    option (google.api.http) = {
+      post: "/v1/erase_source"
+      body: "*"
+    };
+  }
+  rpc RedactVersions(RedactVersionsRequest) returns (RedactVersionsResponse) {
+    option (google.api.http) = {
+      post: "/v1/redact_versions"
+      body: "*"
+    };
+  }
+  rpc TruncateHistory(TruncateHistoryRequest) returns (TruncateHistoryResponse) {
+    option (google.api.http) = {
+      post: "/v1/truncate_history"
+      body: "*"
+    };
+  }
+}
+
+message CreateTenant {
+  string name = 1;
+  // When the first administrator's key expires.
+  google.protobuf.Timestamp admin_key_expires_at = 2;
+}
+// Opens a new administrator account in a tenant that has lost its own.
+message IssueAdminKey {
+  string tenant_id = 1;
+  google.protobuf.Timestamp admin_key_expires_at = 2;
+}
+message ManageTenantRequest {
+  // Suspend, resume and delete take a tenant ID.
+  oneof action {
+    CreateTenant create = 1;
+    string suspend = 2;
+    string resume = 3;
+    string delete = 4;
+    IssueAdminKey issue_admin_key = 6;
+  }
+  string idempotency_key = 5;
+}
+message ManageTenantResponse {
+  string tenant_id = 1;
+  // One of active, suspended and deleting.
+  string state = 2;
+  // API key of the new administrator. Only the original successful answer to create or
+  // issue_admin_key has it.
+  optional string admin_key = 3;
+}
+
+// Creates an account. TuskDB creates its own process:* principals with the tenant.
+message CreatePrincipal {
+  string display_name = 1;
+}
+// One permission a credential may use: read, write, represent, embed or admin.
+message CredentialPermission {
+  string permission = 1;
+  // Empty covers every kind that the principal's grants cover.
+  repeated string kinds = 2;
+}
+// Permissions only narrow the principal's grants. One that is not listed is refused.
+message IssueCredential {
+  string principal_id = 1;
+  repeated CredentialPermission permissions = 2;
+  google.protobuf.Timestamp expires_at = 3;
+}
+message Grant {
+  string principal_id = 1;
+  string permission = 2;
+  oneof scope {
+    bool tenant = 3;
+    string kind = 4;
+    string access_label = 5;
+  }
+}
+message KindSchema {
+  string kind = 1;
+  google.protobuf.Struct schema = 2;
+  repeated string interfaces = 3;
+  string mode = 4;
+}
+message RelationType {
+  string name = 1;
+  repeated string from_kinds = 2;
+  repeated string to_kinds = 3;
+  string strength = 4;
+  bool symmetric = 5;
+  optional string inverse_display_name = 6;
+}
+message RevokeCredential {
+  string principal_id = 1;
+  string credential_id = 2;
+}
+message RevokeGrant {
+  string principal_id = 1;
+  string grant_id = 2;
+}
+message Setting {
+  string name = 1;
+  google.protobuf.Value value = 2;
+}
+message ChangeCatalogRequest {
+  string idempotency_key = 1;
+  oneof change {
+    CreatePrincipal create_principal = 2;
+    string disable_principal = 3;
+    IssueCredential issue_credential = 4;
+    RevokeCredential revoke_credential = 5;
+    Grant grant = 6;
+    RevokeGrant revoke_grant = 7;
+    string define_label = 8;
+    string retire_label = 9;
+    EmbeddingSpace define_space = 10;
+    string retire_space = 11;
+    KindSchema define_kind = 12;
+    RelationType define_relation = 13;
+    string retire_relation = 14;
+    Setting set_setting = 15;
+  }
+}
+message ChangeCatalogResponse {
+  CommitRef commit = 1;
+  uint64 catalog_version = 2;
+  optional string assigned_id = 3;
+  // Only the original successful issuance returns the secret.
+  optional string issued_credential = 4;
+}
+message GetSettingRequest {
+  string name = 1;
+}
+message GetSettingResponse {
+  Setting setting = 1;
+  uint64 catalog_version = 2;
+}
+message EraseSourceRequest {
+  string source = 1;
+  string idempotency_key = 2;
+}
+message EraseSourceResponse {
+  CommitRef commit = 1;
+  SourceErased event = 2;
+}
+message RedactVersionsRequest {
+  string entry_id = 1;
+  repeated CommitSelector versions = 2;
+  string idempotency_key = 3;
+}
+message RedactVersionsResponse {
+  CommitRef commit = 1;
+}
+message TruncateHistoryRequest {
+  CommitSelector before = 1;
+  string idempotency_key = 2;
+  string tenant_id = 3;
+}
+message TruncateHistoryResponse {
+  CommitRef commit = 1;
+}

@@ -28,6 +28,18 @@ service CommitService {
       body: "*"
     };
   }
+  rpc PutBlob(stream PutBlobRequest) returns (PutBlobResponse) {
+    option (google.api.http) = {
+      post: "/v1/put_blob"
+      body: "*"
+    };
+  }
+  rpc Capture(CaptureRequest) returns (CaptureResponse) {
+    option (google.api.http) = {
+      post: "/v1/capture"
+      body: "*"
+    };
+  }
   rpc Commit(CommitRequest) returns (CommitResponse) {
     option (google.api.http) = {
       post: "/v1/commit"
@@ -64,6 +76,8 @@ message CommitRequest {
   oneof context {
     string session = 1;
     CommitSelector base = 2;
+    // The opaque snapshot the writer read: its session, base and exact own commits.
+    string snapshot = 7;
   }
   repeated Precondition preconditions = 3;
   repeated Update updates = 4;
@@ -90,6 +104,17 @@ message Update {
     AddRelation add_relation = 3;
     Cite cite = 4;
     string remove_relation = 5;
+    SetLabel set_label = 6;
+    Move move = 7;
+    EntryRef delete = 8;
+    Alias add_alias = 9;
+    Alias remove_alias = 10;
+    Merge merge = 11;
+    Uncite uncite = 12;
+    PutRepresentation put_representation = 13;
+    PutEmbeddings put_embeddings = 14;
+    Revert revert = 15;
+    Unmerge unmerge = 16;
   }
 }
 
@@ -143,4 +168,110 @@ message CommitResponse {
   repeated string anchors = 4;
   repeated string warnings = 5;
   repeated string affected_commits = 6;
+  // In update order, including identical uploads that reuse an existing ID.
+  repeated string representation_ids = 7;
+  // The request's snapshot plus this commit, for the writer's next read or commit.
+  optional string snapshot = 8;
+  // One per unmerge update, in update order.
+  repeated UnmergeResult unmerged = 9;
+}
+
+// The session holds the bytes until it expires or a commit names them.
+message PutBlobStart {
+  string session = 1;
+  // Hash and size of the whole upload. An upload that differs is refused.
+  string sha256 = 2;
+  uint64 size = 3;
+}
+// The first frame is the start and the others carry the bytes.
+message PutBlobRequest {
+  oneof frame {
+    PutBlobStart start = 1;
+    bytes data = 2;
+  }
+}
+message PutBlobResponse {
+  string sha256 = 1;
+  uint64 size = 2;
+}
+
+message CaptureFile {
+  string origin = 1;
+  string media_type = 2;
+  oneof content {
+    bytes data = 3;
+    string blob = 4;
+  }
+}
+
+// One to 1,000 distinct origins. A singleton uses the same envelope as a batch.
+message CaptureRequest {
+  repeated CaptureFile files = 1;
+  // For the sources this request creates.
+  optional string access_label = 2;
+  string idempotency_key = 3;
+}
+message CapturedFile {
+  string source = 1;
+  string revision = 2;
+  optional bool created = 3;
+}
+message CaptureResponse {
+  repeated CapturedFile files = 1;
+  CommitRef commit = 2;
+}
+
+message SetLabel {
+  EntryRef entry = 1;
+  string access_label = 2;
+}
+message Move {
+  EntryRef entry = 1;
+  string slug = 2;
+}
+message Alias {
+  string name = 1;
+  EntryRef entry = 2;
+}
+message Merge {
+  EntryRef from = 1;
+  EntryRef into = 2;
+}
+message Uncite {
+  EntryRef entry = 1;
+  string block = 2;
+  string anchor = 3;
+}
+message PutRepresentation {
+  string revision = 1;
+  string producer = 2;
+  string producer_version = 3;
+  string config_hash = 4;
+  string text = 5;
+  optional string layout = 6;
+  google.protobuf.Struct extracted = 7;
+}
+message PutEmbeddings {
+  string space = 1;
+  repeated Embedding embeddings = 2;
+}
+message Revert {
+  CommitSelector commit = 1;
+  repeated CommitSelector over = 2;
+}
+message Unmerge {
+  // The merged entry. An ID only: a name would resolve through the redirect.
+  string entry_id = 1;
+  // Required only when the merge's slug alias has changed since the merge.
+  optional string slug = 2;
+}
+// Rows unmerge left in place, for the writer to reassign.
+message UnmergeResult {
+  string entry_id = 1;
+  // Recorded by the merge but changed since.
+  repeated string unmoved_relations = 2;
+  repeated string unmoved_names = 3;
+  // Opened on the surviving entry after the merge.
+  repeated string added_relations = 4;
+  repeated string added_aliases = 5;
 }

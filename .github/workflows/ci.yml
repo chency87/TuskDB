@@ -7,16 +7,44 @@ permissions:
 jobs:
   rust:
     runs-on: ubuntu-latest
+    # The PostgreSQL driver tests create and drop one database per test here.
+    services:
+      postgres:
+        image: postgres:14.1-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      TUSKDB_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo fmt --all --check
       - run: python3 tools/check-workspace.py
-      # Build without the server's feature selections to catch provider imports.
+      # Build without any provider selected to catch provider imports.
+      - run: cargo check --locked -p tuskdb-security
       - run: cargo check --locked -p tuskdb-core
       - run: cargo check --locked -p tuskdb-sim
       - run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
       - run: cargo test --locked --workspace --all-features
+      - name: Test blobs on an S3-compatible server
+        env:
+          AWS_ACCESS_KEY_ID: test
+          AWS_SECRET_ACCESS_KEY: test
+          AWS_REGION: us-east-1
+          AWS_ENDPOINT: http://127.0.0.1:5555
+          AWS_ALLOW_HTTP: "true"
+          TUSKDB_TEST_S3_URL: s3://blobs/tuskdb
+        run: |
+          pip install 'moto[server,s3]==5.2.7'
+          moto_server -H 127.0.0.1 -p 5555 &
+          curl --silent --fail --retry 20 --retry-connrefused --retry-delay 1 \
+            -X PUT http://127.0.0.1:5555/blobs
+          cargo test --locked -p tuskdb-blob --features s3 -- --ignored
       - run: cargo build --locked --workspace --release
 
   contracts:

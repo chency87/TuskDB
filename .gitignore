@@ -28,3 +28,6 @@ rustc-ice-*.txt
 # Local CodeGraph index
 /.codegraph/
 
+
+# Local secrets and connection settings
+.env

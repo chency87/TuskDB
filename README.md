@@ -4,8 +4,17 @@ TuskDB is a database in development for wikis maintained by LLMs. It’s designe
 to let agents edit the same wiki, trace claims to passages in specific source
 revisions and query relationships between pages with ordinary file commands.
 
-**Current status** — The Rust workspace includes API definitions, shared types and tests.
-The database can’t yet serve requests or persist data.
+**Current status** — The Rust workspace generates the [core and file API types](contracts/proto/tuskdb/v1/),
+expands entry paths and checks the structure of entry queries and block maps.
+Metadata persists to SQLite, DuckDB or PostgreSQL, and files to a local directory or S3.
+An operator can create tenants, and an administrator the accounts, keys, grants and page
+kinds inside one. Files can be uploaded and captured version by version, and the text an
+extractor made from them inserted. Writers create, edit and link entries and cite exact
+passages of sources, and edits mark citations stale. Readers open pages at any commit,
+select, group and count them by properties and links, look up quotes, trace a claim to its
+passage and list who changed what. Entry paths like those below already run as queries.
+These are libraries so far: the network server with its file calls, search and the file
+mount are still under development.
 
 ## What happens when a source changes?
 
@@ -103,11 +112,84 @@ The [same rule applies to a lab with two owners][parents].
 
 ## Build and test
 
-With stable Rust and Cargo installed, run
+The full suite builds both embedded databases from source. Install stable Rust,
+Cargo and a C++ toolchain, then run
 
 ```sh
 cargo build --locked --workspace
 cargo test --locked --workspace --all-features
 ```
+
+## Provider development
+
+Application code depends on the [metadata traits](crates/tuskdb-store/src/traits.rs),
+[feed ports](crates/tuskdb-store/src/feed.rs) and [blob interface](crates/tuskdb-blob/src/traits.rs).
+Permission rules and credential checks live in one crate,
+[tuskdb-security](crates/tuskdb-security/src/lib.rs).
+The composition root enables a Cargo feature, checks what a blob backend guarantees
+and supplies a clock and a source of fresh session IDs. No backend is selected
+by default in any of these crates.
+
+| Driver | Constructor | Test command |
+| --- | --- | --- |
+| SQLite | `SqliteStore::open(file_path, clock, next_session, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features sqlite` |
+| DuckDB | `DuckDbStore::open(file_path, clock, next_session, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features duckdb` |
+| PostgreSQL | `PostgresStore::open(config, clock, next_session, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features postgres` |
+
+All three are drivers under one metadata implementation, with the same
+[schema](crates/tuskdb-store/src/sql/schema.sql) and statements. One database holds
+every tenant: each key and index leads with `tenant_id`, and every statement binds the
+tenant. There is no in-memory metadata provider: the simulation
+(`cargo test --locked -p tuskdb-sim`) runs SQLite and a blob directory in a temporary place.
+
+Blobs live in one [object store adapter](crates/tuskdb-blob/src/object.rs). The location
+selects the backend, from those that a Cargo feature compiled in:
+
+| Location | Feature | Test command |
+| --- | --- | --- |
+| `file:///var/lib/tuskdb/blobs` | `local` | `cargo test --locked -p tuskdb-blob --features local` |
+| `s3://bucket/prefix` | `s3` | `cargo test --locked -p tuskdb-blob --features s3 -- --ignored` |
+
+The S3 test needs `TUSKDB_TEST_S3_URL` and the usual `AWS_` variables, and any
+S3-compatible server. On a real bucket, set a lifecycle rule that aborts incomplete
+multipart uploads, which an interrupted upload can leave behind.
+
+Each request borrows one of `pool_size` connections. Reads run in one read
+transaction. A write, including a commit from `lock_head` to `commit`, holds its
+tenant's head lock in a write transaction on its connection. Writers use at
+most one connection on SQLite and DuckDB, and all but one on PostgreSQL, so waiting
+writers leave connections to reads when `pool_size` is at least 2. A writer waits up to
+`writer_wait` for its turn in the process and again for the lock, then fails with
+`Unavailable`:
+
+- SQLite takes the file's write lock (`BEGIN IMMEDIATE`), so writers of all tenants
+  serialize.
+- DuckDB reports write conflicts only at commit, so a writer takes a process-wide
+  lock instead and serializes like SQLite. Only one process can open the file.
+- PostgreSQL takes a transaction-level advisory lock on the tenant, so writers of
+  different tenants proceed in parallel. Several processes may share the database.
+  The database must use the `C` collation and UTF-8, for example
+  `CREATE DATABASE tuskdb TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`.
+  Right after a large first import, grouped listings can be slow until PostgreSQL has
+  collected statistics, which autovacuum does within about a minute.
+  The tests read `TUSKDB_TEST_POSTGRES_URL` from the environment or `.env` and fail
+  without it.
+
+Opening a store creates missing tables. Snapshot lookups and pages use SQL, and no
+request replays history. Decoded catalogs are cached by commit ID, up to 32 MiB of
+encoded catalogs across all tenants. Driver errors are logged through `tracing`. Blob bytes live outside the metadata database.
+
+To add a database, implement the `Driver` trait in
+[the SQL module](crates/tuskdb-store/src/sql/driver.rs) and add it to the
+[driver tests](crates/tuskdb-store/tests/drivers.rs). They run the
+[shared suite](crates/tuskdb-store/src/conformance/metadata.rs), tenant isolation,
+cold reopen, rollback and historical reads on a fresh database. The
+[blob tests](crates/tuskdb-blob/tests/backends.rs) run the same kind of suite on
+each blob backend.
+The [commit](crates/tuskdb-sim/tests/commit.rs) and [control](crates/tuskdb-sim/tests/control.rs) tests run
+one service at a time on SQLite, a blob directory and real API keys, with a simulated clock.
+The [system tests](crates/tuskdb-sim/tests/system/main.rs) run all of it as one story, on real
+databases and files, and fail if a built operation is never used:
+`cargo test --locked -p tuskdb-sim --all-features --test system`.
 
 [Design overview](designs/01%20TuskDB%20design%20overview.md) · [All design documents](designs/README.md) · [CI checks](.github/workflows/ci.yml)

@@ -1,0 +1,54 @@
+syntax = "proto3";
+
+package tuskdb.internal.v1;
+
+import "tuskdb/v1/query.proto";
+import "tuskdb/v1/types.proto";
+
+// Service-only calls have no public HTTP binding.
+service InternalCommitService {
+  rpc CommitAnchorStatus(CommitAnchorStatusRequest) returns (CommitAnchorStatusResponse);
+}
+service InternalQueryService {
+  rpc ListAnchorInputs(ListAnchorInputsRequest) returns (ListAnchorInputsResponse);
+}
+
+message ComparisonKey {
+  string source = 1;
+  string anchor = 2;
+  string revision = 3;
+  string representation_id = 4;
+  string matcher_version = 5;
+}
+message ListAnchorInputsRequest {
+  tuskdb.v1.CommitSelector at = 1;
+  oneof scope {
+    string revision = 2;
+    string representation_id = 3;
+    string anchor = 4;
+    bool full_scan = 5;
+  }
+  optional string cursor = 6;
+  optional uint32 page_size = 7;
+}
+message AnchorInput {
+  ComparisonKey key = 1;
+  tuskdb.v1.Proposal original = 2;
+}
+message ListAnchorInputsResponse {
+  tuskdb.v1.CommitRef at = 1;
+  repeated AnchorInput inputs = 2;
+  optional string next_cursor = 3;
+}
+message AnchorResult {
+  ComparisonKey key = 1;
+  string status = 2;
+  repeated tuskdb.v1.Candidate candidates = 3;
+}
+message CommitAnchorStatusRequest {
+  repeated AnchorResult results = 1;
+  string idempotency_key = 2;
+}
+message CommitAnchorStatusResponse {
+  tuskdb.v1.CommitRef commit = 1;
+}

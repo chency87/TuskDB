@@ -13,6 +13,13 @@ unsafe_code = "forbid"
 
 [workspace.dependencies]
 tuskdb-contracts = { path = "contracts" }
+tuskdb-common = { path = "crates/tuskdb-common" }
+tuskdb-security = { path = "crates/tuskdb-security" }
+thiserror = "2" # Typed errors for domain validation and file decoding.
+bytes = "1" # Shared immutable blob chunks.
+# Stream adapters and deadline races.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["sync"] } # Asynchronous provider locks.
 
 pbjson = "0.9"
 pbjson-build = "0.9"
@@ -21,8 +28,13 @@ prost = "0.14"
 prost-reflect = "0.16"
 protox = "0.10"
 serde = "1"
-serde_json = "1"
+# A number has to read back as it was written: cursors and value counts compare it.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 tonic = { version = "0.14", default-features = false, features = ["codegen"] }
 tonic-prost = "0.14"
 tonic-prost-build = { version = "0.14", default-features = false }
 uuid = { version = "1", default-features = false }
+
+# Keep debug builds of the bundled C++ engine within CI memory limits.
+[profile.dev.package.libduckdb-sys]
+debug = false

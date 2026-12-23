@@ -7,3 +7,27 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+tuskdb-contracts.workspace = true
+pbjson-types.workspace = true
+tuskdb-common.workspace = true
+tuskdb-security.workspace = true
+# Ports only. A composition root selects the providers.
+tuskdb-store = { path = "../tuskdb-store" }
+tuskdb-blob = { path = "../tuskdb-blob" }
+thiserror.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+prost.workspace = true # Encodes the events of a commit.
+serde = { workspace = true, features = ["derive"] }
+serde_json.workspace = true
+uuid.workspace = true
+tokio = { workspace = true, features = ["rt"] } # Hashing runs on the blocking pool.
+base64 = "0.22" # Snapshot tokens.
+hex = "0.4"
+secrecy = "0.10" # Shows a new key once, in its answer.
+sha2 = "0.11" # Request digests and content addresses.
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt", "time"] }

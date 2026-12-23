@@ -3,9 +3,65 @@ syntax = "proto3";
 package tuskdb.v1;
 
 import "google/api/annotations.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/timestamp.proto";
 import "tuskdb/v1/types.proto";
 
 service QueryService {
+  rpc Resolve(ResolveRequest) returns (ResolveResponse) {
+    option (google.api.http) = {
+      post: "/v1/resolve"
+      body: "*"
+    };
+  }
+  rpc Read(ReadRequest) returns (ReadResponse) {
+    option (google.api.http) = {
+      post: "/v1/read"
+      body: "*"
+    };
+  }
+  rpc Query(QueryRequest) returns (QueryResponse) {
+    option (google.api.http) = {
+      post: "/v1/query"
+      body: "query"
+    };
+  }
+  rpc Explain(ExplainRequest) returns (ExplainResponse) {
+    option (google.api.http) = {
+      post: "/v1/explain"
+      body: "query"
+    };
+  }
+  rpc Graph(GraphRequest) returns (GraphResponse) {
+    option (google.api.http) = {
+      post: "/v1/graph"
+      body: "*"
+    };
+  }
+  rpc History(HistoryRequest) returns (HistoryResponse) {
+    option (google.api.http) = {
+      post: "/v1/history"
+      body: "*"
+    };
+  }
+  rpc Search(SearchRequest) returns (SearchResponse) {
+    option (google.api.http) = {
+      post: "/v1/search"
+      body: "*"
+    };
+  }
+  rpc Provenance(ProvenanceRequest) returns (ProvenanceResponse) {
+    option (google.api.http) = {
+      post: "/v1/provenance"
+      body: "*"
+    };
+  }
+  rpc Snapshot(SnapshotRequest) returns (SnapshotResponse) {
+    option (google.api.http) = {
+      post: "/v1/snapshot"
+      body: "*"
+    };
+  }
   rpc Describe(DescribeRequest) returns (DescribeResponse) {
     option (google.api.http) = {get: "/v1/describe"};
   }
@@ -25,21 +81,320 @@ message DescribeResponse {
   repeated string update_types = 3;
   repeated string event_types = 4;
   repeated string error_kinds = 5;
-  repeated string renderers = 6;
-  repeated string access_protocols = 7;
+  repeated string access_protocols = 6;
+  repeated MatcherVersion matchers = 7;
+}
+
+// Part of the matcher version: changing either value makes a new version.
+message MatcherVersion {
+  string version = 1;
+  // Candidates scoring below this are not saved; no candidate at or above it means orphaned.
+  double min_candidate_score = 2;
+  uint32 max_candidates = 3;
 }
 
 message LookupQuoteRequest {
   string source = 1;
   string revision = 2;
   string quote = 3;
+  // Look only in this text of the revision.
   optional string representation_id = 4;
-  CommitSelector at = 5;
-  optional string session = 6;
-  CommitSelector min_commit = 7;
+  ReadOptions options = 5;
 }
 
 message LookupQuoteResponse {
   CommitRef at = 1;
   Proposal proposal = 2;
+}
+
+// Only kind omits name. Application names keep their exact UTF-8 spelling.
+message Field {
+  string namespace = 1;
+  optional string name = 2;
+}
+message Filter {
+  string namespace = 1;
+  optional string name = 2;
+  // Only booleans, finite numbers and strings participate in equality.
+  google.protobuf.Value value = 3;
+}
+message Follow {
+  string direction = 1;
+  string name = 2;
+}
+message QueryStep {
+  oneof step {
+    Filter filter = 1;
+    Follow follow = 2;
+  }
+}
+
+// The HTTP body of query and explain. Short names are expanded by the file codec.
+message EntryQuery {
+  repeated QueryStep steps = 1;
+  optional string select = 2;
+  optional string member_slug = 3;
+  optional string sort = 4;
+  optional string namespace = 5;
+  Field group_by = 6;
+  repeated Field layout = 7;
+  CommitSelector at = 8;
+  optional string session = 9;
+  CommitSelector min_commit = 10;
+  optional uint32 page_size = 11;
+  optional string cursor = 12;
+  optional string snapshot = 13;
+}
+message QueryRequest {
+  EntryQuery query = 1;
+}
+message ExplainRequest {
+  EntryQuery query = 1;
+}
+message Member {
+  string entry_id = 1;
+  string slug = 2;
+  CommitRef version = 3;
+}
+message AvailableField {
+  Field field = 1;
+  optional bool can_filter = 2;
+  optional bool can_follow = 3;
+}
+message CountedValue {
+  google.protobuf.Value value = 1;
+  uint64 count = 2;
+  optional bool narrows = 3;
+}
+message Child {
+  oneof child {
+    CountedValue group = 1;
+    Member member = 2;
+  }
+}
+message QueryResponse {
+  CommitRef at = 1;
+  // Opaque read context, including the frozen session overlay even on the last page.
+  string snapshot = 2;
+  optional string next_cursor = 3;
+  repeated Member entries = 4;
+  repeated AvailableField fields = 5;
+  repeated CountedValue values = 6;
+  repeated Child children = 7;
+  AvailableField available = 8;
+}
+message ExplainResponse {
+  CommitRef at = 1;
+  EntryQuery bound_query = 2;
+  string sql = 3;
+  string plan = 4;
+}
+
+// Reuse a returned snapshot for a member read even if its session has refreshed.
+message ReadOptions {
+  CommitSelector at = 1;
+  optional string session = 2;
+  CommitSelector min_commit = 3;
+  optional string snapshot = 4;
+}
+message ResolveRequest {
+  EntryRef entry = 1;
+  ReadOptions options = 2;
+}
+message ResolveResponse {
+  CommitRef at = 1;
+  string entry_id = 2;
+  // Merged entries on the way, in order.
+  repeated string redirects = 3;
+  // For a name: slug or alias.
+  optional string matched_as = 4;
+}
+message ReadRequest {
+  EntryRef entry = 1;
+  // body, properties, relations, citations; of a source also revisions, raw,
+  // representations, text and layout.
+  repeated string parts = 2;
+  // Revision that raw, representations, text and layout belong to. Default: the newest.
+  optional string revision = 3;
+  // Required for text and layout.
+  optional string representation_id = 4;
+  ReadOptions options = 5;
+}
+message Relation {
+  string relation_id = 1;
+  string type = 2;
+  string from = 3;
+  string to = 4;
+  google.protobuf.Struct properties = 5;
+}
+message Revision {
+  string revision = 1;
+  string blob = 2;
+  string media_type = 3;
+  uint64 size = 4;
+  CommitRef commit = 5;
+}
+message Representation {
+  string revision = 1;
+  string representation_id = 2;
+  string producer = 3;
+  string producer_version = 4;
+  string config_hash = 5;
+  string text_blob = 6;
+  optional string layout_blob = 7;
+  google.protobuf.Struct extracted = 8;
+  optional string text = 9;
+  TextLayout layout = 10;
+}
+message StoredEmbedding {
+  string space = 1;
+  Embedding embedding = 2;
+  string text_hash = 3;
+  CommitRef commit = 4;
+}
+message ReadResponse {
+  CommitRef at = 1;
+  Member entry = 2;
+  string kind = 3;
+  string access_label = 4;
+  bool redacted = 5;
+  optional string blob = 6;
+  optional bytes body = 7;
+  repeated BlockRange blocks = 8;
+  google.protobuf.Struct properties = 9;
+  repeated Relation relations = 10;
+  repeated Citation citations = 11;
+  repeated StoredEmbedding embeddings = 12;
+  // The newest first. Without the part, only the revision that was used.
+  repeated Revision revisions = 13;
+  optional bytes raw = 14;
+  repeated Representation representations = 15;
+  repeated string aliases = 16;
+}
+
+message GraphRequest {
+  repeated EntryRef start = 1;
+  repeated string types = 2;
+  string direction = 3;
+  uint32 depth = 4;
+  ReadOptions options = 5;
+  optional string cursor = 6;
+  optional uint32 page_size = 7;
+}
+message GraphResponse {
+  CommitRef at = 1;
+  repeated Member nodes = 2;
+  repeated Relation edges = 3;
+  optional string next_cursor = 4;
+}
+// Both ends are included. A missing end does not limit the range.
+message CommitRange {
+  CommitSelector first = 1;
+  CommitSelector last = 2;
+}
+message HistoryRequest {
+  oneof subject {
+    EntryRef entry = 1;
+    CommitRange range = 2;
+  }
+  ReadOptions options = 3;
+  optional string cursor = 4;
+  optional uint32 page_size = 5;
+}
+message HistoryItem {
+  CommitRef commit = 1;
+  string principal = 2;
+  string credential_id = 3;
+  google.protobuf.Timestamp created_at = 4;
+  // Only for a caller who may read everything that the commit changed.
+  optional string message = 5;
+  // Before the history cut: identity only.
+  bool truncated = 6;
+}
+message HistoryResponse {
+  CommitRef at = 1;
+  repeated HistoryItem commits = 2;
+  optional string next_cursor = 3;
+}
+
+message SearchRequest {
+  optional string q = 1;
+  optional string space = 2;
+  repeated float vector = 3;
+  optional string kind = 4;
+  google.protobuf.Struct properties = 5;
+  uint32 k = 6;
+  CommitSelector min_commit = 7;
+}
+message SearchHit {
+  Member entry = 1;
+  optional string block = 2;
+  RepresentationSpan span = 3;
+  double score = 4;
+}
+message SearchResponse {
+  CommitRef at = 1;
+  CommitRef indexed_through = 2;
+  CommitRef text_indexed_through = 3;
+  CommitRef vector_indexed_through = 4;
+  repeated SearchHit hits = 5;
+}
+
+message ProvenanceRequest {
+  oneof subject {
+    EntryBlock block = 1;
+    string anchor = 2;
+  }
+  ReadOptions options = 3;
+  optional string cursor = 4;
+  optional uint32 page_size = 5;
+}
+message Candidate {
+  repeated Selector selectors = 1;
+  double score = 2;
+}
+message Comparison {
+  string revision = 1;
+  string representation_id = 2;
+  string matcher_version = 3;
+  string status = 4;
+  repeated Candidate candidates = 5;
+  CommitRef commit = 6;
+}
+message Citation {
+  string entry_id = 1;
+  string block = 2;
+  string anchor = 3;
+  string state = 4;
+  Proposal proposal = 5;
+  string matcher_version = 6;
+  // Commit that gave the citation this state.
+  CommitRef commit = 7;
+  // Origin of the source, as it was captured.
+  optional string raw = 8;
+  repeated Comparison comparisons = 9;
+}
+message ProvenanceResponse {
+  CommitRef at = 1;
+  repeated Citation citations = 2;
+  optional string next_cursor = 3;
+}
+
+message SnapshotRequest {
+  CommitSelector at = 1;
+  string kind = 2;
+  optional string cursor = 3;
+  optional uint32 page_size = 4;
+}
+message EmbeddingSpace {
+  string name = 1;
+  uint32 dimension = 2;
+  string distance = 3;
+}
+message SnapshotResponse {
+  CommitRef at = 1;
+  repeated ReadResponse entries = 2;
+  map<string, string> redirects = 3;
+  repeated EmbeddingSpace spaces = 4;
+  optional string next_cursor = 5;
 }

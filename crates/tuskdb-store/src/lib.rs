@@ -1,9 +1,16 @@
-//! Metadata provider interfaces and implementations.
-//! Service code depends on traits. Only composition roots select a provider.
+//! Storage ports for applications and independently selectable backends.
+//! The metadata provider implements the traits in [traits] plus the outbox and
+//! cursor traits in [feed].
 
-pub mod traits {}
-pub mod conformance {}
-#[cfg(feature = "memory")]
-pub mod memory {}
+pub mod conformance;
+pub mod feed;
+#[cfg(any(feature = "sqlite", feature = "duckdb", feature = "postgres"))]
+mod sql;
+#[cfg(feature = "duckdb")]
+pub use sql::duckdb;
+#[cfg(feature = "postgres")]
+pub use sql::postgres;
 #[cfg(feature = "sqlite")]
-pub mod sqlite {}
+pub use sql::sqlite;
+pub mod model;
+pub mod traits;

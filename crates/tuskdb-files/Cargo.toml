@@ -7,3 +7,11 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+tuskdb-contracts.workspace = true
+pbjson-types.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

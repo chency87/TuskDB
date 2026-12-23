@@ -9,5 +9,25 @@ publish.workspace = true
 workspace = true
 
 [features]
-localfs = []
-s3 = []
+# Backends of the object module. Each scheme of a blob location needs its feature.
+object = ["dep:object_store", "dep:url", "dep:hex", "dep:tracing"]
+local = ["object", "object_store/fs"]
+s3 = ["object", "object_store/aws"]
+
+[dependencies]
+tuskdb-common.workspace = true
+thiserror.workspace = true
+futures-util.workspace = true
+bytes.workspace = true
+sha2 = "0.11" # Streaming content-address verification before publication.
+# One client for local directories, S3-compatible services and other object stores.
+object_store = { version = "0.14", optional = true, default-features = false }
+url = { version = "2", optional = true } # Blob locations.
+hex = { version = "0.4", optional = true } # Object names.
+# Causes of backend failures, which callers see only as a BlobError.
+tracing = { version = "0.1", optional = true, default-features = false, features = ["std"] }
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "rt", "time"] }
+uuid.workspace = true

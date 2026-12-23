@@ -1,29 +1,16 @@
 use tuskdb_common::blocks::{InvalidMap, slices};
-use tuskdb_common::model::{BlockId, BlockRange, Name, Seq, Snapshot, TenantId};
+use tuskdb_common::model::{BlockId, BlockRange, Name, TenantId};
 use uuid::Uuid;
 
 #[test]
 fn names_preserve_spelling() {
     assert!(Name::new("").is_err());
     assert!(Name::new("a\0b").is_err());
+    assert!(Name::new("a".repeat(Name::MAX)).is_ok());
+    // The limit counts bytes.
+    assert!(Name::new("é".repeat(Name::MAX / 2 + 1)).is_err());
     assert_eq!(Name::new(" A ").unwrap().as_str(), " A ");
     assert_ne!(Name::new("é"), Name::new("e\u{301}"));
-}
-
-#[test]
-fn snapshot_sees_base_and_own_commits_only() {
-    let snap = Snapshot {
-        tenant: TenantId(Uuid::nil()),
-        base: Seq(43),
-        own: vec![Seq(45), Seq(47)],
-    };
-    assert!(!snap.sees_version(Seq(40), Some(Seq(43))));
-    assert!(snap.sees_version(Seq(43), Some(Seq(44))));
-    assert!(!snap.sees_version(Seq(44), None));
-    assert!(!snap.sees_version(Seq(43), Some(Seq(45))));
-    assert!(snap.sees_version(Seq(45), Some(Seq(46))));
-    assert!(!snap.sees_version(Seq(45), Some(Seq(47))));
-    assert!(snap.sees_version(Seq(47), None));
 }
 
 fn block(id: &str, start: u64, end: u64) -> BlockRange {
@@ -70,4 +57,38 @@ fn validate_the_entire_map_and_body() {
         slices(b"abcd", &[first, block("a", 3, 4)]),
         Err(InvalidMap::DuplicateId(1))
     );
+}
+
+#[test]
+fn symmetric_keys_and_session_credentials_are_unambiguous() {
+    use tuskdb_common::model::{
+        Caller, ConflictKey, CredentialId, EntryId, Principal, PrincipalId, PrincipalKind,
+        RelationType, Scopes,
+    };
+    let alice = Caller {
+        tenant: TenantId(Uuid::from_u128(1)),
+        credential: CredentialId(Uuid::from_u128(2)),
+        principal: Principal {
+            id: PrincipalId(Uuid::from_u128(3)),
+            kind: PrincipalKind::Account,
+            scopes: Scopes::default(),
+        },
+    };
+    let other = Caller {
+        credential: CredentialId(Uuid::from_u128(4)),
+        ..alice.clone()
+    };
+    assert_ne!(alice, other);
+    let a = EntryId(Uuid::from_u128(5));
+    let b = EntryId(Uuid::from_u128(6));
+    let ends = |from, to, symmetric| {
+        ConflictKey::relation_ends(
+            RelationType(Name::new("works_with").unwrap()),
+            from,
+            to,
+            symmetric,
+        )
+    };
+    assert_eq!(ends(a, b, true), ends(b, a, true));
+    assert_ne!(ends(a, b, false), ends(b, a, false));
 }
