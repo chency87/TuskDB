@@ -158,9 +158,10 @@ Each request borrows one of `pool_size` connections. Reads run in one read
 transaction. A write, including a commit from `lock_head` to `commit`, holds its
 tenant's head lock in a write transaction on its connection. Writers use at
 most one connection on SQLite and DuckDB, and all but one on PostgreSQL, so waiting
-writers leave connections to reads when `pool_size` is at least 2. A writer waits up to
-`writer_wait` for its turn in the process and again for the lock, then fails with
-`Unavailable`:
+writers leave connections to reads when `pool_size` is at least 2. Writers of one tenant
+queue in the process and take one connection at a time, so a busy tenant leaves the others
+free. A writer waits up to `writer_wait` for its turn in the process and again for the lock,
+then fails with `Unavailable`:
 
 - SQLite takes the file's write lock (`BEGIN IMMEDIATE`), so writers of all tenants
   serialize.

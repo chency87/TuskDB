@@ -1,13 +1,16 @@
 //! A bounded set of connections to the one metadata database. A request borrows a
-//! connection for its transaction. Writers queue for their turn before borrowing one, so
-//! writers waiting for a lock leave connections to reads. A connection returned inside a transaction is
-//! rolled back before another request can borrow it.
+//! connection for its transaction. Writers queue before borrowing one, first behind the
+//! other writers of their tenant and then for their turn among all tenants. Writers waiting
+//! for a lock therefore leave connections to reads and to the writers of other tenants. A
+//! connection returned inside a transaction is rolled back before another request can borrow
+//! it.
 
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Deadline, TenantId};
 use uuid::Uuid;
@@ -21,6 +24,15 @@ pub(super) struct Pool<D: Driver> {
     idle: Mutex<Vec<D>>,
     permits: Arc<Semaphore>,
     writers: Arc<Semaphore>,
+    // One permit per tenant with a writer. A queue lives as long as someone is in it.
+    queues: Mutex<HashMap<TenantId, Weak<Semaphore>>>,
+}
+
+/// A writer's place at the head of its tenant's queue, and among the connections that
+/// writers may use.
+struct Turn {
+    _tenant: OwnedSemaphorePermit,
+    _writer: OwnedSemaphorePermit,
 }
 
 impl<D: Driver> Pool<D> {
@@ -36,7 +48,25 @@ impl<D: Driver> Pool<D> {
             idle: Mutex::new(Vec::with_capacity(size)),
             permits: Arc::new(Semaphore::new(size)),
             writers: Arc::new(Semaphore::new(writers)),
+            queues: Mutex::default(),
         }
+    }
+
+    fn queue(&self, tenant: TenantId) -> Arc<Semaphore> {
+        let mut queues = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(queue) = queues.get(&tenant).and_then(Weak::upgrade) {
+            return queue;
+        }
+        // Forget the empty queues before the map would grow. Doubling what is left spreads
+        // the cost of the next pass over as many new queues.
+        if queues.len() == queues.capacity() {
+            queues.retain(|_, queue| queue.strong_count() > 0);
+            let left = queues.len();
+            queues.reserve(left + 1);
+        }
+        let queue = Arc::new(Semaphore::new(1));
+        queues.insert(tenant, Arc::downgrade(&queue));
+        queue
     }
 
     fn idle(&self) -> std::sync::MutexGuard<'_, Vec<D>> {
@@ -64,19 +94,23 @@ impl<D: Driver> Pool<D> {
     }
 
     // Fail with Unavailable after `writer_wait`, like a wait for the lock itself.
-    async fn turn(&self, clock: &impl Clock, d: Deadline) -> Result<OwnedSemaphorePermit> {
+    async fn turn(&self, clock: &impl Clock, d: Deadline, tenant: TenantId) -> Result<Turn> {
         let limit = clock
             .now()
             .checked_add(self.writer_wait)
             .map_or(d, |end| Deadline(end.min(d.0)));
-        let Ok(turn) = clock
-            .within(limit, self.writers.clone().acquire_owned())
-            .await
-        else {
+        let queue = self.queue(tenant);
+        let turn = async {
+            Ok(Turn {
+                _tenant: queue.acquire_owned().await?,
+                _writer: self.writers.clone().acquire_owned().await?,
+            })
+        };
+        let Ok(turn) = clock.within(limit, turn).await else {
             clock.check(d)?;
             return Err(StoreError::Unavailable);
         };
-        turn.map_err(|_| StoreError::Unavailable)
+        turn.map_err(|_: AcquireError| StoreError::Unavailable)
     }
 
     /// Borrow a connection and take the tenant's head lock in a write transaction.
@@ -87,7 +121,7 @@ impl<D: Driver> Pool<D> {
         d: Deadline,
         tenant: TenantId,
     ) -> Result<Lease<D>> {
-        let turn = self.turn(clock, d).await?;
+        let turn = self.turn(clock, d, tenant).await?;
         let mut lease = self.lease(clock, d).await?;
         lease.turn = Some(turn);
         awaited::<D, _>(clock, d, move |stop| {
@@ -103,8 +137,8 @@ impl<D: Driver> Pool<D> {
 #[derive(Default)]
 pub struct Stop {
     abandoned: AtomicBool,
-    // Present while statements run. The lock is held during an interrupt, so none can
-    // reach a connection that has moved on to another request.
+    // Present while statements run, until it is used. The lock is held during an interrupt,
+    // so the task cannot move on before the interrupt was sent.
     interrupt: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
@@ -140,7 +174,7 @@ impl Drop for Waiting {
         }
         let stop = self.stop.clone();
         let interrupt = move || {
-            if let Some(interrupt) = &*stop.interrupt() {
+            if let Some(interrupt) = stop.interrupt().take() {
                 interrupt();
             }
         };
@@ -176,8 +210,7 @@ pub(super) struct Lease<D: Driver> {
     // A transaction is open on `db`.
     open: bool,
     permit: Option<OwnedSemaphorePermit>,
-    // A writer's place among the connections writers may use.
-    turn: Option<OwnedSemaphorePermit>,
+    turn: Option<Turn>,
 }
 
 impl<D: Driver> Lease<D> {
@@ -188,6 +221,22 @@ impl<D: Driver> Lease<D> {
         self.db.as_mut().ok_or(StoreError::Unavailable)
     }
 
+    /// Begin a transaction. A pooled connection may have been lost since its last use, as
+    /// after a restart of the database. Nothing ran on it yet, so a new one takes its place.
+    fn begin(&mut self, begin: impl Fn(&mut D) -> Result<()>) -> Result<()> {
+        let pooled = self.db.is_some();
+        self.open = true;
+        let mut begun = self.connection().and_then(&begin);
+        if begun.is_err() {
+            self.rollback();
+            if pooled && self.db.is_none() {
+                self.open = true;
+                begun = self.connection().and_then(&begin);
+            }
+        }
+        begun
+    }
+
     /// Run `work` in one read transaction.
     pub(super) fn read<T>(
         &mut self,
@@ -195,19 +244,16 @@ impl<D: Driver> Lease<D> {
         stop: &Stop,
         work: impl FnOnce(&dyn Sql) -> Result<T>,
     ) -> Result<T> {
-        self.open = true;
         let result = self
-            .connection()
-            .and_then(D::begin_read)
+            .begin(D::begin_read)
             .and_then(|()| self.run(tenant, stop, work));
         self.finish(result)
     }
 
     fn begin_write(&mut self, tenant: TenantId, stop: &Stop) -> Result<()> {
-        self.open = true;
         let mut buffer = Uuid::encode_buffer();
         let id = tenant.0.hyphenated().encode_lower(&mut buffer);
-        let locked = self.connection().and_then(|db| db.begin_write(id));
+        let locked = self.begin(|db| db.begin_write(id));
         let locked = locked.and_then(|()| stop.check());
         if locked.is_err() {
             self.rollback();
@@ -215,9 +261,10 @@ impl<D: Driver> Lease<D> {
         locked
     }
 
-    /// Run `work` within the open transaction with every statement bound to `tenant`.
+    /// Run `work` within the open transaction with every statement bound to `tenant`. Fail
+    /// if it was interrupted, even if it ended before the interrupt took effect.
     pub(super) fn run<T>(
-        &self,
+        &mut self,
         tenant: TenantId,
         stop: &Stop,
         work: impl FnOnce(&dyn Sql) -> Result<T>,
@@ -227,8 +274,15 @@ impl<D: Driver> Lease<D> {
         let tenant = tenant.0.hyphenated().encode_lower(&mut buffer);
         *stop.interrupt() = Some(Box::new(db.interrupter()));
         let result = work(&Scoped { db, tenant, stop });
-        *stop.interrupt() = None;
-        result
+        if stop.interrupt().take().is_some() {
+            return result;
+        }
+        // A server can act on an interrupt after the statement it was meant for, so nothing
+        // else may use this connection. Closing it ends the transaction.
+        if D::REMOTE {
+            self.db = None;
+        }
+        Err(StoreError::Unavailable)
     }
 
     /// Commit after a successful `result`, otherwise roll back.

@@ -2,8 +2,8 @@
 //! Access uses current grants, kinds and labels even when the data snapshot predates them.
 //!
 //! Every read touches only the keys it needs. The visible version of a key is one
-//! descending probe of its `(key, seq)` index at the base, after a probe of the overlay
-//! positions. Pages walk an index in result order and stop after the last row.
+//! descending probe of its `(key, seq)` index at the base, after a walk over its versions
+//! within the overlay. Pages walk an index in result order and stop after the last row.
 
 mod plan;
 mod selection;
@@ -451,15 +451,19 @@ impl<'a> View<'a> {
               WHERE h.tenant_id = ?1 AND h.{column} = {key} AND h.seq <= {base}{filter}
               ORDER BY h.seq DESC LIMIT 1)"
         );
-        if self.overlay.is_empty() {
+        let (Some(first), Some(last)) = (self.own.first(), self.own.last()) else {
             return older;
-        }
-        // Overlay positions all follow the base, so an overlay version always wins.
+        };
+        // Overlay positions all follow the base, so an overlay version always wins. The plus
+        // keeps the list out of the index search, which would probe the key once for every
+        // position. A key usually has few versions in the range, however long the session is.
         format!(
-            "COALESCE((SELECT MAX(h.seq) FROM {table} h
-                       WHERE h.tenant_id = ?1 AND h.{column} = {key} AND h.seq IN ({}){filter}),
+            "COALESCE((SELECT h.seq FROM {table} h
+                       WHERE h.tenant_id = ?1 AND h.{column} = {key}
+                       AND h.seq BETWEEN {} AND {} AND +h.seq IN ({}){filter}
+                       ORDER BY h.seq DESC LIMIT 1),
                       {older})",
-            self.overlay
+            first.0, last.0, self.overlay
         )
     }
 
@@ -1276,6 +1280,9 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(!steps.is_empty());
+        // An overlay read walks a key's versions once, not once per own commit.
+        let probes = |step: &&String| step.starts_with("SEARCH h ") && step.contains("seq=?");
+        assert_eq!(steps.iter().find(probes), None);
         // Both ends narrow the lookup, however many relations either has.
         assert!(steps.iter().any(|step| {
             step.contains("target_id=? AND category=? AND kind=? AND source_id=?")

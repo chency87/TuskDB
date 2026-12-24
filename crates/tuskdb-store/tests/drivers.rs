@@ -38,7 +38,7 @@ const WRITER_WAIT: Duration = Duration::from_secs(10);
 const HOUR: Duration = Duration::from_secs(3600);
 
 // Every table, for checking that reads write nothing.
-const TABLES: [&str; 19] = [
+const TABLES: [&str; 20] = [
     "commits",
     "outcomes",
     "outbox",
@@ -47,6 +47,7 @@ const TABLES: [&str; 19] = [
     "tenants",
     "sessions",
     "blobs",
+    "uploads",
     "cursors",
     "versions",
     "properties",
@@ -548,17 +549,62 @@ async fn postgres_writers_of_different_tenants_do_not_wait() {
     )
     .await
     .expect("open database");
+    let store = Arc::new(store);
     let d = deadline();
-    let mut first = store
-        .begin(TenantId(Uuid::from_u128(1)), d)
-        .await
-        .expect("begin");
+    let busy = TenantId(Uuid::from_u128(1));
+    let mut first = store.begin(busy, d).await.expect("begin");
     assert_eq!(first.lock_head().await, Ok(Seq(0)));
+    // More writers of the busy tenant than there are connections.
+    let waiting = (0..2 * POOL.get()).map(|_| {
+        let store = store.clone();
+        tokio::spawn(async move { store.begin(busy, d).await?.lock_head().await })
+    });
+    let waiting = waiting.collect::<Vec<_>>();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let soon = Deadline(Instant::now() + Duration::from_secs(2));
     let mut second = store
-        .begin(TenantId(Uuid::from_u128(2)), d)
+        .begin(TenantId(Uuid::from_u128(2)), soon)
         .await
         .expect("begin");
     assert_eq!(second.lock_head().await, Ok(Seq(0)));
+    assert!(waiting.iter().all(|writer| !writer.is_finished()));
+
+    drop(first);
+    for writer in waiting {
+        assert_eq!(writer.await.expect("writer task"), Ok(Seq(0)));
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_replaces_lost_connections() {
+    use tuskdb_store::postgres::PostgresStore;
+
+    let fixture = server::Database::new();
+    let location = fixture.location();
+    let store = PostgresStore::open(location, TestClock, session_ids(), POOL, WRITER_WAIT)
+        .await
+        .expect("open database");
+    let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
+    let reads = async || {
+        let reads = (0..POOL.get()).map(|_| store.applied_head(tenant, d));
+        let heads = join_all(reads).await;
+        assert!(heads.iter().all(|head| head == &Ok(None)), "{heads:?}");
+    };
+    // As a restart of the server does, end the session of every pooled connection.
+    let restart = || {
+        fixture.execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+        );
+    };
+    reads().await;
+    restart();
+    reads().await;
+    restart();
+    let mut tx = store.begin(tenant, d).await.expect("begin");
+    assert_eq!(tx.lock_head().await, Ok(Seq(0)));
 }
 
 /// A writer that waited for the lock must see what the holder committed.
@@ -627,6 +673,13 @@ async fn postgres_stops_abandoned_statements() {
     let tenant = TenantId(Uuid::from_u128(1));
     let after = |time| Deadline(Instant::now() + time);
     let short = Duration::from_millis(300);
+    assert_eq!(store.applied_head(tenant, after(HOUR)).await, Ok(None));
+    fixture.execute(
+        "CREATE TABLE pooled AS SELECT pid FROM pg_stat_activity
+         WHERE datname = current_database() AND backend_type = 'client backend'
+         AND pid <> pg_backend_pid()",
+    );
+    assert_eq!(fixture.rows(&["pooled"]), 1);
     let read = store.read(tenant, Seq(1), 1, after(short)).await;
     assert!(matches!(read, Err(FeedError::Timeout(_))), "{read:?}");
     // The only connection is free again long before the minute is over.
@@ -636,4 +689,13 @@ async fn postgres_stops_abandoned_statements() {
     assert!(tokio::time::timeout(short, read).await.is_err());
     let head = store.applied_head(tenant, after(Duration::from_secs(20)));
     assert_eq!(head.await, Ok(None));
+    // The server may act on a cancel request late, so no other request got the connection
+    // it was sent for.
+    let closed = async {
+        while fixture.rows(&["pooled JOIN pg_stat_activity USING (pid)"]) > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let closed = tokio::time::timeout(Duration::from_secs(10), closed).await;
+    assert!(closed.is_ok(), "the interrupted connection is still open");
 }

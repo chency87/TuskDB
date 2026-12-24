@@ -373,6 +373,9 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | The re-anchoring worker dies or falls behind | Mid-run | Anchors keep their last status; the worker resumes from its feed cursor and each status commits once; commits and reads continue | I2 |
 | Connection to PostgreSQL lost | During a transaction | Requests fail within their deadline; no partial commit | I2, I3 |
 | Duplicate and reordered messages | Simulated network | Effects applied once per seq | I2, I8 |
+| PostgreSQL ends every pooled connection | Between two requests | The next read and the next commit succeed on new connections | — |
+| A request stops waiting for a PostgreSQL statement | While the statement runs | The connection is free again at once, and no other request receives the late cancellation | — |
+| Many writers of one tenant wait for its head lock | On PostgreSQL, more writers than connections | A commit of another tenant and every read proceed without waiting | — |
 | Single binary killed during a commit | Inside the SQLite transaction | After the restart that commit landed once or not at all; seq has no gap | I2, I3 |
 | The database is restored to an earlier point | The whole node | Commits after that point are gone. A consumer whose last commit is gone gets feed\_truncated and rebuilds | I2 |
 

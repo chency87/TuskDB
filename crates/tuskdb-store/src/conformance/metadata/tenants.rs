@@ -17,8 +17,8 @@ use crate::model::{
 use crate::traits::{CommitTx, Read, StoreError};
 
 use super::{
-    AUTHOR, PAGE, Provider, access, at, caller, catalog, direct, name, page, put, record, register,
-    setup,
+    AUTHOR, PAGE, Provider, SOURCE, access, at, caller, catalog, direct, name, page, put, record,
+    register, setup,
 };
 
 const LEFT: TenantId = TenantId(Uuid::from_u128(21));
@@ -301,6 +301,11 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
         .open_session(&caller, lease, d)
         .await
         .expect("session");
+    let early = Entry {
+        id: SOURCE,
+        slug: name("early"),
+        ..marked(COUNTED)
+    };
     for n in 2..=12 {
         let mut next = catalog();
         next.version = CatalogVersion(n);
@@ -314,10 +319,13 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
         record.base = session.base;
         record.seen_own = (2..n).map(Seq).collect();
         tx.put_commit(&record).await.expect("stage history");
-        let changes = [
+        let mut changes = vec![
             RowChange::Catalog(Arc::new(next)),
             put(Row::Entry(marked(COUNTED))),
         ];
+        if n <= 8 {
+            changes.push(put(Row::Entry(early.clone())));
+        }
         tx.write(Seq(n), &changes).await.expect("stage rows");
         let event = event(COUNTED, n);
         tx.append_outbox(&event).await.expect("stage event");
@@ -328,6 +336,20 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
     assert_eq!(latest.version, CatalogVersion(12));
     let own = store.own_commits(COUNTED, session.id, Seq(1), d).await;
     assert_eq!(own, Ok((2..=12).map(Seq).collect()));
+    // Commits 4 to 9 lie between the own ones, but this reader has not seen them.
+    let seen = Snapshot {
+        tenant: COUNTED,
+        base: Seq(1),
+        own: vec![Seq(3), Seq(10)],
+    };
+    let read = Read {
+        snapshot: &seen,
+        caller: &caller,
+    };
+    for (id, newest) in [(PAGE, 10), (SOURCE, 3)] {
+        let found = store.entry(read, id, d).await.expect("read");
+        assert_eq!(found.map(|row| row.at), Some(at(newest)));
+    }
     store.prune(COUNTED, Seq(3), d).await.expect("prune");
     assert_eq!(store.oldest_retained(COUNTED, d).await, Ok(Seq(3)));
     let mut tx = store.begin(COUNTED, d).await.expect("begin");

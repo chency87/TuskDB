@@ -54,8 +54,9 @@ impl<C, G, D: Driver> Store<C, G, D> {
     ///   commit keeps its connection from `lock_head` until it commits or drops.
     ///   Writers use at most one connection on SQLite and DuckDB and all but one on
     ///   PostgreSQL, so waiting writers never block reads unless `pool_size` is 1.
-    /// * `writer_wait` - How long a writer waits for its turn in this process, and then
-    ///   for the head lock, before failing with Unavailable, in whole milliseconds from 1 to `i32::MAX`; other values are
+    /// * `writer_wait` - How long a writer waits in this process, for the other writers of
+    ///   its tenant and then for its turn, and after that for the head lock, before failing
+    ///   with Unavailable, in whole milliseconds from 1 to `i32::MAX`; other values are
     ///   clamped. A request whose deadline passes first returns then, but its
     ///   connection stays borrowed until the wait ends.
     ///
@@ -122,7 +123,7 @@ async fn with_writer<T: Send + 'static, D: Driver>(
     clock: &impl Clock,
     d: Deadline,
     tenant: TenantId,
-    writer: Lease<D>,
+    mut writer: Lease<D>,
     work: impl FnOnce(&dyn Sql) -> Result<T> + Send + 'static,
 ) -> Result<(Lease<D>, Result<T>)> {
     awaited::<D, _>(clock, d, move |stop| {
