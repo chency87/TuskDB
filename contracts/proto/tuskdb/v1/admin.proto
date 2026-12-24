@@ -99,25 +99,12 @@ message IssueCredential {
 message Grant {
   string principal_id = 1;
   string permission = 2;
-  oneof scope {
-    bool tenant = 3;
-    string kind = 4;
-    string access_label = 5;
-  }
-}
-message KindSchema {
-  string kind = 1;
-  google.protobuf.Struct schema = 2;
-  repeated string interfaces = 3;
-  string mode = 4;
-}
-message RelationType {
-  string name = 1;
-  repeated string from_kinds = 2;
-  repeated string to_kinds = 3;
-  string strength = 4;
-  bool symmetric = 5;
-  optional string inverse_display_name = 6;
+  // Every kind and label. Otherwise the grant covers entries of one kind with one label.
+  bool tenant = 3;
+  // Every kind if absent.
+  optional string kind = 4;
+  // The label `default` if absent, as for a new entry.
+  optional string access_label = 5;
 }
 message RevokeCredential {
   string principal_id = 1;

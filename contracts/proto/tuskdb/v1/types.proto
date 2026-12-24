@@ -2,6 +2,8 @@ syntax = "proto3";
 
 package tuskdb.v1;
 
+import "google/protobuf/struct.proto";
+
 message CommitRef {
   uint64 seq = 1;
   string id = 2;
@@ -80,6 +82,22 @@ message PageBox {
   double y = 5;
   double width = 6;
   double height = 7;
+}
+
+// Definitions in a tenant's catalog. An administrator sets them and describe returns them.
+message KindSchema {
+  string kind = 1;
+  google.protobuf.Struct schema = 2;
+  repeated string interfaces = 3;
+  string mode = 4;
+}
+message RelationType {
+  string name = 1;
+  repeated string from_kinds = 2;
+  repeated string to_kinds = 3;
+  string strength = 4;
+  bool symmetric = 5;
+  optional string inverse_display_name = 6;
 }
 
 // Structured gRPC error detail. HTTP/JSON carries the same names.

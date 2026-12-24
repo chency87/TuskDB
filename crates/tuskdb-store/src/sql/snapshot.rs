@@ -394,15 +394,18 @@ fn listed(query: &mut Query, listing: &Listing) -> String {
     }
 }
 
-fn placeholders(query: &mut Query, values: &BTreeSet<&Name>) -> String {
-    if values.is_empty() {
-        return "NULL".to_owned();
+/// Predicate that the current kind of the entry is one of these, or any for None.
+fn among(query: &mut Query, kinds: Option<&BTreeSet<&Name>>) -> String {
+    let Some(kinds) = kinds else {
+        return "1 = 1".to_owned();
+    };
+    let kinds = kinds.iter().map(|kind| query.bind(kind.as_str()));
+    let kinds: Vec<_> = kinds.collect();
+    if kinds.is_empty() {
+        "1 = 0".to_owned()
+    } else {
+        format!("l.kind IN ({})", kinds.join(","))
     }
-    values
-        .iter()
-        .map(|value| query.bind(value.as_str()))
-        .collect::<Vec<_>>()
-        .join(",")
 }
 
 impl<'a> View<'a> {
@@ -470,16 +473,19 @@ impl<'a> View<'a> {
             return access.clone();
         }
         // A tombstone has an empty kind and never passes.
-        let kinds = match &self.access.kinds {
-            Some(kinds) => format!(" AND l.kind IN ({})", placeholders(query, kinds)),
-            None => String::new(),
-        };
-        let labels = match &self.access.labels {
-            Some(labels) => format!(" AND l.label IN ({})", placeholders(query, labels)),
-            None => String::new(),
+        let covered = match &self.access {
+            Allowed::EveryLabel(kinds) => among(query, kinds.as_ref()),
+            Allowed::Labels(labels) if labels.is_empty() => "1 = 0".to_owned(),
+            Allowed::Labels(labels) => {
+                let pairs = labels.iter().map(|(label, kinds)| {
+                    let label = query.bind(label.as_str());
+                    format!("(l.label = {label} AND {})", among(query, kinds.as_ref()))
+                });
+                format!("({})", pairs.collect::<Vec<_>>().join(" OR "))
+            }
         };
         let access = format!(
-            "e.kind <> ''{kinds}{labels}
+            "e.kind <> '' AND {covered}
              AND NOT EXISTS (SELECT 1 FROM erased z
                              WHERE z.tenant_id = ?1 AND z.entry_id = e.source_id)"
         );

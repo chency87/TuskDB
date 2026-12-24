@@ -3,7 +3,7 @@
 
 use tuskdb_blob::traits::{BlobError, BlobStore, ByteStream};
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{BlobKey, Deadline, SessionId};
+use tuskdb_common::model::{BlobKey, Deadline, SessionId, UploadId};
 use tuskdb_contracts::v1::{ErrorKind, PutBlobResponse, PutBlobStart};
 use tuskdb_store::traits::StoreError;
 
@@ -17,7 +17,9 @@ impl<M: Metadata, B: BlobStore, C: Clock, G> Service<M, B, C, G>
 where
     G: Fn() -> uuid::Uuid + Send + Sync + 'static,
 {
-    /// Store the bytes of an upload as they arrive.
+    /// Store the bytes of an upload as they arrive. The answer has the ID by which commits
+    /// and captures name them. It stands for the bytes, so only someone who sent all of them
+    /// gets it, and they can pass it on.
     ///
     /// # Arguments
     ///
@@ -48,7 +50,9 @@ where
                 .map_err(|_| ErrorKind::SessionExpired)?;
             let session = self.store.session(&caller, SessionId(session), d).await?;
             let size = start.size;
-            self.hold(&[key], session.expires, d).await?;
+            let id = UploadId((self.ids)());
+            let id = self.store.hold_upload(key, id, session.expires, d).await;
+            let id = id.map_err(held)?;
             let stored = self.blobs.put_if_absent(&key, body, size, d).await;
             stored.map_err(|error| match error {
                 BlobError::Digest | BlobError::Length => {
@@ -59,6 +63,7 @@ where
             Ok(PutBlobResponse {
                 sha256: address(&key.sha256),
                 size,
+                upload: id.0.to_string(),
             })
         }
     }
@@ -74,11 +79,15 @@ where
         let Some(first) = uploads.first() else {
             return Ok(());
         };
-        let held = self.store.hold_blobs(first.tenant, uploads, until, d).await;
-        held.map_err(|error| match error {
-            // The same bytes are being deleted. They can be stored again right after.
-            StoreError::MissingBlob => ErrorKind::Overloaded.into(),
-            other => Failure::from(other),
-        })
+        let done = self.store.hold_blobs(first.tenant, uploads, until, d).await;
+        done.map_err(held)
+    }
+}
+
+fn held(error: StoreError) -> Failure {
+    match error {
+        // The same bytes are being deleted. They can be stored again right after.
+        StoreError::MissingBlob => ErrorKind::Overloaded.into(),
+        other => other.into(),
     }
 }

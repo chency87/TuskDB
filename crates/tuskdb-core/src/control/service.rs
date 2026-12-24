@@ -83,10 +83,7 @@ fn key(text: String) -> Result<Name, Failure> {
 /// Administration is of a whole tenant, so a narrower grant or key does not count.
 fn authorize(caller: &Caller, access: Option<&Access>) -> Result<(), Failure> {
     match allowed(caller, access, Permission::Admin)? {
-        Allowed {
-            kinds: None,
-            labels: None,
-        } => Ok(()),
+        Allowed::EveryLabel(None) => Ok(()),
         _ => Err(ErrorKind::PermissionDenied.into()),
     }
 }

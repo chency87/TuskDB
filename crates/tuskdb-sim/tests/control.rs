@@ -339,6 +339,73 @@ async fn administrators_stay_inside_their_tenant() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_grant_names_a_kind_and_a_label() {
+    let world = world().await;
+    let operator = world.operator().await;
+    let (_, admin) = world.tenant(&operator, "acme").await;
+    let note = json!({"define_kind": {"kind": "Note", "schema": {}, "mode": "off"}});
+    for change in [page(), note, json!({"define_label": "secret"})] {
+        world.change(&admin, change).await.expect("definition");
+    }
+    let write = |mut grant: Value| {
+        grant["permission"] = "write".into();
+        grant
+    };
+    // Without a label a grant is on `default`, and without a kind on every kind.
+    let pages = [
+        json!({"kind": "Page"}),
+        json!({"kind": "Page", "access_label": "secret"}),
+        json!({"kind": "Note"}),
+    ];
+    let every = [json!({"access_label": "secret"})];
+    for (name, grants, expected) in [
+        ("pages", &pages[..], [true, true, true, false]),
+        ("every", &every[..], [false, true, false, true]),
+    ] {
+        let grants: Vec<_> = grants.iter().cloned().map(write).collect();
+        let key = json!([{"permission": "write"}]);
+        let key = world.account(&admin, &grants, key).await;
+        let mut written = Vec::new();
+        for (kind, label) in [
+            ("Page", "default"),
+            ("Page", "secret"),
+            ("Note", "default"),
+            ("Note", "secret"),
+        ] {
+            let slug = format!("{name}-{kind}-{label}").to_lowercase();
+            let put = json!({"put": {"slug": slug, "kind": kind, "access_label": label}});
+            let commit = json!({"base": {"seq": 0}, "updates": [put]});
+            let answer = world.send(&key, commit).await;
+            written.push(match answer {
+                Ok(_) => true,
+                Err(refused) => {
+                    assert_eq!(refused.kind(), ErrorKind::PermissionDenied);
+                    false
+                }
+            });
+        }
+        assert_eq!(written, expected, "{name}");
+    }
+
+    let account = json!({"create_principal": {"display_name": "Agent"}});
+    let account = world.change(&admin, account).await.expect("account");
+    for (scope, expected) in [
+        (json!({}), ErrorKind::InvalidUpdate),
+        (
+            json!({"tenant": true, "kind": "Page"}),
+            ErrorKind::InvalidUpdate,
+        ),
+        (json!({"kind": "Other"}), ErrorKind::NotFound),
+        (json!({"access_label": "other"}), ErrorKind::NotFound),
+    ] {
+        let mut grant = write(scope.clone());
+        grant["principal_id"] = account.assigned_id.clone().into();
+        let refused = world.change(&admin, json!({ "grant": grant })).await;
+        assert_eq!(kind(refused), expected, "{scope}");
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn keys_and_accounts_can_be_withdrawn() {
     let world = world().await;
     let operator = world.operator().await;

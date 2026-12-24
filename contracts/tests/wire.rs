@@ -31,7 +31,7 @@ fn northwind_commit_round_trips_through_json_and_protobuf() {
 fn alternatives_are_exclusive_and_caller_identity_is_out_of_band() {
     for input in [
         json!({"base": {"seq": 41}, "session": "s-17"}),
-        json!({"updates": [{"put": {"body": "hello", "blob": "sha256:abc"}}]}),
+        json!({"updates": [{"put": {"body": "hello", "upload": "up_71"}}]}),
     ] {
         assert!(serde_json::from_value::<CommitRequest>(input).is_err());
     }
@@ -174,6 +174,8 @@ fn read_query_and_feed_examples_preserve_results() {
     let (req, res) = example("search", 0);
     round_trip::<SearchRequest>(req);
     round_trip::<SearchResponse>(res);
+    let (_, described) = SPEC.split_once("GET /v1/describe\n\n200 OK\n").unwrap();
+    round_trip::<DescribeResponse>(described.split("```").next().unwrap());
     let (req, res) = example("provenance", 0);
     round_trip::<ProvenanceRequest>(req);
     round_trip::<ProvenanceResponse>(res);

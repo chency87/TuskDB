@@ -1,6 +1,6 @@
 //! Store the bodies of a commit before its transaction, so no upload holds the head lock.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use bytes::{Bytes, BytesMut};
 use futures_util::{StreamExt, TryStreamExt, stream};
@@ -9,10 +9,10 @@ use sha2::{Digest, Sha256};
 use tuskdb_blob::traits::{BlobStore, bytes};
 use tuskdb_common::blocks;
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{BlobKey, BlockRange, Deadline, MappedBlock, TenantId};
+use tuskdb_common::model::{BlobKey, BlockRange, Deadline, MappedBlock, TenantId, UploadId};
 use tuskdb_contracts::v1::{ErrorKind, PageBox, TextLayout};
 
-use super::request::{Content, Extract, Update};
+use super::request::{Content, Put, Update};
 use super::service::Service;
 use crate::Metadata;
 use crate::failure::Failure;
@@ -40,16 +40,26 @@ where
         updates: &[Update],
         d: Deadline,
     ) -> Result<Vec<Stored>, Failure> {
-        self.check_size(tenant, updates, d).await?;
+        let uploads = self.find_uploads(tenant, named(updates), d).await?;
+        self.check_size(updates, &uploads, d).await?;
+        let uploads = &uploads;
         let mut hashing = Vec::with_capacity(updates.len());
         for update in updates {
             hashing.push(async move {
                 match update {
                     Update::Put(put) => {
-                        self.hash(tenant, put.content.clone(), put.blocks.clone(), d)
-                            .await
+                        let (content, uploaded) = match &put.content {
+                            Content::Uploaded(id) => (Bytes::new(), Some(uploads[id])),
+                            Content::Inline(body) => (body.clone(), None),
+                            Content::None => return Ok(Stored::default()),
+                        };
+                        let blocks = put.blocks.clone();
+                        self.hash(tenant, (content, uploaded), blocks, d).await
                     }
-                    Update::PutRepresentation(made) => self.check_text(tenant, made, d).await,
+                    Update::PutRepresentation(made) => {
+                        let layout = made.layout.map(|id| uploads[&id]);
+                        self.check_text(uploads[&made.text], layout, d).await
+                    }
                     _ => Ok(Stored::default()),
                 }
             });
@@ -68,35 +78,53 @@ where
         Ok(stored)
     }
 
+    /// Find the bytes of the uploads that a request names.
+    pub(super) async fn find_uploads(
+        &self,
+        tenant: TenantId,
+        named: impl IntoIterator<Item = UploadId>,
+        d: Deadline,
+    ) -> Result<HashMap<UploadId, BlobKey>, Failure> {
+        let named: HashSet<_> = named.into_iter().collect();
+        let named: Vec<_> = named.into_iter().collect();
+        if named.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let found = self.store.uploads(tenant, &named, d).await?;
+        let found = named.into_iter().zip(found).map(|(id, key)| {
+            let missing = || {
+                let hint = format!("no upload {:?}", id.0.to_string());
+                Failure::from(ErrorKind::BlobMissing).hint(hint)
+            };
+            Ok((id, key.ok_or_else(missing)?))
+        });
+        found.collect()
+    }
+
     /// Bound what the commit names before reading or writing any of it.
     async fn check_size(
         &self,
-        tenant: TenantId,
         updates: &[Update],
+        uploads: &HashMap<UploadId, BlobKey>,
         d: Deadline,
     ) -> Result<(), Failure> {
-        let mut total = 0_u64;
+        let inline = updates.iter().map(|update| match update {
+            Update::Put(Put {
+                content: Content::Inline(body),
+                ..
+            }) => body.len() as u64,
+            _ => 0,
+        });
+        let total: u64 = inline.sum();
         // Each update that names an upload reads it again.
-        let mut named: HashMap<[u8; 32], u64> = HashMap::new();
-        for update in updates {
-            match update {
-                Update::Put(put) => match &put.content {
-                    Content::Inline(body) => total += body.len() as u64,
-                    Content::Uploaded(sha256) => *named.entry(*sha256).or_default() += 1,
-                    Content::None => {}
-                },
-                Update::PutRepresentation(made) => {
-                    for sha256 in made.layout.iter().chain([&made.text]) {
-                        *named.entry(*sha256).or_default() += 1;
-                    }
-                }
-                _ => {}
-            }
+        let mut times: HashMap<BlobKey, u64> = HashMap::new();
+        for id in named(updates) {
+            *times.entry(uploads[&id]).or_default() += 1;
         }
-        let mut sizes = Vec::with_capacity(named.len());
-        for (sha256, times) in named {
+        let mut sizes = Vec::with_capacity(times.len());
+        for (key, times) in times {
             sizes.push(async move {
-                let size = self.size(&BlobKey { tenant, sha256 }, d).await?;
+                let size = self.size(&key, d).await?;
                 Ok::<_, Failure>(size.saturating_mul(times))
             });
         }
@@ -109,29 +137,27 @@ where
         Ok(())
     }
 
+    /// Hash a body that came with the request, or the blocks of an uploaded one.
     async fn hash(
         &self,
         tenant: TenantId,
-        content: Content,
+        (mut body, uploaded): (Bytes, Option<BlobKey>),
         ranges: Vec<BlockRange>,
         d: Deadline,
     ) -> Result<Stored, Failure> {
-        let (sha256, body) = match content {
-            Content::None => return Ok(Stored::default()),
-            Content::Inline(body) => (None, body),
-            // A body without blocks need not be text, and nothing in it is hashed.
-            Content::Uploaded(sha256) if ranges.is_empty() => (Some(sha256), Bytes::new()),
-            Content::Uploaded(sha256) => {
-                let body = self.whole(&BlobKey { tenant, sha256 }, d).await?;
-                (Some(sha256), body)
-            }
-        };
+        // A body without blocks need not be text, and nothing in it is hashed.
+        if let Some(key) = uploaded.filter(|_| !ranges.is_empty()) {
+            body = self.whole(&key, d).await?;
+        }
         blocking(move || {
-            let sha256 = sha256.unwrap_or_else(|| Sha256::digest(&body).into());
+            let key = uploaded.unwrap_or_else(|| BlobKey {
+                tenant,
+                sha256: Sha256::digest(&body).into(),
+            });
             let blocks = blocks::map(&body, ranges)
                 .map_err(|error| Failure::from(ErrorKind::InvalidUpdate).hint(error.to_string()))?;
             Ok(Stored {
-                body: Some(BlobKey { tenant, sha256 }),
+                body: Some(key),
                 blocks,
                 layout: None,
             })
@@ -143,12 +169,10 @@ where
     /// extractor's business.
     async fn check_text(
         &self,
-        tenant: TenantId,
-        made: &Extract,
+        text: BlobKey,
+        layout: Option<BlobKey>,
         d: Deadline,
     ) -> Result<Stored, Failure> {
-        let key = |sha256| BlobKey { tenant, sha256 };
-        let (text, layout) = (key(made.text), made.layout.map(key));
         let body = self.whole(&text, d).await?;
         let pages = match &layout {
             Some(layout) => Some(self.whole(layout, d).await?),
@@ -202,6 +226,21 @@ where
         puts.try_for_each(|_| async { Ok(()) }).await?;
         Ok(())
     }
+}
+
+/// The uploads that the updates name, each as often as it is named.
+fn named(updates: &[Update]) -> impl Iterator<Item = UploadId> {
+    updates
+        .iter()
+        .flat_map(|update| match update {
+            Update::Put(Put {
+                content: Content::Uploaded(id),
+                ..
+            }) => [Some(*id), None],
+            Update::PutRepresentation(made) => [Some(made.text), made.layout],
+            _ => [None, None],
+        })
+        .flatten()
 }
 
 /// Every box places some whole characters of the text inside a page.

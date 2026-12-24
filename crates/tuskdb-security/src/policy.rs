@@ -17,10 +17,13 @@ use tuskdb_common::model::{
 pub enum Target {
     /// Every kind and every label.
     Tenant,
-    /// Entries of one kind.
-    Kind(Name),
-    /// Entries with one current label.
-    Label(Name),
+    /// Entries of one kind, or of every kind, with one current label.
+    Entries {
+        /// The kind, or None for every kind.
+        kind: Option<Name>,
+        /// The label.
+        label: Name,
+    },
 }
 
 /// One permission on one target.
@@ -70,28 +73,32 @@ pub struct Access {
 #[error("access denied")]
 pub struct Denied;
 
-/// Entries that a permission covers. An entry needs both an allowed kind and an allowed
-/// current label.
+/// Entries that a permission covers, by current kind and label. The kinds are those within
+/// the credential's scope, or None for every kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Allowed<'a> {
-    /// Allowed kinds within the credential's scope, or None for every kind.
-    pub kinds: Option<BTreeSet<&'a Name>>,
-    /// Allowed labels, or None for every label.
-    pub labels: Option<BTreeSet<&'a Name>>,
+pub enum Allowed<'a> {
+    /// These kinds with any label.
+    EveryLabel(Option<BTreeSet<&'a Name>>),
+    /// The kinds that go with each label. No set of kinds is empty.
+    Labels(BTreeMap<&'a Name, Option<BTreeSet<&'a Name>>>),
 }
 
 impl Allowed<'_> {
     /// Return whether an entry of this kind and current label is covered.
     pub fn covers(&self, kind: &Name, label: &Name) -> bool {
-        let within =
-            |names: &Option<BTreeSet<_>>, name| names.as_ref().is_none_or(|n| n.contains(name));
-        within(&self.kinds, kind) && within(&self.labels, label)
+        let kinds = match self {
+            Self::EveryLabel(kinds) => Some(kinds),
+            Self::Labels(labels) => labels.get(label),
+        };
+        kinds.is_some_and(|kinds| kinds.as_ref().is_none_or(|kinds| kinds.contains(kind)))
     }
 
-    /// Return whether no entry can be covered, because no kind or no label is.
+    /// Return whether no entry can be covered.
     pub fn is_empty(&self) -> bool {
-        let none = |names: &Option<BTreeSet<_>>| names.as_ref().is_some_and(BTreeSet::is_empty);
-        none(&self.kinds) || none(&self.labels)
+        match self {
+            Self::EveryLabel(kinds) => kinds.as_ref().is_some_and(BTreeSet::is_empty),
+            Self::Labels(labels) => labels.is_empty(),
+        }
     }
 }
 
@@ -146,37 +153,30 @@ pub fn allowed<'a>(
     if barred {
         return Err(Denied);
     }
-    let mut kinds = Some(BTreeSet::new());
-    let mut labels = Some(BTreeSet::new());
+    let scoped = || match scope {
+        Kinds::Every => None,
+        Kinds::Only(kinds) => Some(kinds.iter().collect::<BTreeSet<_>>()),
+    };
+    let mut labels = BTreeMap::new();
     let grants = access.iter().flat_map(|access| access.grants.values());
     for grant in grants.filter(|grant| grant.permission == permission) {
-        match &grant.target {
-            Target::Tenant => {
-                kinds = match scope {
-                    Kinds::Every => None,
-                    Kinds::Only(scoped) => Some(scoped.iter().collect()),
-                };
-                labels = None;
-            }
-            Target::Kind(kind) => {
-                let scoped = match scope {
-                    Kinds::Every => true,
-                    Kinds::Only(scoped) => scoped.contains(kind),
-                };
-                if let Some(kinds) = &mut kinds
-                    && scoped
-                {
-                    kinds.insert(kind);
-                }
-            }
-            Target::Label(label) => {
-                if let Some(labels) = &mut labels {
-                    labels.insert(label);
-                }
-            }
+        let (kind, label) = match &grant.target {
+            Target::Tenant => return Ok(Allowed::EveryLabel(scoped())),
+            Target::Entries { kind, label } => (kind, label),
+        };
+        let kinds = match (kind, scope) {
+            (None, _) => scoped(),
+            (Some(kind), Kinds::Only(kinds)) if !kinds.contains(kind) => continue,
+            (Some(kind), _) => Some([kind].into()),
+        };
+        let known = labels.entry(label).or_insert_with(|| Some(BTreeSet::new()));
+        match (known, kinds) {
+            (Some(known), Some(kinds)) => known.extend(kinds),
+            (known, _) => *known = None,
         }
     }
-    Ok(Allowed { kinds, labels })
+    labels.retain(|_, kinds| kinds.as_ref().is_none_or(|kinds| !kinds.is_empty()));
+    Ok(Allowed::Labels(labels))
 }
 
 #[cfg(test)]
@@ -192,6 +192,13 @@ mod tests {
 
     fn name(value: &str) -> Name {
         Name::new(value).expect("valid name")
+    }
+
+    fn on(kind: Option<&str>, label: &str) -> Target {
+        Target::Entries {
+            kind: kind.map(name),
+            label: name(label),
+        }
     }
 
     fn only(kinds: &[&str]) -> Kinds {
@@ -228,13 +235,43 @@ mod tests {
     }
 
     #[test]
+    fn grants_do_not_combine() {
+        use Permission::Read;
+        let every = caller([(Read, Kinds::Every)]);
+        let some = caller([(Read, only(&["Summary", "Note"]))]);
+        let access = access(&[
+            (Read, on(Some("Page"), "public")),
+            (Read, on(Some("Summary"), "public")),
+            (Read, on(Some("Page"), "secret")),
+            (Read, on(None, "team")),
+            (Read, on(Some("Page"), "team")),
+        ]);
+        for (caller, expected) in [
+            (&every, [true, true, true, false, true, true]),
+            (&some, [false, true, false, false, false, true]),
+        ] {
+            let allowed = allowed(caller, Some(&access), Read).expect("reader");
+            let covered = [
+                ("Page", "public"),
+                ("Summary", "public"),
+                ("Page", "secret"),
+                // One grant has the kind and another the label.
+                ("Summary", "secret"),
+                ("Page", "team"),
+                ("Note", "team"),
+            ];
+            let covered = covered.map(|(kind, label)| allowed.covers(&name(kind), &name(label)));
+            assert_eq!(covered, expected);
+        }
+    }
+
+    #[test]
     fn an_entry_needs_a_granted_kind_in_scope_and_a_granted_label() {
         use Permission::Read;
         let caller = caller([(Read, only(&["Page", "Secret"]))]);
         let access = access(&[
-            (Read, Target::Kind(name("Page"))),
-            (Read, Target::Kind(name("Summary"))),
-            (Read, Target::Label(name("public"))),
+            (Read, on(Some("Page"), "public")),
+            (Read, on(Some("Summary"), "public")),
         ]);
         let allowed = allowed(&caller, Some(&access), Read).expect("reader");
         assert!(allowed.covers(&name("Page"), &name("public")));
@@ -250,8 +287,8 @@ mod tests {
         use Permission::Read;
         let caller = caller([(Read, only(&["Page", "Secret"]))]);
         for targets in [
-            [Target::Tenant, Target::Label(name("public"))],
-            [Target::Label(name("public")), Target::Tenant],
+            [Target::Tenant, on(None, "public")],
+            [on(None, "public"), Target::Tenant],
         ] {
             let access = access(&targets.map(|target| (Read, target)));
             let allowed = allowed(&caller, Some(&access), Read).expect("reader");
@@ -278,10 +315,7 @@ mod tests {
     fn a_credential_never_exceeds_its_principals_grants() {
         use Permission::{Read, Write};
         let wide = caller([(Read, Kinds::Every), (Write, Kinds::Every)]);
-        let access = access(&[
-            (Read, Target::Kind(name("Page"))),
-            (Read, Target::Label(name("public"))),
-        ]);
+        let access = access(&[(Read, on(Some("Page"), "public"))]);
         let reads = allowed(&wide, Some(&access), Read).expect("reader");
         assert!(reads.covers(&name("Page"), &name("public")));
         assert!(!reads.covers(&name("Secret"), &name("public")));
@@ -306,10 +340,11 @@ mod tests {
         let nothing = allowed(&caller, None, Permission::Read).expect("no grants");
         assert!(!nothing.covers(&name("Page"), &name("public")));
         assert!(nothing.is_empty());
-        // A kind without a label covers nothing either.
-        let kind = access(&[(Permission::Read, Target::Kind(name("Page")))]);
-        let kind = allowed(&caller, Some(&kind), Permission::Read).expect("one grant");
-        assert!(kind.is_empty());
+        // A grant outside the credential's scope covers nothing either.
+        let narrow = self::caller([(Permission::Read, only(&["Note"]))]);
+        let page = access(&[(Permission::Read, on(Some("Page"), "public"))]);
+        let page = allowed(&narrow, Some(&page), Permission::Read).expect("one grant");
+        assert!(page.is_empty());
         let tenant = access(&[(Permission::Read, Target::Tenant)]);
         let tenant = allowed(&caller, Some(&tenant), Permission::Read).expect("reader");
         assert!(!tenant.is_empty());

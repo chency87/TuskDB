@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use pbjson_types::value::Kind;
 use pbjson_types::{Struct, Timestamp};
 use serde_json::{Map, Number, Value};
-use tuskdb_common::model::{CommitId, CommitRef, EntryId, Name, Seq, SessionId};
+use tuskdb_common::model::{CommitId, CommitRef, EntryId, Name, Seq, SessionId, UploadId};
 use tuskdb_contracts::v1::{self, ErrorKind, commit_selector, entry_ref};
 use tuskdb_store::model::EntryRef;
 use uuid::Uuid;
@@ -25,12 +25,18 @@ pub(crate) fn invalid(hint: impl Into<String>) -> Failure {
     Failure::from(ErrorKind::InvalidUpdate).hint(hint)
 }
 
-/// Read a blob address, with or without the name of its hash.
+/// Read the hash that an upload states, with or without the name of the hash.
 pub(crate) fn sha256(text: &str) -> Result<[u8; 32], Failure> {
     let hex = text.strip_prefix("sha256:").unwrap_or(text);
     let mut sha256 = [0; 32];
     hex::decode_to_slice(hex, &mut sha256).map_err(|_| invalid("malformed blob"))?;
     Ok(sha256)
+}
+
+/// Read the ID of an upload. Any other text, such as a hash, names no upload.
+pub(crate) fn upload(text: &str) -> Result<UploadId, Failure> {
+    let missing = |_| Failure::from(ErrorKind::BlobMissing).hint(format!("no upload {text:?}"));
+    text.parse().map(UploadId).map_err(missing)
 }
 
 /// Write a blob address as the interface does.

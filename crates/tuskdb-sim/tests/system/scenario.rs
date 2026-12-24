@@ -275,7 +275,6 @@ pub async fn a_tenant_is_set_up<M: Metadata>(tusk: &Deployment<M>) -> Cast {
         json!({"kind": "Concept"}),
         json!({"kind": "Summary"}),
         json!({"kind": "Source"}),
-        json!({"access_label": "default"}),
     ];
     let (_, guest) = account("Guest", &["read", "write"], &open).await;
     let (auditor, reader) = account("Auditor", &["read"], &all).await;
@@ -303,7 +302,7 @@ async fn a_file_becomes_a_source<M: Metadata>(tusk: &Deployment<M>, cast: &Cast)
         .put_blob(&cast.connector, &session, (wrong.0, wrong.0.len()), wrong.1)
         .await;
     assert_eq!(kind(refused), ErrorKind::InvalidUpdate);
-    let file = |blob: String| json!({"files": [{"origin": ORIGIN, "media_type": "application/pdf", "blob": blob}]});
+    let file = |upload: String| json!({"files": [{"origin": ORIGIN, "media_type": "application/pdf", "upload": upload}]});
     let missing = tusk
         .call(&cast.connector, "capture", once(file(address(REPORT[0]))))
         .await;
@@ -747,6 +746,22 @@ async fn what_is_confidential_stays_so<M: Metadata>(tusk: &Deployment<M>, cast: 
         kind(write(tusk, &cast.guest, cite).await),
         ErrorKind::NotFound
     );
+    // Someone who saw the hash before the page was closed cannot open its text with it.
+    let request = json!({"entry": {"name": "merger"}});
+    let seen = tusk.call(&cast.reader, "read", request).await;
+    let hash = text(&seen.expect("reader")["blob"]);
+    let named = async |upload: &str| {
+        let page = json!([{"put": {"slug": "leak", "kind": "Summary", "upload": upload}}]);
+        write(tusk, &cast.guest, page).await
+    };
+    let unknown = address(b"never stored");
+    for hash in [&hash, &unknown] {
+        assert_eq!(kind(named(hash).await), ErrorKind::BlobMissing);
+    }
+    // Who sent the bytes can pass them on, whoever commits them.
+    let session = open_session(tusk, &cast.connector).await;
+    let upload = tusk.upload(&cast.connector, &session, b"for the guest");
+    named(&upload.await).await.expect("bytes from someone else");
     let label = json!([{"put": {"slug": "mine", "kind": "Summary",
         "access_label": "confidential"}}]);
     assert_eq!(

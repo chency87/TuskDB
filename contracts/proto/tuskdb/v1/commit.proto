@@ -126,7 +126,8 @@ message Put {
   string kind = 3;
   oneof content {
     string body = 4;
-    string blob = 5;
+    // ID that put_blob returned.
+    string upload = 5;
   }
   repeated BlockRange blocks = 6;
   google.protobuf.Struct properties = 7;
@@ -193,6 +194,9 @@ message PutBlobRequest {
 message PutBlobResponse {
   string sha256 = 1;
   uint64 size = 2;
+  // Names these bytes in a commit or a capture. A hash never does, because a reader who
+  // lost access may still know it.
+  string upload = 3;
 }
 
 message CaptureFile {
@@ -200,7 +204,8 @@ message CaptureFile {
   string media_type = 2;
   oneof content {
     bytes data = 3;
-    string blob = 4;
+    // ID that put_blob returned.
+    string upload = 4;
   }
 }
 
@@ -247,6 +252,7 @@ message PutRepresentation {
   string producer = 2;
   string producer_version = 3;
   string config_hash = 4;
+  // IDs that put_blob returned.
   string text = 5;
   optional string layout = 6;
   google.protobuf.Struct extracted = 7;

@@ -70,6 +70,7 @@ Progress is measured in finished parts and passing workflow tests, never in esti
 | --- | --- |
 | Choose the public product name and check the corresponding package names. TuskDB is a working name shared with an [existing PostgreSQL client](https://tuskdb.app/) | Before publishing packages |
 | Latency targets | The measurements at the first slice |
+| Which text and vector index each database driver uses, and how query steps and permission filters reach it before the top-k cut | Step 12 |
 | Atomic multi-file writes over a mount | Step 13 |
 | The published SQL surface of kb\_v1 and sys\_v1 | Step 14 |
 | Which cloud key stores the optional KeyManager supports | Step 14 |

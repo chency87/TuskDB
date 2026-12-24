@@ -83,6 +83,9 @@ message DescribeResponse {
   repeated string error_kinds = 5;
   repeated string access_protocols = 6;
   repeated MatcherVersion matchers = 7;
+  // What put and add_relation accept in the caller's tenant, without retired types.
+  repeated KindSchema kinds = 8;
+  repeated RelationType relation_types = 9;
 }
 
 // Part of the matcher version: changing either value makes a new version.
@@ -321,10 +324,10 @@ message SearchRequest {
   optional string q = 1;
   optional string space = 2;
   repeated float vector = 3;
-  optional string kind = 4;
-  google.protobuf.Struct properties = 5;
-  uint32 k = 6;
-  CommitSelector min_commit = 7;
+  // Rank only the entries that these steps select, as in EntryQuery. None selects all.
+  repeated QueryStep steps = 4;
+  uint32 k = 5;
+  CommitSelector min_commit = 6;
 }
 message SearchHit {
   Member entry = 1;

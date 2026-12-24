@@ -100,7 +100,7 @@ where
     /// * `store` - Metadata provider.
     /// * `blobs` - Blob provider that verifies digests.
     /// * `clock` - The clock both providers use.
-    /// * `ids` - Source of unique IDs.
+    /// * `ids` - Source of unique IDs that nobody can guess.
     /// * `limits` - The same limits as the commit guard's.
     pub fn new(store: Arc<M>, blobs: Arc<B>, clock: C, ids: G, limits: CommitLimits) -> Self {
         Self {

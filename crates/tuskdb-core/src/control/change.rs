@@ -10,7 +10,7 @@ use tuskdb_common::model::{
     Scopes, TenantId,
 };
 use tuskdb_common::schema::Checker;
-use tuskdb_contracts::v1::{self, CatalogChange, ErrorKind, change_catalog_request::Change, grant};
+use tuskdb_contracts::v1::{self, CatalogChange, ErrorKind, change_catalog_request::Change};
 use tuskdb_security::auth::{Credential, Secret, issue};
 use tuskdb_security::policy::{Access, Grant, IssuedCredential, Target};
 use tuskdb_store::model::{Catalog, KindDefinition, RelationDefinition, SchemaMode, Strength};
@@ -154,7 +154,7 @@ fn give_access(change: Change, context: Context<'_>) -> Result<Edit, Failure> {
                 Change::Grant(request) => {
                     let grant = Grant {
                         permission: permission(&request.permission)?,
-                        target: target(request.scope, catalog)?,
+                        target: target(&request, catalog)?,
                     };
                     let id = GrantId((context.ids)());
                     access.grants.insert(id, grant);
@@ -340,27 +340,31 @@ fn kinds(names: Vec<String>, catalog: &Catalog) -> Result<BTreeSet<Name>, Failur
     names.into_iter().map(known).collect()
 }
 
-fn target(scope: Option<grant::Scope>, catalog: &Catalog) -> Result<Target, Failure> {
-    match scope {
-        Some(grant::Scope::Tenant(true)) => Ok(Target::Tenant),
-        Some(grant::Scope::Kind(text)) => {
-            let kind = named(&text)?;
-            if catalog.kinds.contains_key(&kind) {
-                Ok(Target::Kind(kind))
-            } else {
-                Err(unknown("kind", &text))
-            }
+fn target(grant: &v1::Grant, catalog: &Catalog) -> Result<Target, Failure> {
+    let (kind, label) = (grant.kind.as_deref(), grant.access_label.as_deref());
+    match (grant.tenant, kind.is_some() || label.is_some()) {
+        (true, false) => return Ok(Target::Tenant),
+        (false, true) => {}
+        _ => {
+            let hint = "a grant is on the tenant, or on a kind, an access label or both";
+            return Err(invalid(hint));
         }
-        Some(grant::Scope::AccessLabel(text)) => {
-            let label = named(&text)?;
-            if catalog.labels.contains_key(&label) || text == DEFAULT_LABEL {
-                Ok(Target::Label(label))
-            } else {
-                Err(unknown("access label", &text))
-            }
-        }
-        _ => Err(invalid("a grant needs a tenant, a kind or an access label")),
     }
+    let kind = kind.map(|text| {
+        let kind = named(text)?;
+        let known = catalog.kinds.contains_key(&kind);
+        known.then_some(kind).ok_or_else(|| unknown("kind", text))
+    });
+    // A grant that does not mention labels never opens what is labelled.
+    let text = label.unwrap_or(DEFAULT_LABEL);
+    let label = named(text)?;
+    if !catalog.labels.contains_key(&label) && text != DEFAULT_LABEL {
+        return Err(unknown("access label", text));
+    }
+    Ok(Target::Entries {
+        kind: kind.transpose()?,
+        label,
+    })
 }
 
 /// Register a kind or replace its definition. Stored entries keep the old one until they

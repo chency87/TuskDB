@@ -17,7 +17,7 @@ use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
     AnchorId, BlobKey, Caller, CommitId, CommitRef, CredentialId, Deadline, EntryId, GrantId,
     Kinds, Name, Origin, Permission, Principal, PrincipalId, PrincipalKind, RelationType,
-    RepresentationId, Scopes, Seq, Snapshot, TenantId,
+    RepresentationId, Scopes, Seq, Snapshot, TenantId, UploadId,
 };
 use tuskdb_contracts::v1::{
     CaptureRequest, CloseSessionRequest, CommitRequest, CommitResponse, ErrorKind,
@@ -221,14 +221,14 @@ async fn world() -> World<impl Metadata, impl BlobStore> {
         stop: AtomicBool::new(false),
         slow: AtomicBool::new(false),
     });
-    let label = |label| Target::Label(name(label));
-    let page = Target::Kind(name("Page"));
+    let page = |label| Target::Entries {
+        kind: Some(name("Page")),
+        label: name(label),
+    };
     let guest = [
-        (Read, page.clone()),
-        (Read, label("public")),
-        (Read, label("internal")),
-        (Write, page),
-        (Write, label("public")),
+        (Read, page("public")),
+        (Read, page("internal")),
+        (Write, page("public")),
     ];
     let changes = vec![
         RowChange::Catalog(Arc::new(catalog(1))),
@@ -312,6 +312,15 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
         let held = self.store.hold_blobs(TENANT, &[key], until, d).await;
         held.expect("held bytes");
         key
+    }
+
+    /// Upload bytes and return the ID that names them in requests.
+    async fn named(&self, body: &[u8]) -> String {
+        let key = self.upload(body).await;
+        let until = self.clock.wall_time() + Duration::from_secs(60);
+        let (id, d) = (UploadId(next_id()), self.deadline());
+        let id = self.store.hold_upload(key, id, until, d).await;
+        id.expect("upload ID").0.to_string()
     }
 
     /// Record a revision of a source whose raw bytes are its text, in one page.
@@ -548,9 +557,8 @@ async fn one_commit_applies_its_updates_in_order() {
         world.event(3).await[0]["entry_updated"]["changed_parts"],
         json!(["properties"])
     );
-    let digest = hex(&page.body.expect("body").sha256);
-    let blob = format!("sha256:{digest}");
-    let mut again = json!([{"put": {"entry_id": id, "kind": "Page", "blob": blob,
+    let upload = world.named(body.as_bytes()).await;
+    let mut again = json!([{"put": {"entry_id": id, "kind": "Page", "upload": upload,
         "blocks": [{"id": "b8", "start": 7, "end": 33}]}}]);
     let replaced = world
         .update(EDITOR, 3, again.clone())
@@ -840,7 +848,9 @@ async fn a_refused_commit_leaves_nothing() {
     let world = world().await;
     let made = world.update(EDITOR, 1, create("page")).await.expect("page");
     let id = &made.entries["page"];
-    let absent = "0".repeat(64);
+    // Bytes that are there, named by their hash.
+    world.named(b"stored").await;
+    let hash = format!("sha256:{}", hex(&Sha256::digest("stored")));
     let body = |blocks: Value| json!({"put": {"slug": "x", "kind": "Page", "body": "é", "blocks": blocks}});
     let refusals = [
         (
@@ -864,7 +874,11 @@ async fn a_refused_commit_leaves_nothing() {
             ErrorKind::NotFound,
         ),
         (
-            json!({"put": {"slug": "x", "kind": "Page", "blob": absent}}),
+            json!({"put": {"slug": "x", "kind": "Page", "upload": hash}}),
+            ErrorKind::BlobMissing,
+        ),
+        (
+            json!({"put": {"slug": "x", "kind": "Page", "upload": Uuid::from_u128(9)}}),
             ErrorKind::BlobMissing,
         ),
         (
@@ -998,9 +1012,8 @@ async fn all_bodies_of_a_commit_share_one_limit() {
         .expect("within the limit");
 
     // An upload counts each time it is named, because it is read each time.
-    let upload = world.upload(&vec![b'x'; 600_000]).await;
-    let blob = hex(&upload.sha256);
-    let named = |slug| json!({"put": {"slug": slug, "kind": "Page", "blob": blob}});
+    let upload = world.named(&vec![b'x'; 600_000]).await;
+    let named = |slug| json!({"put": {"slug": slug, "kind": "Page", "upload": upload}});
     let base = world.head().await;
     world
         .update(EDITOR, base, json!([named("one")]))
@@ -1794,10 +1807,9 @@ async fn uploaded_files_are_looked_up_together() {
     world.seed(vec![RowChange::Catalog(Arc::new(next))]).await;
     let mut files = Vec::new();
     for n in 0..40 {
-        let key = world.upload(format!("file {n}").as_bytes()).await;
+        let upload = world.named(format!("file {n}").as_bytes()).await;
         files.push(
-            json!({"origin": format!("{n}.txt"), "media_type": "text/plain",
-            "blob": format!("sha256:{}", hex(&key.sha256))}),
+            json!({"origin": format!("{n}.txt"), "media_type": "text/plain", "upload": upload}),
         );
     }
     world.blobs.slow.store(true, Ordering::Relaxed);

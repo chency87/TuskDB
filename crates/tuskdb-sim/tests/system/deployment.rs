@@ -276,13 +276,13 @@ impl<M: Metadata> Deployment<M> {
         Ok(serde_json::to_value(stored).expect("answer"))
     }
 
-    /// Upload bytes and return their address.
+    /// Upload bytes and return the ID that names them.
     pub async fn upload(&self, key: &str, session: &str, bytes: &[u8]) -> String {
         let stored = self
             .put_blob(key, session, (bytes, bytes.len()), bytes)
             .await;
         let stored = stored.expect("upload");
-        stored["sha256"].as_str().expect("address").to_owned()
+        stored["upload"].as_str().expect("upload ID").to_owned()
     }
 }
 

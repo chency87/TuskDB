@@ -103,7 +103,7 @@ Reads come in through the access protocols at the top (the file tree, MCP, HTTP 
 | Filter | Keep members satisfying a condition. | Companies that develop solid-state batteries |
 | Follow | Replace members with their distinct readable neighbors. | Technologies developed by those companies |
 | Principal | A person or service that acts; agents act with a principal’s permissions. | Bob; `ingest-agent` |
-| Access label | A tenant-registered label on every entry; a reader needs a grant on it. | `internal`, `confidential` |
+| Access label | A tenant-registered label on every entry; a reader needs a grant that names it. | `internal`, `confidential` |
 
 Kinds such as Entity, Concept and Summary, and relation types such as `works_with`, are defined by the wiki product built on TuskDB and registered as tenant schemas. TuskDB itself defines only the `Source` interface, because mapping knowledge to raw files is its own capability.
 
@@ -577,7 +577,7 @@ When writes are available, replacement requires an ETag covering the ID, version
 - TuskDB computes no embedding. The upper layer computes vectors with its own model and inserts them with `put-embeddings`, each for a block, a whole entry or a span of a representation, in an embedding space the tenant registered: a name, a dimension and a distance.
 - TuskDB stores the vectors and computes similarity, as a vector database does: `search` takes a query vector and a space and returns the nearest targets. A text query is answered by the text index. TuskDB cannot turn text into a vector, so a caller that wants both sends both, and the two rankings are fused.
 - A vector is bound to the text it was computed from. A replacement becomes visible at its commit. Historical reads and projection replay use the latest matching vector visible at their snapshot. When a block’s normalized text changes, its old vector is no longer served. `/entries/system:missing_embedding=<space>/` lists entries missing a current vector in that space for any mapped block, or for the whole body when there are no mapped blocks. Entries without bodies and spans of representations are outside this selection. A new model uses a new space.
-- Permission filtering happens inside the vector search, never after the top-k cut.
+- A search can take the steps of an [entry query](#entry-queries) and then ranks only the entries they select. The steps and the permission filter apply inside the search, never after the top-k cut.
 - Results report the commit they reflect.
 
 ## Semantic file system ideas
@@ -748,7 +748,7 @@ Use `query` for distinct entries, `graph` for edges and intermediate nodes, and 
 
 ## Permissions
 
-Grants apply to a tenant, to one kind of entry or to one access label, and every derived surface applies one rule: a relation is visible only if both of its ends are visible to the reader. Counts, rendered frontmatter, directory children, search results and S3 listings are computed per principal.
+Grants apply to a tenant, or to one kind of entry with one access label, and every derived surface applies one rule: a relation is visible only if both of its ends are visible to the reader. Counts, rendered frontmatter, directory children, search results and S3 listings are computed per principal.
 
 ### Identity model
 
@@ -764,7 +764,7 @@ The permissions are `read`, `write`, `represent` (insert representations), `embe
 
 ### Access labels
 
-Every entry, sources included, carries one access label from a small set the tenant registers, such as `internal` and `confidential`. A principal reads an entry only with a grant on its kind and on its label. Labels are how a tenant restricts a set of entries without per-entry grants, and because the set is small, caches can still be keyed by permission class.
+Every entry, sources included, carries one access label from a small set the tenant registers, such as `internal` and `confidential`. A principal reads an entry only if one grant covers both its kind and its label. So Bob can be given confidential entities without other confidential pages. Labels are how a tenant restricts a set of entries without per-entry grants, and because the set is small, caches can still be keyed by permission class.
 
 - A source gets its label at capture, from the capture call, or the label `default`. An entry gets its label from `put` and changes it with `set-label`.
 - A citation is derived data and follows the both-ends rule: a reader who cannot read the source sees neither the quote nor the source of that citation.
@@ -953,7 +953,7 @@ TuskDB’s side of every area is an interface and a record. The decisions about 
 | File system | The file tree over MCP and HTTP (`ls`, `read_file`, `write_file`) and as a mount; a session per mount, configurable layouts and editing through member paths, footnote citations, search folders, `/@<commit>/`, `/history/` | Pinned mounts; one commit over several files; the S3 gateway, read-only first |
 | Operations | Garbage collection; history truncation; one rate limit per tenant | Nothing planned |
 | Protocols | HTTP/JSON generated from the contracts, MCP, the file mount | The SQL endpoint; gRPC between servers and the Kafka copy of the feed ([Several servers](09%20TuskDB%20later%20several%20servers.md)) |
-| Access | Operator accounts that manage tenants without reading them; principals, scoped credentials, grants on tenants, kinds and labels, the current kind and label applied to every read | Grants on single entries |
+| Access | Operator accounts that manage tenants without reading them; principals, scoped credentials, grants on tenants, and on kinds with a label, the current kind and label applied to every read | Grants on single entries |
 | Erasure | Retire at once, then delete; redaction of named versions | Per-blob keys and the key table, when erased bytes must be unreadable at once in backups |
 | Storage | Entry bodies stored as blobs, like every other content | Small bodies kept inline in the metadata database, if reading bodies from object storage measures slow |
 | Verification | The invariant checkers, property tests, the eight workflow scenarios, a seeded simulation of the commit path | TLA+ models and Jepsen runs, with [Several servers](09%20TuskDB%20later%20several%20servers.md), where they have something to find |

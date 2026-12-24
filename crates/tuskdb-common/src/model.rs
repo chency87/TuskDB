@@ -27,6 +27,7 @@ id!(
     AnchorId,
     RepresentationId,
     GrantId,
+    UploadId,
 );
 
 impl TenantId {

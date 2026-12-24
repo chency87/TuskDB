@@ -275,7 +275,7 @@ Checkers: I5, I6.
 | --- | --- | --- |
 | 1 | At c53 list `/entries/energy/batteries/works_with=northwind-energy/develops/` through FUSE, MCP and HTTP. Compare with structured `query` and `explain`. Later compare the S3 gateway and equivalent PostgreSQL query | The two files `lfp-battery.md` and `solid-state-battery.md` agree with the structured follow result. The corresponding `.fields/develops/` listing in the partner directory reports condition counts 1 and 2. Only LFP narrows the result. Each page uses one compiled statement. Mounted names contain no counts |
 | 2 | /@c43/entries/northwind-battery-roadmap.md after c53 | With unchanged visibility, byte-identical to the file read at c43 |
-| 3 | At c54 remove only QuantumScape’s `develops` link to solid-state. Run `search` for “solid state cells” with `min_commit` c54 | The search waits for its indexes up to the deadline and reports `indexed_through` at least c54 on success |
+| 3 | At c54 remove only QuantumScape’s `develops` link to solid-state. Run `search` for “solid state cells” with `min_commit` c54. Repeat with `k` 1 and steps whose selection leaves out the first hit | The search waits for its indexes up to the deadline and reports `indexed_through` at least c54 on success. The repeated search returns the best hit in the selection, not an empty answer |
 | 4 | bob lists `/entries/kind=Entity/` and requests the corresponding structured entry query. Later, repeat in SQL | Neither the confidential entry nor any count or relation that includes it appears |
 | 5 | Compare `/history/northwind-energy/` with `history` at c52 and after c54 through FUSE (later also the S3 gateway) | At c52 include earlier bank commits. After the revert the bank has separate history. The API returns newest first. Compare filenames by commit, independent of shell sort order. Each visible file matches its historical rendering under current access, erasure and redaction rules |
 | 6 | ls “/search/solid state cells/” through FUSE, and search with the same text through MCP | The same entries in the same order, named by rank; bob’s listing holds nothing he may not read; the folder is read-only, and refused under /@c43/ |
@@ -409,6 +409,8 @@ These run on every change, before any system test, and catch most faults where t
 | An adapter claims another caller or a wider scope than the credential carries | No effect: the guard takes the caller and the scope from the credential alone |
 | An agent’s delegated credential asks for more than its person’s grants | Refused; the scope stays within the person’s grants |
 | An id from tenant globex used in tenant acme, on every read and write | Not found; nothing about globex is revealed |
+| A writer who knows the hash of a page it cannot read commits a page that names the hash | `blob_missing`, as for a hash of nothing |
+| A reader is granted Summary pages, and Entity pages labelled confidential | Confidential entities and ordinary summaries appear in reads, listings and counts, and confidential summaries do not |
 | SQL endpoint: an INSERT, or a SELECT on hist or ops tables | Refused; only kb\_v1 and sys\_v1 are readable |
 | A principal whose credential allows only writing representations commits a put, a relation or a cite | Refused |
 | A revoked credential, mid-session | The next call is refused; earlier commits still name it |

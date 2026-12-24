@@ -26,6 +26,7 @@ pub async fn the_rules_change<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
     definitions_are_retired(tusk, cast).await;
     an_upload_is_misstated(tusk, cast).await;
     history_follows_the_links(tusk, cast).await;
+    a_grant_opens_one_kind_with_one_label(tusk, cast).await;
     a_page_moves_to_a_closed_kind(tusk, cast).await;
 }
 
@@ -127,6 +128,41 @@ async fn history_follows_the_links<M: Metadata>(tusk: &Deployment<M>, cast: &Cas
         let commits: Vec<_> = commits.map(|found| found["commit"].clone()).collect();
         assert_eq!(commits, expected);
     }
+}
+
+/// Someone who may read confidential entities does not see other confidential pages.
+async fn a_grant_opens_one_kind_with_one_label<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
+    let page = |slug: &str, kind: &str, label: &str| json!({"put": {"slug": slug, "kind": kind, "access_label": label, "properties": {"part": "deal"}}});
+    let pages = json!([
+        page("deal-entity", "Entity", "default"),
+        page("deal-secret-entity", "Entity", "confidential"),
+        page("deal-secret-summary", "Summary", "confidential"),
+        page("deal-summary", "Summary", "default")
+    ]);
+    write(tusk, &cast.writer, pages).await.expect("pages");
+    let done = async |request: Value| {
+        change(tusk, &cast.admin, request)
+            .await
+            .expect("administration")
+    };
+    let made = done(json!({"create_principal": {"display_name": "Analyst"}})).await;
+    let account = made["assigned_id"].clone();
+    for (kind, label) in [("Summary", None), ("Entity", Some("confidential"))] {
+        done(
+            json!({"grant": {"principal_id": account, "permission": "read", "kind": kind,
+            "access_label": label}}),
+        )
+        .await;
+    }
+    let key = done(json!({"issue_credential": {"principal_id": account,
+        "permissions": [{"permission": "read"}], "expires_at": EXPIRES}}));
+    let key = text(&key.await["issued_credential"]);
+    let deal = json!({"filter": {"namespace": "property", "name": "part", "value": "deal"}});
+    let found = tusk.call(&key, "query", json!({ "steps": [deal] })).await;
+    let found = found.expect("query");
+    let entries = found["entries"].as_array().expect("entries").iter();
+    let slugs: Vec<_> = entries.map(|entry| text(&entry["slug"])).collect();
+    assert_eq!(slugs, ["deal-secret-entity", "deal-summary"]);
 }
 
 async fn a_page_moves_to_a_closed_kind<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {

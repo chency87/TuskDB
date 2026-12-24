@@ -32,7 +32,7 @@ use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
 use crate::history::{ATTEMPTS, digest, stage};
 use crate::quotes::SourceRevision;
-use crate::wire::{address, invalid, name, sha256};
+use crate::wire::{address, invalid, name, upload};
 use crate::work::{PARALLEL, blocking};
 
 /// A decoded request.
@@ -82,8 +82,8 @@ impl Plan {
             }
             let content = match file.content {
                 Some(capture_file::Content::Data(data)) => Content::Inline(data.into()),
-                Some(capture_file::Content::Blob(blob)) => Content::Uploaded(sha256(&blob)?),
-                None => return Err(invalid("a file needs its bytes or an uploaded blob")),
+                Some(capture_file::Content::Upload(id)) => Content::Uploaded(upload(&id)?),
+                None => return Err(invalid("a file needs its bytes or an upload")),
             };
             files.push(File {
                 origin,
@@ -158,6 +158,11 @@ where
         files: &[File],
         d: Deadline,
     ) -> Result<Vec<Stored>, Failure> {
+        let named = files.iter().filter_map(|file| match &file.content {
+            Content::Uploaded(id) => Some(*id),
+            _ => None,
+        });
+        let uploads = self.find_uploads(tenant, named, d).await?;
         let inline = files.iter().filter_map(|file| match &file.content {
             Content::Inline(data) => Some(data.clone()),
             _ => None,
@@ -182,10 +187,7 @@ where
                     let blob = keys.next().ok_or(ErrorKind::Internal)?;
                     (blob, Some(data.len() as u64))
                 }
-                Content::Uploaded(sha256) => {
-                    let sha256 = *sha256;
-                    (BlobKey { tenant, sha256 }, None)
-                }
+                Content::Uploaded(id) => (uploads[id], None),
                 Content::None => return Err(ErrorKind::Internal.into()),
             };
             stored.push(async move {

@@ -9,7 +9,7 @@ use thiserror::Error;
 use tuskdb_common::clock::Timeout;
 use tuskdb_common::model::{
     BlobKey, Caller, CommitId, CommitRef, ConflictKey, Deadline, EntryId, Name, PrincipalId,
-    RelationType, Seq, SessionId, Snapshot, TenantId,
+    RelationType, Seq, SessionId, Snapshot, TenantId, UploadId,
 };
 use tuskdb_common::query::EntryQuery;
 use tuskdb_security::policy::{Access, Denied};
@@ -131,6 +131,22 @@ pub trait MetadataStore: Send + Sync + 'static {
         until: SystemTime,
         d: Deadline,
     ) -> impl Operation<()>;
+    /// Record one upload like [MetadataStore::hold_blobs] and return the ID that names its
+    /// bytes in requests: `id`, or the one that the same bytes already have.
+    fn hold_upload(
+        &self,
+        key: BlobKey,
+        id: UploadId,
+        until: SystemTime,
+        d: Deadline,
+    ) -> impl Operation<UploadId>;
+    /// Find the bytes that each upload ID names in this tenant.
+    fn uploads(
+        &self,
+        tenant: TenantId,
+        ids: &[UploadId],
+        d: Deadline,
+    ) -> impl Operation<Vec<Option<BlobKey>>>;
     /// Claim an expired pending or a retired object for deletion, for `lease`. A claim is exclusive until its lease lapses; then any collector, in any
     /// process, may claim the object again to finish an abandoned deletion.
     fn claim_blob(&self, key: BlobKey, lease: Duration, d: Deadline) -> impl Operation<bool>;

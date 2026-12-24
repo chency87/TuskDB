@@ -186,7 +186,7 @@ An ingest agent writes the roadmap summary and cites page 4 of the report.
 1. The agent calls `open_session()` through MCP. The commit engine records the session and its base commit (c42).
 2. The agent reads the extracted text through the query service, as of the session’s base (c42) plus the session’s own commits.
 3. The agent asks the query service for `lookup_quote(src_9f, r1, "target 450 Wh/kg cells by 2028")`. The query service finds it on page 4 of `pdf-text@3` and returns a proposal naming the source, revision, representation ID and selectors.
-4. The agent uploads the page body with `put_blob`; the commit engine writes it to object storage under its hash.
+4. The agent uploads the page body with `put_blob`; the commit engine writes it to object storage under its hash and returns an upload ID.
 5. The agent calls `commit` with the body reference, a map assigning `b7` to bytes `[0, 42)`, properties, an `about` relation and the citation proposal.
 6. The commit engine authorizes every update with the policy library, checks the map against the uploaded bytes, hashes the mapped text, re-checks the quote against the representation blob read from storage, and then, in one database transaction, checks the preconditions, writes the entry and its map, relation, anchor A1 and derivation edge, advances the history head to c43 and appends c43 to the change feed.
 7. The feed publisher delivers c43; projection builders index the new page.
@@ -215,7 +215,7 @@ TuskDB’s work ends here. A subscriber can leave the page unchanged. In the Nor
 | `ls /entries/energy/batteries/works_with=northwind-energy/` | With Acme’s domain and topic layout the codec emits three filters. `query` retains only readable partners inside the topic. The structured request uses the same steps |
 | `ls develops/` from that selection | The bare relation requests distinct visible technology pages. `.fields/develops/` reports the available actions and counts separately. Opening `develops/lfp-battery.md` follows the relation and checks membership. Listing `develops=lfp-battery/` filters the partners |
 | Save a live member found through either role | The file codec carries the opened ID and version to the commit path. The transaction checks rights, liveness and `entry-at`. A changed relation alone cannot redirect a save |
-| `search("solid state cells")` | MCP → query service: the text projection for a text query, the vector projection for a query vector, with permission filters inside the search; result states the commit it reflects |
+| `search("solid state cells")` | MCP → query service: the text projection for a text query, the vector projection for a query vector, with permission filters and any query steps inside the search; result states the commit it reflects |
 | `SELECT * FROM kb_v1.relations WHERE type = 'develops'` | SQL endpoint → query service: rewritten onto published views, with the row filter that `security.policy` returns for the caller |
 | `ls /history/northwind-energy/` | FUSE or S3 gateway → query service: list the commits that changed the entry from its versioned rows, each file a read at that commit; later, rejected/ lists the entry’s rejected submissions that have not expired |
 

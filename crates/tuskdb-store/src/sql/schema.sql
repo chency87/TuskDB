@@ -42,6 +42,11 @@ CREATE TABLE IF NOT EXISTS blobs (
     tenant_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, digest)
 );
+-- The name of uploaded bytes in requests. Bytes that are uploaded again keep it.
+CREATE TABLE IF NOT EXISTS uploads (
+    tenant_id TEXT NOT NULL, digest TEXT NOT NULL, upload_id TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, digest), UNIQUE (tenant_id, upload_id)
+);
 CREATE TABLE IF NOT EXISTS cursors (
     tenant_id TEXT NOT NULL, principal TEXT NOT NULL, consumer TEXT NOT NULL,
     payload TEXT NOT NULL,

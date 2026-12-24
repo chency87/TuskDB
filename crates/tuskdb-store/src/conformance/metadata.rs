@@ -128,16 +128,18 @@ pub(crate) fn catalog() -> Catalog {
 }
 
 fn access() -> Access {
-    let targets = [Target::Kind(name("Page")), Target::Label(name("public"))];
-    let grants = targets.into_iter().zip(1..).map(|(target, id)| {
-        let permission = Permission::Read;
-        (GrantId(Uuid::from_u128(id)), Grant { permission, target })
-    });
+    let grant = Grant {
+        permission: Permission::Read,
+        target: Target::Entries {
+            kind: Some(name("Page")),
+            label: name("public"),
+        },
+    };
     Access {
         kind: PrincipalKind::Account,
         display_name: "Author".to_owned(),
         disabled: false,
-        grants: grants.collect(),
+        grants: [(GrantId(Uuid::from_u128(1)), grant)].into(),
         credentials: BTreeMap::new(),
     }
 }

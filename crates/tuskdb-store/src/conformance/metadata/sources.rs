@@ -5,7 +5,7 @@ use std::time::SystemTime;
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlobKey, Deadline, EntryId, Origin, RepresentationId, Seq, Snapshot, TenantId,
+    BlobKey, Deadline, EntryId, Origin, RepresentationId, Seq, Snapshot, TenantId, UploadId,
 };
 use uuid::Uuid;
 
@@ -340,6 +340,26 @@ async fn uploaded_again(store: &impl Provider, clock: &impl Clock, d: Deadline) 
     // Once deletion has started the bytes may be gone, so the upload has to wait.
     assert!(claim(store, LAYOUT, d).await);
     assert_eq!(hold(LAYOUT).await, Err(StoreError::MissingBlob));
+    // The same bytes have one ID for as long as they are recorded, and only in their tenant.
+    const NAMED: BlobKey = blob(4);
+    let [first, second, third] = [1, 2, 3].map(|id| UploadId(Uuid::from_u128(id)));
+    let upload = async |key: BlobKey, id| store.hold_upload(key, id, now, d).await;
+    let elsewhere = BlobKey {
+        tenant: TenantId(Uuid::from_u128(99)),
+        ..NAMED
+    };
+    let find = async |tenant| store.uploads(tenant, &[first, second], d).await;
+    assert_eq!(upload(NAMED, first).await, Ok(first));
+    assert_eq!(upload(NAMED, second).await, Ok(first));
+    assert_eq!(find(NAMED.tenant).await, Ok(vec![Some(NAMED), None]));
+    assert_eq!(find(elsewhere.tenant).await, Ok(vec![None, None]));
+    assert_eq!(upload(elsewhere, first).await, Ok(first));
+    assert!(claim(store, NAMED, d).await);
+    assert_eq!(upload(NAMED, second).await, Err(StoreError::MissingBlob));
+    store.finish_delete(NAMED, d).await.expect("collected");
+    assert_eq!(find(NAMED.tenant).await, Ok(vec![None, None]));
+    assert_eq!(upload(NAMED, third).await, Ok(third));
+
     // Uploads are recorded together or not at all.
     let fresh = BlobKey {
         sha256: [99; 32],

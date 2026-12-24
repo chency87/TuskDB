@@ -159,12 +159,12 @@ Stages before the transaction (authorization, schema validation, checking block 
 
 | Layer | Module | Responsibility | Pattern |
 | --- | --- | --- | --- |
-| API | query.api | Serves the read operations, `describe` and the paged `snapshot` export. Applies `min_commit` | Anti-corruption layer |
+| API | query.api | Serves the read operations, `describe` with the kinds and relation types of the current catalog, and the paged `snapshot` export. Applies `min_commit` | Anti-corruption layer |
 | Application | query.resolve | Slug, alias and redirect resolution at a commit | Domain service |
 | Application | query.snapshot | Reads rows through the store’s snapshot reads (a read transaction on a pooled connection) as of a commit, or as of a session’s base plus its own commits | Repository, snapshot read |
 | Application | query.read | Assembles the authorized body, versioned block map, properties, relations and visible citations of an entry, as data. It knows no file format | Repository, snapshot read |
 | Application | query.entries | Checks the request and passes `EntryQuery` to `SnapshotStore` (`run`, `values`, `fields`), once per page of entries, fields or values. A page of children reads groups, then files. It writes no SQL | Facade over the store |
-| Application | query.search | Sends a text query to the text projection and a query vector to the vector projection, and fuses the rankings when a caller sends both. It embeds nothing | Strategy (engines), strategy (fusion) |
+| Application | query.search | Sends a text query to the text projection and a query vector to the vector projection, and fuses the rankings when a caller sends both. Query steps go through the same check and compiler as in query.entries and restrict the ranking. It embeds nothing | Strategy (engines), strategy (fusion) |
 | Application | query.graph | Shares authorized edge scans with query.entries and returns nodes and edges for graph reads to depth 4 as recursive queries on the metadata store; against a graph projection later | Facade |
 | Application | query.quotes | Resolves an authorized source revision and returns a unique representation and passage as a citation proposal (lookup\_quote); serves provenance by block or anchor and the private `ListAnchorInputs` scan | Domain service over common.anchoring |
 | Application | query.system | Serves the `sys_v1` tables from catalog and operations rows | Read-only facade |
@@ -490,7 +490,8 @@ None at present.
 - The writer supplies an optional block map on `put`. A citation records the normalized text hash at its ID. Moving a block preserves the citation. A different hash makes it stale and a missing ID makes it dropped (2026-12-21).
 - Quote matching normalizes text, and the rules are part of the matcher version (2026-12-21).
 - Later: put-block and remove-block change one block and carry that block’s conflict key, so writers on different blocks of one entry do not conflict (2026-12-21).
-- Every entry carries an access label; grants apply to tenants, kinds and labels (2026-12-21).
+- Every entry carries an access label; a grant is on the tenant, or on a kind with a label (2026-12-24, replacing separate grants on kinds and on labels).
+- Requests name uploaded bytes by an opaque upload ID and never by their hash (2026-12-24).
 - A redaction order removes the text of the entry versions it names. Which versions go is decided outside TuskDB, which supplies the list of citing entries and the mechanism (2026-12-21).
 - Where a deployment turns per-blob keys on, data keys live in a replicated key table that keeps no old copies, and the cloud key service holds only tenant keys (2026-12-21).
 - Keeping blobs under the inline size limit in the metadata database is a later item, built only if reading bodies from object storage measures slow (2026-12-21).

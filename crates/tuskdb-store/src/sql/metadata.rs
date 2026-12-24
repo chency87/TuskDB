@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlobKey, Caller, CommitId, CommitRef, Deadline, PrincipalId, Seq, SessionId, TenantId,
+    BlobKey, Caller, CommitId, CommitRef, Deadline, PrincipalId, Seq, SessionId, TenantId, UploadId,
 };
 use tuskdb_security::auth::{AccessReader, AuthError};
 use tuskdb_security::policy::Access;
@@ -178,6 +178,56 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
         .await
     }
 
+    async fn hold_upload(
+        &self,
+        key: BlobKey,
+        id: UploadId,
+        until: SystemTime,
+        d: Deadline,
+    ) -> Result<UploadId> {
+        self.write_db(key.tenant, d, move |db| {
+            save_blob(db, key, BlobRecord::hold(blob(db, key)?, until)?)?;
+            let digest = hex::encode(key.sha256);
+            db.execute(
+                "INSERT INTO uploads (tenant_id, digest, upload_id) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (tenant_id, digest) DO NOTHING",
+                &[&digest, &id.0.to_string()],
+            )?;
+            let known = db.one(
+                "SELECT upload_id FROM uploads WHERE tenant_id = ?1 AND digest = ?2",
+                &[&digest],
+            )?;
+            let known = known.and_then(|known| known.parse().ok());
+            known.map(UploadId).ok_or(StoreError::Constraint)
+        })
+        .await
+    }
+
+    async fn uploads(
+        &self,
+        tenant: TenantId,
+        ids: &[UploadId],
+        d: Deadline,
+    ) -> Result<Vec<Option<BlobKey>>> {
+        let ids = ids.to_vec();
+        self.read_db(tenant, d, move |db| {
+            let find = |id: UploadId| {
+                let digest = db.one(
+                    "SELECT digest FROM uploads WHERE tenant_id = ?1 AND upload_id = ?2",
+                    &[&id.0.to_string()],
+                )?;
+                let Some(digest) = digest else {
+                    return Ok(None);
+                };
+                let mut sha256 = [0; 32];
+                hex::decode_to_slice(digest, &mut sha256).map_err(|_| StoreError::Constraint)?;
+                Ok(Some(BlobKey { tenant, sha256 }))
+            };
+            ids.into_iter().map(find).collect()
+        })
+        .await
+    }
+
     async fn claim_blob(&self, key: BlobKey, lease: Duration, d: Deadline) -> Result<bool> {
         let clock = self.clock.clone();
         self.write_db(key.tenant, d, move |db| {
@@ -201,10 +251,14 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
             if blob(db, key)?.is_some_and(|r| !matches!(r.state, BlobState::Deleting(_))) {
                 return Err(StoreError::Constraint);
             }
-            db.execute(
-                "DELETE FROM blobs WHERE tenant_id = ?1 AND digest = ?2",
-                &[&hex::encode(key.sha256)],
-            )
+            let digest = hex::encode(key.sha256);
+            for table in ["uploads", "blobs"] {
+                db.execute(
+                    &format!("DELETE FROM {table} WHERE tenant_id = ?1 AND digest = ?2"),
+                    &[&digest],
+                )?;
+            }
+            Ok(())
         })
         .await
     }

@@ -7,7 +7,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tuskdb_common::model::{
     AnchorId, BlockId, BlockRange, Caller, EntryId, Name, Permission, RelationType,
-    RepresentationId, SessionId,
+    RepresentationId, SessionId, UploadId,
 };
 use tuskdb_contracts::v1::{
     self, CommitRequest, ErrorKind, cite, commit_request, precondition, put, update,
@@ -20,7 +20,7 @@ use crate::history::digest;
 use crate::quotes::SourceRevision;
 use crate::snapshot::Token;
 use crate::wire::{
-    At, entry, invalid, name, object, quote, revision, selector, sha256, uuid, written,
+    At, entry, invalid, name, object, quote, revision, selector, upload, uuid, written,
 };
 
 /// What the writer read before writing.
@@ -80,8 +80,8 @@ pub(super) struct Extract {
     pub producer: Name,
     pub version: Name,
     pub config: Name,
-    pub text: [u8; 32],
-    pub layout: Option<[u8; 32]>,
+    pub text: UploadId,
+    pub layout: Option<UploadId>,
     pub properties: BTreeMap<String, Value>,
 }
 
@@ -105,7 +105,7 @@ pub(super) enum Target {
 pub(super) enum Content {
     None,
     Inline(Bytes),
-    Uploaded([u8; 32]),
+    Uploaded(UploadId),
 }
 
 /// A whole request, ready to be checked against stored data.
@@ -186,8 +186,8 @@ fn update_from(update: v1::Update) -> Result<Update, Failure> {
             producer: name(&made.producer)?,
             version: name(&made.producer_version)?,
             config: name(&made.config_hash)?,
-            text: sha256(&made.text)?,
-            layout: made.layout.as_deref().map(sha256).transpose()?,
+            text: upload(&made.text)?,
+            layout: made.layout.as_deref().map(upload).transpose()?,
             properties: object(made.extracted.unwrap_or_default())?
                 .into_iter()
                 .collect(),
@@ -207,7 +207,7 @@ fn put_from(put: v1::Put) -> Result<Put, Failure> {
     let content = match put.content {
         None => Content::None,
         Some(put::Content::Body(body)) => Content::Inline(body.into()),
-        Some(put::Content::Blob(blob)) => Content::Uploaded(sha256(&blob)?),
+        Some(put::Content::Upload(id)) => Content::Uploaded(upload(&id)?),
     };
     if matches!(content, Content::None) && !put.blocks.is_empty() {
         return Err(invalid("blocks need a body"));
