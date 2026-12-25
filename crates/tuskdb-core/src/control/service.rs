@@ -129,12 +129,13 @@ where
             let key = key(std::mem::take(&mut request.idempotency_key))?;
             let origin = Origin::of(&caller, key, digest("change_catalog", &request)?);
             let change = request.change.ok_or(ErrorKind::UnsupportedUpdate)?;
-            let subject = change::principal(&change);
+            let subject = change::subject(&change);
             for _ in 0..ATTEMPTS {
                 let catalog = self.store.catalog(caller.tenant, d).await?;
                 let mut tx = self.store.begin(caller.tenant, d).await?;
                 let head = tx.lock_head().await?;
-                let access = tx.access(caller.principal.id).await?;
+                let access = tx.access(caller.principal.id, Some(caller.credential));
+                let access = access.await?;
                 authorize(&caller, access.as_ref())?;
                 if let Some(outcome) = origin.replay(&mut tx).await? {
                     return replayed(&mut tx, &outcome, change::defines(&change)).await;
@@ -143,7 +144,7 @@ where
                     continue;
                 }
                 let access = match subject.clone()? {
-                    Some(subject) => tx.access(subject).await?,
+                    Some((principal, credential)) => tx.access(principal, credential).await?,
                     None => None,
                 };
                 let context = self.context(caller.tenant, &catalog, access);
@@ -190,7 +191,8 @@ where
     ) -> impl Reply<GetSettingResponse> {
         async move {
             let (caller, request) = permit.into_parts();
-            let access = self.store.access(caller.tenant, caller.principal.id, d);
+            let (principal, credential) = (caller.principal.id, caller.credential);
+            let access = self.store.access(caller.tenant, principal, credential, d);
             authorize(&caller, access.await?.as_ref())?;
             let name = change::setting_name(&request.name)?;
             let catalog = self.store.catalog(caller.tenant, d).await?;
@@ -283,7 +285,7 @@ where
                 if tx.catalog_version().await? != catalog.version {
                     continue;
                 }
-                let access = tx.access(OPERATOR).await?;
+                let access = tx.access(OPERATOR, None).await?;
                 let first = access.is_none();
                 let context = self.context(TenantId::OPERATOR, &catalog, access);
                 let mut edit = change::administrator(&context, OPERATOR, expires)?;
@@ -317,7 +319,8 @@ where
     ) -> Result<(TenantId, TenantState), Failure> {
         let mut tx = self.store.begin(caller.tenant, d).await?;
         let head = tx.lock_head().await?;
-        let access = tx.access(caller.principal.id).await?;
+        let access = tx.access(caller.principal.id, Some(caller.credential));
+        let access = access.await?;
         authorize(caller, access.as_ref())?;
         if let Some(outcome) = origin.replay(&mut tx).await? {
             let result = outcome.results.first().ok_or(ErrorKind::Internal)?;
@@ -421,8 +424,12 @@ where
         if let Some(catalog) = edit.catalog {
             changes.push(RowChange::Catalog(Arc::new(catalog)));
         }
-        if let Some((principal, access)) = edit.access {
-            changes.push(RowChange::Access(principal, Arc::new(access)));
+        if let Some((principal, account)) = edit.account {
+            changes.push(RowChange::Account(principal, Arc::new(account)));
+        }
+        if let Some((principal, credential, issued)) = edit.credential {
+            let issued = Arc::new(issued);
+            changes.push(RowChange::Credential(principal, credential, issued));
         }
         let event = Event {
             kind: Some(event::Kind::CatalogChanged(edit.event)),

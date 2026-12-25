@@ -134,7 +134,7 @@ where
             let tenant = caller.tenant;
             let requester = caller.clone();
             let plan = blocking(move || Plan::decode(&requester, request)).await?;
-            let access = self.store.access(tenant, caller.principal.id, d).await?;
+            let access = self.access(&caller, d).await?;
             authorize(&caller, access.as_ref(), &[Permission::Write].into())?;
             if let Some(outcome) = self.store.prior_outcome(tenant, &plan.key, d).await? {
                 return plan.replay(&outcome);
@@ -213,7 +213,8 @@ where
     ) -> Result<Option<CaptureResponse>, Failure> {
         let mut tx = self.store.begin(caller.tenant, d).await?;
         let head = tx.lock_head().await?;
-        let access = tx.access(caller.principal.id).await?;
+        let access = tx.access(caller.principal.id, Some(caller.credential));
+        let access = access.await?;
         authorize(caller, access.as_ref(), &[Permission::Write].into())?;
         if let Some(outcome) = tx.prior_outcome(&plan.key).await? {
             return plan.replay(&outcome).map(Some);

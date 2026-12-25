@@ -5,7 +5,7 @@ mod api_key;
 use secrecy::SecretString;
 use thiserror::Error;
 use tuskdb_common::clock::Timeout;
-use tuskdb_common::model::{Caller, Deadline, PrincipalId, TenantId};
+use tuskdb_common::model::{Caller, CredentialId, Deadline, PrincipalId, TenantId};
 
 use crate::policy::Access;
 
@@ -37,12 +37,13 @@ pub enum AuthError {
 
 /// The one lookup that checking an API key needs. The metadata store implements it.
 pub trait AccessReader: Send + Sync + 'static {
-    /// Return a principal's current access row, or None for an unknown principal. Fail
-    /// closed when a current row cannot be established by d.
+    /// Return a principal's account with one of its credentials, or None for an unknown
+    /// principal. Fail closed when the current state cannot be established by d.
     fn access(
         &self,
         tenant: TenantId,
         principal: PrincipalId,
+        credential: CredentialId,
         d: Deadline,
     ) -> impl Future<Output = Result<Option<Access>, AuthError>> + Send;
 }
@@ -53,9 +54,10 @@ impl<R: AccessReader> AccessReader for std::sync::Arc<R> {
         &self,
         tenant: TenantId,
         principal: PrincipalId,
+        credential: CredentialId,
         d: Deadline,
     ) -> impl Future<Output = Result<Option<Access>, AuthError>> + Send {
-        R::access(self, tenant, principal, d)
+        R::access(self, tenant, principal, credential, d)
     }
 }
 

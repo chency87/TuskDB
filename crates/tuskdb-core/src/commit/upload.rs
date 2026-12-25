@@ -243,6 +243,9 @@ fn named(updates: &[Update]) -> impl Iterator<Item = UploadId> {
         .flatten()
 }
 
+/// Fractions of a page rarely add up to exactly one, least of all as 32-bit numbers.
+const SLACK: f64 = 1e-6;
+
 /// Every box places some whole characters of the text inside a page.
 fn check_layout(text: &str, pages: Bytes) -> Result<(), Failure> {
     let layout = TextLayout::decode(pages).map_err(|_| invalid("malformed layout"))?;
@@ -251,7 +254,7 @@ fn check_layout(text: &str, pages: Bytes) -> Result<(), Failure> {
             let (start, end) = (usize::try_from(start).ok()?, usize::try_from(end).ok()?);
             text.get(start..end)
         });
-        let inside = |at: f64, length: f64| at >= 0.0 && length > 0.0 && at + length <= 1.0;
+        let inside = |at: f64, length: f64| at >= 0.0 && length > 0.0 && at + length <= 1.0 + SLACK;
         range.is_some_and(|range| !range.is_empty())
             && part.page > 0
             && inside(part.x, part.width)
@@ -260,5 +263,37 @@ fn check_layout(text: &str, pages: Bytes) -> Result<(), Failure> {
     match layout.boxes.iter().position(|part| !valid(part)) {
         Some(index) => Err(invalid(format!("invalid layout box {index}"))),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_box_may_fill_its_page_but_not_leave_it() {
+        let checked = |x: f64, width: f64| {
+            let part = PageBox {
+                start: Some(0),
+                end: Some(4),
+                page: 1,
+                x,
+                y: 0.0,
+                width,
+                height: 1.0,
+            };
+            let layout = TextLayout { boxes: vec![part] };
+            check_layout("text", layout.encode_to_vec().into())
+        };
+        // Fractions that an extractor computed from points, and as 32-bit numbers.
+        for left in 0..612 {
+            let (x, width) = (f64::from(left) / 612.0, f64::from(612 - left) / 612.0);
+            assert_eq!(checked(x, width), Ok(()), "{left}");
+            let (x, width) = (x as f32, width as f32);
+            assert_eq!(checked(x.into(), width.into()), Ok(()), "{left}");
+        }
+        for (x, width) in [(0.5, 0.51), (-0.1, 0.5), (0.5, 0.0), (0.5, f64::NAN)] {
+            assert!(checked(x, width).is_err(), "{x} {width}");
+        }
     }
 }

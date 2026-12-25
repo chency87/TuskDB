@@ -20,7 +20,7 @@ use crate::history::digest;
 use crate::quotes::SourceRevision;
 use crate::snapshot::Token;
 use crate::wire::{
-    At, entry, invalid, name, object, quote, revision, selector, upload, uuid, written,
+    At, entry, invalid, name, object, quote, revision, selector, session, upload, uuid, written,
 };
 
 /// What the writer read before writing.
@@ -134,7 +134,7 @@ impl Plan {
             .context
             .ok_or_else(|| invalid("a base is required"))?
         {
-            commit_request::Context::Session(id) => Context::Session(SessionId(uuid(&id)?)),
+            commit_request::Context::Session(id) => Context::Session(session(&id)?),
             commit_request::Context::Base(at) => Context::Base(selector(Some(at))?),
             commit_request::Context::Snapshot(text) => Context::Snapshot(Token::decode(&text)?),
         };

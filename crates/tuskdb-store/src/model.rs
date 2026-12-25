@@ -10,7 +10,7 @@ use tuskdb_common::model::{
     AnchorId, BlobKey, BlockId, CommitRef, CredentialId, EntryId, MappedBlock, Name, Origin,
     PrincipalId, RelationId, RelationType, RepresentationId, Seq, SessionId, TenantId,
 };
-use tuskdb_security::policy::Access;
+use tuskdb_security::policy::{Account, IssuedCredential};
 use uuid::Uuid;
 
 /// Request identity shared by commits and unchanged outcomes. Keys are scoped to
@@ -510,8 +510,10 @@ pub enum RowChange {
     Delete(RowKey),
     /// Replace the definitions at the next catalog version.
     Catalog(Arc<Catalog>),
-    /// Replace a principal's current access. Writers read it under the head lock.
-    Access(PrincipalId, Arc<Access>),
+    /// Replace a principal's account. Writers read it under the head lock.
+    Account(PrincipalId, Arc<Account>),
+    /// Add a credential of a principal, or replace its state.
+    Credential(PrincipalId, CredentialId, Arc<IssuedCredential>),
     /// Replace a tenant in the operator's list. Only the operator's tenant has one.
     Tenant(TenantId, Tenant),
     /// Scrub the specified entry version even in historical reads.

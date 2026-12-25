@@ -9,6 +9,7 @@ use tuskdb_common::model::{
     Scopes, TenantId,
 };
 use tuskdb_contracts::v1::{CommitRequest, EntryQuery, ErrorKind, Update};
+use tuskdb_core::failure::Failure;
 use tuskdb_core::guard::{Entrant, Gate, RateLimit, Refusal};
 use tuskdb_core::{commit, query};
 use tuskdb_security::auth::{AuthError, Authenticator, Credential};
@@ -216,6 +217,16 @@ async fn a_tenant_over_its_rate_is_told_how_long_to_wait() {
             retry_after: Some(wait),
         }) if !wait.is_zero()
     ));
+    // The caller gets the wait in whole milliseconds, and never too short.
+    for (wait, told) in [(1_500, 2), (250_000, 250)] {
+        let refusal = Refusal {
+            kind: ErrorKind::RateLimited,
+            retry_after: Some(Duration::from_micros(wait)),
+        };
+        let failure = Failure::from(refusal);
+        assert_eq!(failure.kind(), ErrorKind::RateLimited);
+        assert_eq!(failure.detail().retry_after_ms, Some(told));
+    }
 }
 
 #[tokio::test]

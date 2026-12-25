@@ -2,10 +2,10 @@ use std::sync::Arc;
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlockId, CommitRef, ConflictKey, Deadline, EntryId, PrincipalId, Seq, SessionId,
+    BlockId, CommitRef, ConflictKey, CredentialId, Deadline, EntryId, PrincipalId, Seq, SessionId,
 };
 use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step};
-use tuskdb_security::policy::IssuedCredential;
+use tuskdb_security::policy::{Access, IssuedCredential};
 use uuid::Uuid;
 
 use crate::feed::{ConsumerName, FeedError};
@@ -497,17 +497,44 @@ pub(super) async fn current_visibility(store: &impl Provider, clock: &impl Clock
     merged_history(store, d).await;
 
     // Access changes without a new version of the definitions.
-    let mut revoked = access();
-    let credential = IssuedCredential {
+    let mut issued = IssuedCredential {
         scopes: caller().principal.scopes,
         expires: clock.wall_time() + HOUR,
-        revoked: true,
+        revoked: false,
         fingerprint: None,
     };
-    revoked.credentials.insert(CREDENTIAL, credential);
-    let revoke = RowChange::Access(AUTHOR, Arc::new(revoked.clone()));
-    publish(store, 13, &[revoke], d).await;
+    let other = CredentialId(Uuid::from_u128(41));
+    let save = |credential, issued: &IssuedCredential| {
+        RowChange::Credential(AUTHOR, credential, Arc::new(issued.clone()))
+    };
+    publish(
+        store,
+        13,
+        &[save(CREDENTIAL, &issued), save(other, &issued)],
+        d,
+    )
+    .await;
+    let with = |credential| Access {
+        credential,
+        ..access()
+    };
+    let found = store.access(TENANT, AUTHOR, CREDENTIAL, d).await;
+    assert_eq!(found, Ok(Some(with(Some(issued.clone())))));
+    assert!(store.entry(old, PAGE, d).await.is_ok());
+    // One credential ends. The account and its other credential stay as they are.
+    let valid = issued.clone();
+    issued.revoked = true;
+    publish(store, 14, &[save(CREDENTIAL, &issued)], d).await;
     assert_eq!(store.catalog(TENANT, d).await, Ok(Arc::new(catalog())));
-    assert_eq!(store.access(TENANT, AUTHOR, d).await, Ok(Some(revoked)));
+    for (credential, expected) in [(CREDENTIAL, issued), (other, valid)] {
+        let found = store.access(TENANT, AUTHOR, credential, d).await;
+        assert_eq!(found, Ok(Some(with(Some(expected)))));
+    }
+    // Nobody finds a credential through another account.
+    let mut tx = locked(store, 14, d).await;
+    let stranger = PrincipalId(Uuid::from_u128(11));
+    assert_eq!(tx.access(stranger, Some(other)).await, Ok(None));
+    assert_eq!(tx.access(AUTHOR, None).await, Ok(Some(access())));
+    drop(tx);
     assert_eq!(store.entry(old, PAGE, d).await, Err(StoreError::Denied));
 }

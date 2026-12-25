@@ -17,8 +17,8 @@ use crate::model::{
 use crate::traits::{CommitTx, Read, StoreError};
 
 use super::{
-    AUTHOR, PAGE, Provider, SOURCE, access, at, caller, catalog, direct, name, page, put, record,
-    register, setup,
+    AUTHOR, CREDENTIAL, PAGE, Provider, SOURCE, access, at, caller, catalog, direct, name, page,
+    put, record, register, setup,
 };
 
 const LEFT: TenantId = TenantId(Uuid::from_u128(21));
@@ -217,6 +217,7 @@ pub(super) async fn lifecycle(store: &impl Provider, d: Deadline) {
         snapshot: &snapshot,
         caller: &member(MANAGED),
     };
+    let mut lease = None;
     for state in [
         TenantState::Active,
         TenantState::Suspended,
@@ -251,13 +252,27 @@ pub(super) async fn lifecycle(store: &impl Provider, d: Deadline) {
         assert_eq!(tx.tenant_named(&former).await, Ok(None));
         drop(tx);
 
-        let row = store.access(MANAGED, AUTHOR, d).await;
+        let row = store.access(MANAGED, AUTHOR, CREDENTIAL, d).await;
         assert_eq!(row, Ok(open.then(access)));
+        let hour = Duration::from_secs(3_600);
+        let opened = store.open_session(read.caller, hour, d).await;
+        assert_eq!(
+            opened.as_ref().err(),
+            (!open).then_some(&StoreError::Denied)
+        );
+        lease = lease.or(opened.ok());
+        let id = lease
+            .as_ref()
+            .expect("opened while the tenant was active")
+            .id;
+        let moved = store.refresh_session(read.caller, id, d).await;
+        assert_eq!(moved.err(), (!open).then_some(StoreError::Denied));
         let entry = store.entry(read, PAGE, d).await;
         assert_eq!(entry.map(|entry| entry.is_some()).unwrap_or(false), open);
         let mut tx = store.begin(MANAGED, d).await.expect("begin");
         assert_eq!(tx.lock_head().await, Ok(Seq(2)));
-        assert_eq!(tx.access(AUTHOR).await, Ok(open.then(access)));
+        let row = tx.access(AUTHOR, Some(CREDENTIAL)).await;
+        assert_eq!(row, Ok(open.then(access)));
         assert_eq!(tx.listed().await, Ok(Some(tenant)));
         assert_eq!(tx.label_used(&name("public")).await, Ok(true));
         assert_eq!(tx.label_used(&name("restricted")).await, Ok(false));

@@ -148,7 +148,7 @@ where
         let tenant = caller.tenant;
         let requester = caller.clone();
         let plan = blocking(move || Plan::decode(&requester, request)).await?;
-        let access = self.store.access(tenant, caller.principal.id, d).await?;
+        let access = self.access(&caller, d).await?;
         authorize(&caller, access.as_ref(), &plan.needs)?;
         if let Some(outcome) = self.store.prior_outcome(tenant, &plan.key, d).await? {
             return replay(&plan, &outcome);
@@ -161,6 +161,17 @@ where
             }
         }
         Err(ErrorKind::Overloaded.into())
+    }
+
+    /// Read the caller's current access.
+    pub(super) async fn access(
+        &self,
+        caller: &Caller,
+        d: Deadline,
+    ) -> Result<Option<Access>, Failure> {
+        let (principal, credential) = (caller.principal.id, caller.credential);
+        let access = self.store.access(caller.tenant, principal, credential, d);
+        Ok(access.await?)
     }
 
     async fn prepare(&self, caller: &Caller, plan: Plan, d: Deadline) -> Result<Prepared, Failure> {
@@ -222,7 +233,8 @@ where
         let plan = &prepared.plan;
         let mut tx = self.store.begin(caller.tenant, d).await?;
         let head = tx.lock_head().await?;
-        let access = tx.access(caller.principal.id).await?;
+        let access = tx.access(caller.principal.id, Some(caller.credential));
+        let access = access.await?;
         authorize(caller, access.as_ref(), &plan.needs)?;
         if let Some(outcome) = tx.prior_outcome(&plan.key).await? {
             return replay(plan, &outcome).map(Some);

@@ -80,7 +80,7 @@ A session is a snapshot for reading and a base for conflict checks; it holds no 
 
 | Operation | Request | Result |
 | --- | --- | --- |
-| open\_session | ttl, any positive duration | session ID, base (the latest commit), expires at. No call extends it |
+| open\_session | ttl, any positive duration that ends before the year 10000 | session ID, base (the latest commit), expires at. No call extends it |
 | refresh\_session | session | new base (the latest commit); used after a write conflict or to see newer commits |
 | close\_session | session | closed. Pending blobs remain protected until their recorded hold expires |
 | put\_blob | session, sha256 and size of all bytes, then the bytes (streamed) | sha256, size and the upload ID; the blob stays pending, held until its session expires, until a commit names it. Bytes that differ from the stated hash or size are refused with `invalid_update` and leave nothing. Needs `write` or `represent` |
@@ -521,7 +521,7 @@ TuskDB has no job protocol and runs no processor. Turning a raw file into text i
 - A key has one content for good: the same key with identical text, layout and extracted properties commits nothing, and a change to any of them is refused, so a representation that a citation points to never changes.
 - The commit is the extractor’s own, under its principal and credential, and history shows it. A credential can be scoped to reading sources and writing representations only.
 - TuskDB checks the form of what it is given (UTF-8 text; a layout map in the contract’s format) and nothing about how it was made or whether it is faithful to the file.
-- A layout blob is a binary `TextLayout` message. Each box maps a nonempty UTF-8 byte range in the original representation text to a one-based page. Use finite coordinates in page fractions from the upper left. Require positive width and height and keep the box within the page.
+- A layout blob is a binary `TextLayout` message. Each box maps a nonempty UTF-8 byte range in the original representation text to a one-based page. Use finite coordinates in page fractions from the upper left. Require positive width and height and keep the box within the page. A box may reach a millionth of the page beyond its edge, because fractions are rounded.
 - After the commit, TuskDB re-anchors the source’s existing citations against the new text. That is its own work, on stored text only.
 - Embeddings follow the same pattern: the upper layer computes the vectors with its own model and inserts them with put-embeddings. TuskDB stores them and answers similarity queries; it never runs a model.
 

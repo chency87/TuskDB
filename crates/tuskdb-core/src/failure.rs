@@ -14,6 +14,7 @@ use tuskdb_security::policy::Denied;
 use tuskdb_store::feed::FeedError;
 use tuskdb_store::traits::StoreError;
 
+use crate::guard::Refusal;
 use crate::wire::commit;
 
 /// The answer of a service, which a server can await on any thread.
@@ -163,9 +164,22 @@ impl From<FeedError> for Failure {
     }
 }
 
+impl From<Refusal> for Failure {
+    fn from(refusal: Refusal) -> Self {
+        let mut failure = Self::from(refusal.kind);
+        // Rounded up, so that waiting as long as stated is enough.
+        let wait = refusal
+            .retry_after
+            .map(|wait| wait.as_nanos().div_ceil(1_000_000));
+        let wait = wait.map(|wait| u64::try_from(wait).unwrap_or(u64::MAX));
+        failure.0.retry_after_ms = wait.or(failure.0.retry_after_ms);
+        failure
+    }
+}
+
 impl From<AuthError> for Failure {
     fn from(error: AuthError) -> Self {
-        crate::guard::Refusal::from(error).kind.into()
+        Refusal::from(error).into()
     }
 }
 

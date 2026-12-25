@@ -14,7 +14,7 @@ use super::service::Service;
 use crate::Metadata;
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::wire::{session, timestamp};
+use crate::wire::{invalid, session, timestamp};
 
 impl<M: Metadata, B: BlobStore, C: Clock, G> Service<M, B, C, G>
 where
@@ -24,7 +24,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns InvalidUpdate for a lifetime that is absent or not positive.
+    /// Returns InvalidUpdate for a lifetime that is absent, not positive or ends after the
+    /// year 9999, and PermissionDenied for a caller whose tenant or access was closed.
     pub fn open_session(
         &self,
         permit: Permit<OpenSessionRequest>,
@@ -36,6 +37,10 @@ where
             let ttl = ttl.filter(|ttl| !ttl.is_zero()).ok_or_else(|| {
                 Failure::from(ErrorKind::InvalidUpdate).hint("ttl must be a positive duration")
             })?;
+            let end = self.clock.wall_time().checked_add(ttl);
+            if end.is_none_or(|end| timestamp(end).is_err()) {
+                return Err(invalid("the session would end after the year 9999"));
+            }
             let row = self.store.open_session(&caller, ttl, d).await?;
             Ok(OpenSessionResponse {
                 session: row.id.0.to_string(),

@@ -29,7 +29,7 @@ use tuskdb_core::failure::Failure;
 use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request};
 use tuskdb_core::query::{self, QueryLimits};
 use tuskdb_security::auth::{ApiKeys, Credential, issue};
-use tuskdb_security::policy::{Access, Fingerprint, Grant, IssuedCredential, Target};
+use tuskdb_security::policy::{Account, Fingerprint, Grant, IssuedCredential, Target};
 use tuskdb_sim::{SimClock, blobs, metadata};
 use tuskdb_store::conformance::metadata::register;
 use tuskdb_store::feed::ChangeEvent;
@@ -79,26 +79,31 @@ fn caller(id: u128) -> Caller {
     }
 }
 
-/// The access of a test account, with the one key that [credential] presents.
-fn access(id: u128, grants: &[(Permission, Target)]) -> Arc<Access> {
+/// The one key of a test account, which [credential] presents.
+fn issued(id: u128) -> RowChange {
     let caller = caller(id);
     let issued = IssuedCredential {
-        scopes: caller.principal.scopes.clone(),
+        scopes: caller.principal.scopes,
         expires: UNIX_EPOCH + Duration::from_secs(1 << 40),
         revoked: false,
         fingerprint: Some(key(id).1),
     };
+    RowChange::Credential(caller.principal.id, caller.credential, Arc::new(issued))
+}
+
+/// Replace the grants of a test account.
+fn account(id: u128, grants: &[(Permission, Target)]) -> RowChange {
     let grants = grants.iter().cloned().zip(1..);
     let grants = grants.map(|((permission, target), id)| {
         (GrantId(Uuid::from_u128(id)), Grant { permission, target })
     });
-    Arc::new(Access {
+    let account = Account {
         kind: PrincipalKind::Account,
         display_name: "Test".to_owned(),
         disabled: false,
         grants: grants.collect(),
-        credentials: [(caller.credential, issued)].into(),
-    })
+    };
+    RowChange::Account(PrincipalId(Uuid::from_u128(id)), Arc::new(account))
 }
 
 fn relation(from: &[&str], to: &[&str], symmetric: bool) -> RelationDefinition {
@@ -232,11 +237,10 @@ async fn world() -> World<impl Metadata, impl BlobStore> {
     ];
     let changes = vec![
         RowChange::Catalog(Arc::new(catalog(1))),
-        RowChange::Access(
-            PrincipalId(Uuid::from_u128(EDITOR)),
-            access(EDITOR, &[(Read, Target::Tenant), (Write, Target::Tenant)]),
-        ),
-        RowChange::Access(PrincipalId(Uuid::from_u128(GUEST)), access(GUEST, &guest)),
+        account(EDITOR, &[(Read, Target::Tenant), (Write, Target::Tenant)]),
+        account(GUEST, &guest),
+        issued(EDITOR),
+        issued(GUEST),
     ];
     let rate = NonZeroU32::new(1_000_000).expect("positive rate");
     let world = World {
@@ -2097,9 +2101,8 @@ async fn an_upload_needs_a_current_grant() {
     };
     // Admitted while the grant was there.
     let permit = world.permit(EDITOR, commit::upload_guard(), start).await;
-    let read = access(EDITOR, &[(Permission::Read, Target::Tenant)]);
-    let editor = PrincipalId(Uuid::from_u128(EDITOR));
-    world.seed(vec![RowChange::Access(editor, read)]).await;
+    let read = [(Permission::Read, Target::Tenant)];
+    world.seed(vec![account(EDITOR, &read)]).await;
     let stream = tuskdb_blob::traits::bytes(body.to_vec());
     let stored = world.service.put_blob(permit, stream, world.deadline());
     assert_eq!(kind(stored.await), ErrorKind::PermissionDenied);
@@ -2142,9 +2145,7 @@ async fn a_racing_copy_is_authorized_again() {
             tokio::time::sleep(Duration::from_millis(500)).await;
             world.blobs.slow.store(false, Ordering::Relaxed);
             send().await.expect("the first request");
-            let editor = PrincipalId(Uuid::from_u128(EDITOR));
-            let revoked = RowChange::Access(editor, access(EDITOR, &[]));
-            world.seed(vec![revoked]).await;
+            world.seed(vec![account(EDITOR, &[])]).await;
         };
         let (copy, ()) = tokio::join!(send(), first);
         assert_eq!(kind(copy), ErrorKind::PermissionDenied);
@@ -2173,4 +2174,40 @@ async fn a_search_for_quotes_ends_at_the_deadline() {
     assert_eq!(kind(late), ErrorKind::DeadlineExceeded);
     let taken = start.elapsed();
     assert!(taken < Duration::from_secs(3), "{taken:?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_that_cannot_be_is_refused_plainly() {
+    let world = world().await;
+    for session in ["s-17", &Uuid::from_u128(5).to_string()] {
+        let request =
+            json!({"session": session, "idempotency_key": "x", "updates": create("page")});
+        assert_eq!(
+            kind(world.commit(EDITOR, request).await),
+            ErrorKind::SessionExpired
+        );
+        assert_eq!(
+            kind(world.refresh(EDITOR, session).await),
+            ErrorKind::SessionExpired
+        );
+    }
+    let open = async |seconds: u64| {
+        let ttl = Duration::from_secs(seconds).into();
+        let request = OpenSessionRequest { ttl: Some(ttl) };
+        let permit = world.permit(EDITOR, Guard::default(), request).await;
+        world.service.open_session(permit, world.deadline()).await
+    };
+    // The longest one ends with the year 9999, and its answer can be written as JSON.
+    let last = 253_402_300_799 - 1;
+    let opened = open(last).await.expect("a long session");
+    let expires = serde_json::to_value(&opened).expect("JSON")["expires_at"].take();
+    assert!(
+        expires
+            .as_str()
+            .is_some_and(|text| text.starts_with("9999-")),
+        "{expires}"
+    );
+    for seconds in [last + 10, u64::MAX >> 1] {
+        assert_eq!(kind(open(seconds).await), ErrorKind::InvalidUpdate);
+    }
 }

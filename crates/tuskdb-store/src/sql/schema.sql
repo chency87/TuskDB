@@ -22,10 +22,16 @@ CREATE TABLE IF NOT EXISTS catalogs (
     payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, revision)
 );
--- Current access per principal. Reads at any commit use the latest value.
+-- Current grants per principal. Reads at any commit use the latest value.
 CREATE TABLE IF NOT EXISTS principals (
     tenant_id TEXT NOT NULL, principal_id TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, principal_id)
+);
+-- One row per credential, so issuing one does not touch the others.
+CREATE TABLE IF NOT EXISTS credentials (
+    tenant_id TEXT NOT NULL, credential_id TEXT NOT NULL, principal_id TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (tenant_id, credential_id)
 );
 -- The operator's list of tenants, kept in the operator's own tenant. A tenant that is being
 -- deleted has no name here, so another can take it.
@@ -91,6 +97,12 @@ CREATE TABLE IF NOT EXISTS names (
 CREATE TABLE IF NOT EXISTS live_names (
     tenant_id TEXT NOT NULL, name TEXT NOT NULL, owner TEXT NOT NULL,
     PRIMARY KEY (tenant_id, name)
+);
+-- The version of each live citation. A commit that changes a body compares all of its entry's
+-- citations, however many versions and removed citations there are.
+CREATE TABLE IF NOT EXISTS live_citations (
+    tenant_id TEXT NOT NULL, row_key TEXT NOT NULL, seq BIGINT NOT NULL,
+    PRIMARY KEY (tenant_id, row_key)
 );
 -- The current kind and label of each entry, live or deleted. They decide who may read any
 -- version of it.

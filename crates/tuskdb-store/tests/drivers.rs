@@ -38,12 +38,13 @@ const WRITER_WAIT: Duration = Duration::from_secs(10);
 const HOUR: Duration = Duration::from_secs(3600);
 
 // Every table, for checking that reads write nothing.
-const TABLES: [&str; 20] = [
+const TABLES: [&str; 22] = [
     "commits",
     "outcomes",
     "outbox",
     "catalogs",
     "principals",
+    "credentials",
     "tenants",
     "sessions",
     "blobs",
@@ -53,6 +54,7 @@ const TABLES: [&str; 20] = [
     "properties",
     "names",
     "live_names",
+    "live_citations",
     "entry_access",
     "erased",
     "conflicts",

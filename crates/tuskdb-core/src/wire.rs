@@ -133,8 +133,11 @@ pub(crate) fn session(text: &str) -> Result<SessionId, Failure> {
 }
 
 pub(crate) fn timestamp(time: SystemTime) -> Result<Timestamp, Failure> {
-    let since = time.duration_since(UNIX_EPOCH);
-    let since = since.map_err(|_| ErrorKind::Internal)?;
+    // Protobuf timestamps, and their JSON form, end with the year 9999.
+    const LAST: u64 = 253_402_300_799;
+    let since = time.duration_since(UNIX_EPOCH).ok();
+    let since = since.filter(|since| since.as_secs() <= LAST);
+    let since = since.ok_or(ErrorKind::Internal)?;
     Ok(Timestamp {
         seconds: i64::try_from(since.as_secs()).map_err(|_| ErrorKind::Internal)?,
         nanos: i32::try_from(since.subsec_nanos()).map_err(|_| ErrorKind::Internal)?,

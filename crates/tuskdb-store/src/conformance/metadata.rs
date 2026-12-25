@@ -24,7 +24,7 @@ use tuskdb_common::model::{
     TenantId,
 };
 use tuskdb_security::auth::AccessReader;
-use tuskdb_security::policy::{Access, Grant, Target};
+use tuskdb_security::policy::{Access, Account, Grant, Target};
 use uuid::Uuid;
 
 use crate::feed::{ChangeEvent, ConsumerName, CursorStore, OutboxReader};
@@ -136,12 +136,15 @@ fn access() -> Access {
             label: name("public"),
         },
     };
-    Access {
+    let account = Account {
         kind: PrincipalKind::Account,
         display_name: "Author".to_owned(),
         disabled: false,
         grants: [(GrantId(Uuid::from_u128(1)), grant)].into(),
-        credentials: BTreeMap::new(),
+    };
+    Access {
+        account,
+        credential: None,
     }
 }
 
@@ -149,7 +152,7 @@ fn access() -> Access {
 fn setup() -> [RowChange; 2] {
     [
         RowChange::Catalog(Arc::new(catalog())),
-        RowChange::Access(AUTHOR, Arc::new(access())),
+        RowChange::Account(AUTHOR, Arc::new(access().account)),
     ]
 }
 
@@ -461,9 +464,11 @@ pub async fn verify_reopened(store: &impl Provider, clock: &impl Clock, session:
     );
     assert_eq!(store.find_commit(TENANT, at(9).id, d).await, Ok(None));
     assert_eq!(store.catalog(TENANT, d).await, Ok(Arc::new(catalog())));
-    assert_eq!(store.access(TENANT, AUTHOR, d).await, Ok(Some(access())));
+    let found = store.access(TENANT, AUTHOR, CREDENTIAL, d).await;
+    assert_eq!(found, Ok(Some(access())));
     let stranger = PrincipalId(Uuid::from_u128(11));
-    assert_eq!(store.access(TENANT, stranger, d).await, Ok(None));
+    let found = store.access(TENANT, stranger, CREDENTIAL, d).await;
+    assert_eq!(found, Ok(None));
     for outcome in [record(4).outcome, noop()] {
         assert_eq!(
             store.prior_outcome(TENANT, &outcome.key, d).await,
@@ -571,7 +576,7 @@ pub async fn check(store: &impl Provider, clock: &impl Clock) {
 /// # Panics
 /// Panics if the change set used for revert still contains the removed content.
 pub async fn verify_scrubbed(store: &impl Provider, clock: &impl Clock) {
-    let mut tx = locked(store, 13, deadline(clock)).await;
+    let mut tx = locked(store, 14, deadline(clock)).await;
     let block = tuskdb_common::model::ConflictKey::Block(PAGE, BlockId(name("b7")));
     assert_eq!(
         tx.changed_after(std::slice::from_ref(&block), Seq(2), &[])

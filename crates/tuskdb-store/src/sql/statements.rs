@@ -2,7 +2,7 @@
 
 use serde::{Serialize, de::DeserializeOwned};
 use tuskdb_common::model::{
-    BlobKey, Caller, CommitId, CommitRef, PrincipalId, Seq, SessionId, TenantId,
+    BlobKey, Caller, CommitId, CommitRef, CredentialId, PrincipalId, Seq, SessionId, TenantId,
 };
 use tuskdb_security::policy::Access;
 
@@ -45,14 +45,29 @@ pub(super) fn head(db: &dyn Sql) -> Result<Option<CommitRef>> {
 }
 
 /// Every call starts from the caller's access, so a tenant that is not active is closed to
-/// authentication, reads and commits alike.
-pub(super) fn access(db: &dyn Sql, principal: PrincipalId) -> Result<Option<Access>> {
+/// authentication, reads and commits alike. One statement finds the account and the one
+/// credential, however many the account has.
+pub(super) fn access(
+    db: &dyn Sql,
+    principal: PrincipalId,
+    credential: Option<CredentialId>,
+) -> Result<Option<Access>> {
+    let credential = credential.map(|id| id.0.to_string()).unwrap_or_default();
     get(
         db,
-        "SELECT payload FROM principals WHERE tenant_id = ?1 AND principal_id = ?2
-         AND EXISTS (SELECT 1 FROM tenants t
-                     WHERE t.tenant_id = ?3 AND t.managed_id = ?1 AND t.active = 'true')",
-        &[&principal.0.to_string(), &TenantId::OPERATOR.0.to_string()],
+        r#"SELECT '{"account":' || p.payload || ',"credential":'
+                  || COALESCE(c.payload, 'null') || '}'
+           FROM principals p
+           LEFT JOIN credentials c ON c.tenant_id = ?1 AND c.credential_id = ?3
+                AND c.principal_id = p.principal_id
+           WHERE p.tenant_id = ?1 AND p.principal_id = ?2
+           AND EXISTS (SELECT 1 FROM tenants t
+                       WHERE t.tenant_id = ?4 AND t.managed_id = ?1 AND t.active = 'true')"#,
+        &[
+            &principal.0.to_string(),
+            &credential,
+            &TenantId::OPERATOR.0.to_string(),
+        ],
     )
 }
 

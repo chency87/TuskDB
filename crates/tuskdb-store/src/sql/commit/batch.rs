@@ -51,6 +51,7 @@ impl Batch {
         let mut redacted = HashSet::new();
         let mut catalog_changed = false;
         let mut principals = HashSet::new();
+        let mut credentials = HashSet::new();
         let mut tenants = HashSet::new();
         // Release all old names before checking the new namespace, including swaps.
         for change in &batch.changes {
@@ -64,8 +65,14 @@ impl Batch {
                     catalog_changed = true;
                     continue;
                 }
-                RowChange::Access(id, _) => {
+                RowChange::Account(id, _) => {
                     if !principals.insert(*id) {
+                        return Err(StoreError::Constraint);
+                    }
+                    continue;
+                }
+                RowChange::Credential(_, id, _) => {
+                    if !credentials.insert(*id) {
                         return Err(StoreError::Constraint);
                     }
                     continue;
@@ -512,9 +519,26 @@ fn save_change(db: &dyn Sql, change: &RowChange, at: CommitRef) -> Result<String
                 redacted: false,
             };
             save_version(db, &key, at.seq, Some(&version))?;
-            return Ok(row_key(&key));
+            let stored = row_key(&key);
+            if matches!(row.as_ref(), Row::Citation(_)) {
+                db.execute(
+                    "INSERT INTO live_citations (tenant_id, row_key, seq)
+                     VALUES (?1, ?2, CAST(?3 AS BIGINT))
+                     ON CONFLICT (tenant_id, row_key) DO UPDATE SET seq = excluded.seq",
+                    &[&stored, &at.seq.0.to_string()],
+                )?;
+            }
+            return Ok(stored);
         }
-        RowChange::Delete(key) => save_version(db, key, at.seq, None)?,
+        RowChange::Delete(key) => {
+            save_version(db, key, at.seq, None)?;
+            if matches!(key, RowKey::Citation(..)) {
+                db.execute(
+                    "DELETE FROM live_citations WHERE tenant_id = ?1 AND row_key = ?2",
+                    &[&row_key(key)],
+                )?;
+            }
+        }
         RowChange::Catalog(catalog) => db.execute(
             "INSERT INTO catalogs (tenant_id, revision, commit_id, payload)
              VALUES (?1, CAST(?2 AS BIGINT), ?3, ?4)",
@@ -524,10 +548,20 @@ fn save_change(db: &dyn Sql, change: &RowChange, at: CommitRef) -> Result<String
                 &json(catalog)?,
             ],
         )?,
-        RowChange::Access(principal, access) => db.execute(
+        RowChange::Credential(principal, credential, issued) => db.execute(
+            "INSERT INTO credentials (tenant_id, credential_id, principal_id, payload)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT (tenant_id, credential_id) DO UPDATE SET payload = excluded.payload",
+            &[
+                &credential.0.to_string(),
+                &principal.0.to_string(),
+                &json(issued)?,
+            ],
+        )?,
+        RowChange::Account(principal, account) => db.execute(
             "INSERT INTO principals (tenant_id, principal_id, payload) VALUES (?1, ?2, ?3)
              ON CONFLICT (tenant_id, principal_id) DO UPDATE SET payload = excluded.payload",
-            &[&principal.0.to_string(), &json(access)?],
+            &[&principal.0.to_string(), &json(account)?],
         )?,
         RowChange::Tenant(id, tenant) => db.execute(
             "INSERT INTO tenants (tenant_id, managed_id, name, active, payload)

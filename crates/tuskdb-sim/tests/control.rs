@@ -21,7 +21,7 @@ use tuskdb_core::Metadata;
 use tuskdb_core::commit::{self, CommitLimits};
 use tuskdb_core::control::{self, catalog_guard, operator_guard};
 use tuskdb_core::failure::Failure;
-use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Refusal, Request};
+use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request};
 use tuskdb_security::auth::{ApiKeys, Credential, Secret};
 use tuskdb_sim::{SimClock, blobs, metadata};
 use tuskdb_store::feed::OutboxReader;
@@ -109,12 +109,9 @@ impl<M: Metadata> World<M> {
         guard: Guard<R>,
         request: R,
     ) -> Result<Permit<R>, Failure> {
-        let refused = |refusal: Refusal| Failure::from(refusal.kind);
         let key = Credential(key.to_owned().into());
         let entrant = self.gate.enter(&key, self.deadline()).await;
-        guard
-            .check(entrant.map_err(refused)?, request)
-            .map_err(refused)
+        guard.check(entrant?, request).map_err(Failure::from)
     }
 
     async fn operator(&self) -> String {
@@ -250,6 +247,11 @@ async fn an_empty_database_becomes_a_tenant_that_an_agent_writes_to() {
         let image = |change: &RowChange| matches!(change, RowChange::Catalog(_));
         if changes.iter().any(image) {
             images.push(seq);
+        }
+        // A new key is stored by itself, so an account can have any number of them.
+        let key = |change: &RowChange| matches!(change, RowChange::Credential(..));
+        if seq == 5 {
+            assert!(changes.len() == 1 && changes.iter().all(key), "{changes:?}");
         }
     }
     assert_eq!(images, [2]);

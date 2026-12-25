@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlobKey, Caller, ConflictKey, Deadline, EntryId, Name, PrincipalId, RelationType,
+    BlobKey, Caller, ConflictKey, CredentialId, Deadline, EntryId, Name, PrincipalId, RelationType,
     RepresentationId, Seq, SessionId, TenantId,
 };
 use tuskdb_security::policy::Access;
@@ -123,12 +123,10 @@ pub(super) fn citations(db: &dyn Sql, entry: EntryId) -> Result<Vec<Citation>> {
     // Citation keys start with the entry and a delimiter, so one key range holds them all.
     let entry = entry.0;
     db.query(
-        "SELECT c.payload FROM versions c
-         WHERE c.tenant_id = ?1 AND c.row_key > ?2 AND c.row_key < ?3 AND c.payload <> ''
-         AND c.seq = (SELECT h.seq FROM versions h
-                      WHERE h.tenant_id = ?1 AND h.row_key = c.row_key
-                      ORDER BY h.seq DESC LIMIT 1)
-         ORDER BY c.row_key",
+        "SELECT c.payload FROM live_citations l
+         JOIN versions c ON c.tenant_id = ?1 AND c.row_key = l.row_key AND c.seq = l.seq
+         WHERE l.tenant_id = ?1 AND l.row_key > ?2 AND l.row_key < ?3
+         ORDER BY l.row_key",
         &[&format!("4{entry}!"), &format!("4{entry}\"")],
     )?
     .iter()
@@ -426,8 +424,12 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         .await
     }
 
-    async fn access(&mut self, principal: PrincipalId) -> Result<Option<Access>> {
-        self.read(move |db| access(db, principal)).await
+    async fn access(
+        &mut self,
+        principal: PrincipalId,
+        credential: Option<CredentialId>,
+    ) -> Result<Option<Access>> {
+        self.read(move |db| access(db, principal, credential)).await
     }
 
     async fn listed(&mut self) -> Result<Option<Tenant>> {

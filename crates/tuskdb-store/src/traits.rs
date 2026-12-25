@@ -8,8 +8,8 @@ use serde_json::Value;
 use thiserror::Error;
 use tuskdb_common::clock::Timeout;
 use tuskdb_common::model::{
-    BlobKey, Caller, CommitId, CommitRef, ConflictKey, Deadline, EntryId, Name, PrincipalId,
-    RelationType, Seq, SessionId, Snapshot, TenantId, UploadId,
+    BlobKey, Caller, CommitId, CommitRef, ConflictKey, CredentialId, Deadline, EntryId, Name,
+    PrincipalId, RelationType, Seq, SessionId, Snapshot, TenantId, UploadId,
 };
 use tuskdb_common::query::EntryQuery;
 use tuskdb_security::policy::{Access, Denied};
@@ -104,7 +104,8 @@ pub trait MetadataStore: Send + Sync + 'static {
         id: CommitId,
         d: Deadline,
     ) -> impl Operation<Option<CommitRef>>;
-    /// Allocate a fresh lease at head. Reject zero or unrepresentable lifetimes.
+    /// Allocate a fresh lease at head. Reject zero or unrepresentable lifetimes, and a caller
+    /// whose tenant is not active or whose access was withdrawn.
     fn open_session(
         &self,
         caller: &Caller,
@@ -177,8 +178,8 @@ pub trait CommitTx: Send + Sized {
     /// Read present rows in request order.
     fn current(&mut self, keys: &[RowKey]) -> impl Operation<Vec<VersionedRow>>;
     /// List the entry's live citations in block and anchor order, whether or not a caller
-    /// could read their sources. The cost grows with the citation changes made to this
-    /// entry, not with its edits.
+    /// could read their sources. The cost grows with these citations alone, not with their
+    /// earlier versions or with removed ones.
     fn citations(&mut self, entry: EntryId) -> impl Operation<Vec<Citation>>;
     /// Return the newest revision of each source that has one, in request order.
     fn latest_revisions(&mut self, sources: &[EntryId]) -> impl Operation<Vec<Revision>>;
@@ -199,9 +200,13 @@ pub trait CommitTx: Send + Sized {
     fn changes_of(&mut self, seq: Seq) -> impl Operation<Vec<RowChange>>;
     /// Return the record that a commit was published with. Reject missing commits.
     fn record_of(&mut self, seq: Seq) -> impl Operation<CommitRecord>;
-    /// Read a principal's access under the lock, to recheck authorization. A tenant that
-    /// is not active has none.
-    fn access(&mut self, principal: PrincipalId) -> impl Operation<Option<Access>>;
+    /// Read a principal's account under the lock, with one of its credentials if that is
+    /// asked for, to recheck authorization. A tenant that is not active has none.
+    fn access(
+        &mut self,
+        principal: PrincipalId,
+        credential: Option<CredentialId>,
+    ) -> impl Operation<Option<Access>>;
     /// Read this transaction's own tenant from the operator's list. The state can change as
     /// soon as it was read, because the list is under the operator's lock.
     fn listed(&mut self) -> impl Operation<Option<Tenant>>;

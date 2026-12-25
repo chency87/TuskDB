@@ -69,7 +69,7 @@ impl<C: Clock, G: Send + Sync + 'static, D: Driver> Store<C, G, D> {
         let snapshot = read.snapshot.clone();
         let caller = read.caller.clone();
         self.read_db(snapshot.tenant, d, move |db| {
-            let access = access(db, caller.principal.id)?;
+            let access = access(db, caller.principal.id, Some(caller.credential))?;
             run(View::open(db, access.as_ref(), &caller, &snapshot)?)
         })
         .await
@@ -1145,7 +1145,7 @@ mod tests {
             },
         )
         .expect("symmetric relation");
-        let access = access(&scoped, caller.principal.id).expect("access");
+        let access = access(&scoped, caller.principal.id, Some(caller.credential)).expect("access");
 
         // Act
         for snapshot in [&old, &overlay] {
@@ -1280,6 +1280,8 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert!(!steps.is_empty());
+        // An edit loads the live citations by their versions, not by searching all versions.
+        assert!(steps.iter().any(|step| step.starts_with("SEARCH l USING")));
         // An overlay read walks a key's versions once, not once per own commit.
         let probes = |step: &&String| step.starts_with("SEARCH h ") && step.contains("seq=?");
         assert_eq!(steps.iter().find(probes), None);

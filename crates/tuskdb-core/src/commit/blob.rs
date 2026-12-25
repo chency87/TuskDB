@@ -42,8 +42,7 @@ where
     ) -> impl Reply<PutBlobResponse> {
         async move {
             let (caller, start) = permit.into_parts();
-            let access = self.store.access(caller.tenant, caller.principal.id, d);
-            let access = access.await?;
+            let access = self.access(&caller, d).await?;
             let mut uses = UPLOADERS.into_iter();
             if !uses.any(|need| authorize(&caller, access.as_ref(), &[need].into()).is_ok()) {
                 return Err(ErrorKind::PermissionDenied.into());

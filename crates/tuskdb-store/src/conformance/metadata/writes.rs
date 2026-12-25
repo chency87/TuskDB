@@ -13,8 +13,8 @@ use crate::model::{CatalogVersion, Row, RowChange, RowKey};
 use crate::traits::{CommitTx, StoreError};
 
 use super::{
-    AUTHOR, HOUR, OTHER, PAGE, Provider, SOURCE, TENANT, caller, catalog, deadline, event, locked,
-    name, noop, page, put, record, source, version,
+    AUTHOR, CREDENTIAL, HOUR, OTHER, PAGE, Provider, SOURCE, TENANT, caller, catalog, deadline,
+    event, locked, name, noop, page, put, record, source, version,
 };
 
 pub(super) async fn competing_writers(store: &impl Provider, clock: &impl Clock) {
@@ -40,7 +40,10 @@ pub(super) async fn competing_writers(store: &impl Provider, clock: &impl Clock)
 
 pub(super) async fn retry_and_conflicts(store: &impl Provider, d: Deadline) {
     let mut tx = locked(store, 4, d).await;
-    assert_eq!(tx.access(AUTHOR).await, Ok(Some(super::access())));
+    assert_eq!(
+        tx.access(AUTHOR, Some(CREDENTIAL)).await,
+        Ok(Some(super::access()))
+    );
     let result = record(4).outcome;
     assert_eq!(
         tx.prior_outcome(&result.key).await,
@@ -201,8 +204,8 @@ pub(super) async fn constraints(store: &impl Provider, d: Deadline) {
             put(Row::Redirect(SOURCE, PAGE)),
         ],
         vec![
-            RowChange::Access(AUTHOR, Arc::new(super::access())),
-            RowChange::Access(AUTHOR, Arc::new(super::access())),
+            RowChange::Account(AUTHOR, Arc::new(super::access().account)),
+            RowChange::Account(AUTHOR, Arc::new(super::access().account)),
         ],
     ];
     for batch in batches {

@@ -1,5 +1,5 @@
-//! The rules of one catalog change, over the current definitions and the access row of the
-//! principal it concerns.
+//! The rules of one catalog change, over the current definitions and the account and
+//! credential it concerns.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::SystemTime;
@@ -12,7 +12,7 @@ use tuskdb_common::model::{
 use tuskdb_common::schema::Checker;
 use tuskdb_contracts::v1::{self, CatalogChange, ErrorKind, change_catalog_request::Change};
 use tuskdb_security::auth::{Credential, Secret, issue};
-use tuskdb_security::policy::{Access, Grant, IssuedCredential, Target};
+use tuskdb_security::policy::{Access, Account, Grant, IssuedCredential, Target};
 use tuskdb_store::model::{Catalog, KindDefinition, RelationDefinition, SchemaMode, Strength};
 use uuid::Uuid;
 
@@ -30,7 +30,7 @@ pub(crate) const SOURCE_KIND: &str = "capture.source_kind";
 pub(super) struct Context<'a> {
     pub tenant: TenantId,
     pub catalog: &'a Catalog,
-    /// Access row of the principal that [principal] names.
+    /// The account that [subject] names, with the credential.
     pub access: Option<Access>,
     pub now: SystemTime,
     pub ids: &'a (dyn Fn() -> Uuid + Sync),
@@ -42,7 +42,8 @@ pub(super) struct Context<'a> {
 pub(super) struct Edit {
     /// The next version of the definitions. Absent if only access changed.
     pub catalog: Option<Catalog>,
-    pub access: Option<(PrincipalId, Access)>,
+    pub account: Option<(PrincipalId, Account)>,
+    pub credential: Option<(PrincipalId, CredentialId, IssuedCredential)>,
     pub assigned: Option<Uuid>,
     /// A new key, to be shown once.
     pub key: Option<Credential>,
@@ -77,8 +78,10 @@ fn id(what: &str, text: &str) -> Result<Uuid, Failure> {
     text.parse().map_err(|_| unknown(what, text))
 }
 
-/// Return the principal whose access a change needs to know.
-pub(super) fn principal(change: &Change) -> Result<Option<PrincipalId>, Failure> {
+/// Return the principal whose account a change needs to know, and which of its credentials.
+pub(super) fn subject(
+    change: &Change,
+) -> Result<Option<(PrincipalId, Option<CredentialId>)>, Failure> {
     let text = match change {
         Change::DisablePrincipal(principal) => principal,
         Change::IssueCredential(issue) => &issue.principal_id,
@@ -87,7 +90,14 @@ pub(super) fn principal(change: &Change) -> Result<Option<PrincipalId>, Failure>
         Change::RevokeGrant(revoke) => &revoke.principal_id,
         _ => return Ok(None),
     };
-    id("principal", text).map(|id| Some(PrincipalId(id)))
+    let principal = PrincipalId(id("principal", text)?);
+    let credential = match change {
+        Change::RevokeCredential(revoke) => {
+            Some(CredentialId(id("credential", &revoke.credential_id)?))
+        }
+        _ => None,
+    };
+    Ok(Some((principal, credential)))
 }
 
 /// Whether a change is to the definitions, which have versions. The others change the access
@@ -125,31 +135,34 @@ pub(super) fn apply(change: Change, context: Context<'_>) -> Result<Edit, Failur
 fn give_access(change: Change, context: Context<'_>) -> Result<Edit, Failure> {
     let catalog = context.catalog;
     let mut edit = Edit::of(catalog);
-    let (subject, access) = match (principal(&change)?, change) {
+    let subject = match (subject(&change)?, change) {
         (None, Change::CreatePrincipal(create)) => {
             let subject = PrincipalId((context.ids)());
             edit.assigned = Some(subject.0);
-            (subject, account(named(&create.display_name)?))
+            edit.account = Some((subject, account(named(&create.display_name)?)));
+            subject
         }
-        (Some(subject), change) => {
+        (Some((subject, _)), change) => {
             let access = context.access.clone();
-            let mut access = access.ok_or_else(|| unknown("principal", &subject.0.to_string()))?;
+            let access = access.ok_or_else(|| unknown("principal", &subject.0.to_string()))?;
+            let mut account = access.account;
             match change {
-                Change::DisablePrincipal(_) => access.disabled = true,
+                Change::DisablePrincipal(_) => {
+                    account.disabled = true;
+                    edit.account = Some((subject, account));
+                }
                 Change::IssueCredential(request) => {
                     let scopes = scopes(request.permissions, catalog)?;
                     let expires = instant(request.expires_at, context.now)?;
-                    let (credential, key) =
-                        add_key(&context, subject, &mut access, scopes, expires);
-                    edit.assigned = Some(credential.0);
-                    edit.key = Some(key);
+                    add_key(&context, subject, &mut edit, scopes, expires);
                 }
                 Change::RevokeCredential(revoke) => {
                     let credential = CredentialId(id("credential", &revoke.credential_id)?);
-                    let issued = access.credentials.get_mut(&credential);
-                    let issued =
-                        issued.ok_or_else(|| unknown("credential", &revoke.credential_id))?;
+                    let mut issued = access
+                        .credential
+                        .ok_or_else(|| unknown("credential", &revoke.credential_id))?;
                     issued.revoked = true;
+                    edit.credential = Some((subject, credential, issued));
                 }
                 Change::Grant(request) => {
                     let grant = Grant {
@@ -157,22 +170,23 @@ fn give_access(change: Change, context: Context<'_>) -> Result<Edit, Failure> {
                         target: target(&request, catalog)?,
                     };
                     let id = GrantId((context.ids)());
-                    access.grants.insert(id, grant);
+                    account.grants.insert(id, grant);
+                    edit.account = Some((subject, account));
                     edit.assigned = Some(id.0);
                 }
                 Change::RevokeGrant(revoke) => {
                     let grant = GrantId(id("grant", &revoke.grant_id)?);
-                    let removed = access.grants.remove(&grant);
+                    let removed = account.grants.remove(&grant);
                     removed.ok_or_else(|| unknown("grant", &revoke.grant_id))?;
+                    edit.account = Some((subject, account));
                 }
                 _ => return Err(ErrorKind::Internal.into()),
             }
-            (subject, access)
+            subject
         }
         (None, _) => return Err(ErrorKind::Internal.into()),
     };
     edit.event.grants.push(subject.0.to_string());
-    edit.access = Some((subject, access));
     Ok(edit)
 }
 
@@ -230,13 +244,12 @@ fn define(change: Change, current: &Catalog) -> Result<Edit, Failure> {
 }
 
 /// A new account. It can do nothing until it gets a grant and a key.
-fn account(display_name: Name) -> Access {
-    Access {
+fn account(display_name: Name) -> Account {
+    Account {
         kind: PrincipalKind::Account,
         display_name: display_name.as_str().to_owned(),
         disabled: false,
         grants: BTreeMap::new(),
-        credentials: BTreeMap::new(),
     }
 }
 
@@ -248,35 +261,33 @@ pub(super) fn administrator(
     principal: PrincipalId,
     expires: SystemTime,
 ) -> Result<Edit, Failure> {
-    let mut access = match &context.access {
-        Some(access) => access.clone(),
+    let mut account = match &context.access {
+        Some(access) => access.account.clone(),
         None => account(named("Administrator")?),
     };
-    access.disabled = false;
+    account.disabled = false;
     let whole = Grant {
         permission: Permission::Admin,
         target: Target::Tenant,
     };
-    if !access.grants.values().any(|grant| *grant == whole) {
-        access.grants.insert(GrantId((context.ids)()), whole);
+    if !account.grants.values().any(|grant| *grant == whole) {
+        account.grants.insert(GrantId((context.ids)()), whole);
     }
     let scopes = Scopes([(Permission::Admin, Kinds::Every)].into());
-    let (credential, key) = add_key(context, principal, &mut access, scopes, expires);
     let mut edit = Edit::of(context.catalog);
+    add_key(context, principal, &mut edit, scopes, expires);
     edit.event.grants.push(principal.0.to_string());
-    edit.access = Some((principal, access));
-    edit.assigned = Some(credential.0);
-    edit.key = Some(key);
+    edit.account = Some((principal, account));
     Ok(edit)
 }
 
 fn add_key(
     context: &Context<'_>,
     principal: PrincipalId,
-    access: &mut Access,
+    edit: &mut Edit,
     scopes: Scopes,
     expires: SystemTime,
-) -> (CredentialId, Credential) {
+) {
     let credential = CredentialId((context.ids)());
     let secret = (context.secrets)();
     let (key, fingerprint) = issue(context.tenant, principal, credential, &secret);
@@ -286,8 +297,9 @@ fn add_key(
         revoked: false,
         fingerprint: Some(fingerprint),
     };
-    access.credentials.insert(credential, issued);
-    (credential, key)
+    edit.credential = Some((principal, credential, issued));
+    edit.assigned = Some(credential.0);
+    edit.key = Some(key);
 }
 
 /// Read an expiry that lies in the future.

@@ -150,7 +150,7 @@ impl<M: Metadata> Deployment<M> {
         guard: Guard<R>,
         request: R,
     ) -> Result<Permit<R>, Refused> {
-        let refused = |refusal: Refusal| Refused::from(Failure::from(refusal.kind));
+        let refused = |refusal: Refusal| Refused::from(Failure::from(refusal));
         let key = Credential(key.to_owned().into());
         let entrant = self.gate.enter(&key, deadline()).await;
         guard

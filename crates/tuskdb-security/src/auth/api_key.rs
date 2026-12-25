@@ -1,5 +1,5 @@
-//! API keys. A key names its tenant, principal and credential, so it is checked against
-//! one stored access row. The row holds a fingerprint, never the key.
+//! API keys. A key names its tenant, principal and credential, so one lookup finds what it is
+//! checked against. The credential's row holds a fingerprint, never the key.
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -11,7 +11,7 @@ use tuskdb_common::model::{Caller, CredentialId, Deadline, Principal, PrincipalI
 use uuid::Uuid;
 
 use super::{AccessReader, AuthError, Authenticator, Credential};
-use crate::policy::Fingerprint;
+use crate::policy::{Access, Fingerprint};
 
 /// Lets people and scanners recognize a leaked key.
 const PREFIX: &str = "tusk_";
@@ -54,7 +54,7 @@ pub fn issue(
     (Credential(key.into()), fingerprint(&secret[..]))
 }
 
-/// Verifies API keys through a lookup of access rows. It holds no database credential.
+/// Verifies API keys through a lookup of accounts and credentials. It holds no database credential.
 pub struct ApiKeys<R, C> {
     rows: R,
     clock: C,
@@ -85,14 +85,17 @@ impl<R: AccessReader, C: Clock> Authenticator for ApiKeys<R, C> {
         let key = CredentialId(id(2)?);
         let presented = fingerprint(&bytes[3 * ID..KEY]);
 
-        let access = self.rows.access(tenant, principal, d).await?;
-        let mut access = access.ok_or(AuthError::Invalid)?;
-        let issued = access.credentials.remove(&key).ok_or(AuthError::Invalid)?;
+        let access = self.rows.access(tenant, principal, key, d).await?;
+        let Access {
+            account,
+            credential,
+        } = access.ok_or(AuthError::Invalid)?;
+        let issued = credential.ok_or(AuthError::Invalid)?;
         // Check the secret first, so a caller without it learns nothing about the key.
         if issued.fingerprint != Some(presented) {
             return Err(AuthError::Invalid);
         }
-        if access.disabled || issued.revoked {
+        if account.disabled || issued.revoked {
             return Err(AuthError::Revoked);
         }
         if issued.expires <= self.clock.wall_time() {
@@ -103,7 +106,7 @@ impl<R: AccessReader, C: Clock> Authenticator for ApiKeys<R, C> {
             credential: key,
             principal: Principal {
                 id: principal,
-                kind: access.kind,
+                kind: account.kind,
                 scopes: issued.scopes,
             },
         })
@@ -117,7 +120,7 @@ mod tests {
     use tuskdb_common::model::{Kinds, Permission, PrincipalKind, Scopes};
 
     use super::*;
-    use crate::policy::{Access, IssuedCredential};
+    use crate::policy::{Account, IssuedCredential};
 
     const TENANT: TenantId = TenantId(Uuid::from_u128(1));
     const PRINCIPAL: PrincipalId = PrincipalId(Uuid::from_u128(2));
@@ -139,7 +142,7 @@ mod tests {
         }
     }
 
-    /// One stored row, found only by its own tenant and principal.
+    /// One stored credential, found only by its own IDs.
     struct Row(Access);
 
     impl AccessReader for Row {
@@ -147,9 +150,12 @@ mod tests {
             &self,
             tenant: TenantId,
             principal: PrincipalId,
+            credential: CredentialId,
             _: Deadline,
         ) -> Result<Option<Access>, AuthError> {
-            Ok(((tenant, principal) == (TENANT, PRINCIPAL)).then(|| self.0.clone()))
+            let mut found = self.0.clone();
+            found.credential.take_if(|_| credential != CREDENTIAL);
+            Ok(((tenant, principal) == (TENANT, PRINCIPAL)).then_some(found))
         }
     }
 
@@ -164,12 +170,15 @@ mod tests {
             revoked: false,
             fingerprint: Some(issue(TENANT, PRINCIPAL, CREDENTIAL, &secret(7)).1),
         };
-        Access {
+        let account = Account {
             kind: PrincipalKind::Account,
             display_name: String::new(),
             disabled: false,
             grants: Default::default(),
-            credentials: [(CREDENTIAL, issued)].into(),
+        };
+        Access {
+            account,
+            credential: Some(issued),
         }
     }
 
@@ -181,7 +190,7 @@ mod tests {
     }
 
     fn issued(access: &mut Access) -> &mut IssuedCredential {
-        access.credentials.get_mut(&CREDENTIAL).expect("credential")
+        access.credential.as_mut().expect("credential")
     }
 
     #[tokio::test]
@@ -190,10 +199,7 @@ mod tests {
         let caller = verify(stored(), &key).await.expect("valid key");
         assert_eq!((caller.tenant, caller.credential), (TENANT, CREDENTIAL));
         assert_eq!(caller.principal.id, PRINCIPAL);
-        assert_eq!(
-            caller.principal.scopes,
-            stored().credentials[&CREDENTIAL].scopes
-        );
+        assert_eq!(caller.principal.scopes, issued(&mut stored()).scopes);
     }
 
     #[tokio::test]
@@ -237,7 +243,7 @@ mod tests {
         let (guess, _) = issue(TENANT, PRINCIPAL, CREDENTIAL, &secret(8));
         let (mut revoked, mut disabled, mut expired) = (stored(), stored(), stored());
         issued(&mut revoked).revoked = true;
-        disabled.disabled = true;
+        disabled.account.disabled = true;
         issued(&mut expired).expires = NOW;
         for (access, error) in [
             (revoked, AuthError::Revoked),

@@ -6,7 +6,8 @@ use std::time::{Duration, SystemTime};
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlobKey, Caller, CommitId, CommitRef, Deadline, PrincipalId, Seq, SessionId, TenantId, UploadId,
+    BlobKey, Caller, CommitId, CommitRef, CredentialId, Deadline, PrincipalId, Seq, SessionId,
+    TenantId, UploadId,
 };
 use tuskdb_security::auth::{AccessReader, AuthError};
 use tuskdb_security::policy::Access;
@@ -20,6 +21,15 @@ use super::{
     BlobRecord, BlobState, Driver, Result, Sql, Store, access, blob, check_live, head, json, lease,
     prior, save_blob,
 };
+
+// A caller that passed the gate can have lost its tenant or its access since.
+fn admit(db: &dyn Sql, principal: PrincipalId, credential: CredentialId) -> Result<()> {
+    let access = access(db, principal, Some(credential))?;
+    access
+        .filter(|access| !access.is_barred())
+        .map(|_| ())
+        .ok_or(StoreError::Denied)
+}
 
 fn update_session(db: &dyn Sql, row: &SessionRow) -> Result<()> {
     db.execute(
@@ -85,6 +95,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
         let principal = caller.principal.id;
         let credential = caller.credential;
         self.write_db(tenant, d, move |db| {
+            admit(db, principal, credential)?;
             let key = id.0.to_string();
             if db
                 .one(
@@ -136,6 +147,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
         let caller = caller.clone();
         let clock = self.clock.clone();
         self.write_db(caller.tenant, d, move |db| {
+            admit(db, caller.principal.id, caller.credential)?;
             let mut row = lease(db, &caller, id)?;
             row.base = head(db)?.map_or(Seq(0), |at| at.seq);
             check_live(&row, clock.wall_time())?;
@@ -277,9 +289,10 @@ impl<C: Clock, G: Send + Sync + 'static, D: Driver> AccessReader for Store<C, G,
         &self,
         tenant: TenantId,
         principal: PrincipalId,
+        credential: CredentialId,
         d: Deadline,
     ) -> std::result::Result<Option<Access>, AuthError> {
-        let row = self.read_db(tenant, d, move |db| access(db, principal));
+        let row = self.read_db(tenant, d, move |db| access(db, principal, Some(credential)));
         row.await.map_err(|error| match error {
             StoreError::Timeout(timeout) => AuthError::Timeout(timeout),
             _ => AuthError::Unavailable,

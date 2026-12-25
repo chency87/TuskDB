@@ -8,9 +8,7 @@ use std::time::SystemTime;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use tuskdb_common::model::{
-    Caller, CredentialId, GrantId, Kinds, Name, Permission, PrincipalKind, Scopes,
-};
+use tuskdb_common::model::{Caller, GrantId, Kinds, Name, Permission, PrincipalKind, Scopes};
 
 /// What one grant covers.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -52,9 +50,10 @@ pub struct IssuedCredential {
     pub fingerprint: Option<Fingerprint>,
 }
 
-/// Current access of one principal. Only the latest value matters, even for old commits.
+/// One principal with its current grants. Only the latest value matters, even for old
+/// commits. Its credentials are stored apart, so their number does not matter here.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct Access {
+pub struct Account {
     /// Account or internal process.
     pub kind: PrincipalKind,
     /// Name shown to administrators.
@@ -63,9 +62,28 @@ pub struct Access {
     pub disabled: bool,
     /// Current grants by ID.
     pub grants: BTreeMap<GrantId, Grant>,
-    /// Credentials issued by the tenant. An external authenticator's are absent unless
-    /// they were revoked here.
-    pub credentials: BTreeMap<CredentialId, IssuedCredential>,
+}
+
+/// What a caller's rights are decided from: its account and the credential it presented.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct Access {
+    /// The account.
+    pub account: Account,
+    /// The account's credential that was asked for. An external authenticator's is absent
+    /// unless it was revoked here.
+    pub credential: Option<IssuedCredential>,
+}
+
+impl Access {
+    /// Whether the account is closed or the credential was revoked, so that nothing is
+    /// allowed.
+    pub fn is_barred(&self) -> bool {
+        self.account.disabled
+            || self
+                .credential
+                .as_ref()
+                .is_some_and(|issued| issued.revoked)
+    }
 }
 
 /// The caller is not permitted to perform the operation.
@@ -118,7 +136,7 @@ pub fn listed(caller: &Caller, permission: Permission) -> Result<&Kinds, Denied>
 /// # Arguments
 ///
 /// * `caller` - Authenticated identity with its credential scopes.
-/// * `access` - The principal's current access, if any.
+/// * `access` - The current access of the caller's principal and credential, if any.
 /// * `permission` - The permission to evaluate. None implies another.
 ///
 /// # Errors
@@ -143,14 +161,7 @@ pub fn allowed<'a>(
     permission: Permission,
 ) -> Result<Allowed<'a>, Denied> {
     let scope = listed(caller, permission)?;
-    let barred = access.is_some_and(|access| {
-        access.disabled
-            || access
-                .credentials
-                .get(&caller.credential)
-                .is_some_and(|credential| credential.revoked)
-    });
-    if barred {
+    if access.is_some_and(Access::is_barred) {
         return Err(Denied);
     }
     let scoped = || match scope {
@@ -158,7 +169,9 @@ pub fn allowed<'a>(
         Kinds::Only(kinds) => Some(kinds.iter().collect::<BTreeSet<_>>()),
     };
     let mut labels = BTreeMap::new();
-    let grants = access.iter().flat_map(|access| access.grants.values());
+    let grants = access
+        .iter()
+        .flat_map(|access| access.account.grants.values());
     for grant in grants.filter(|grant| grant.permission == permission) {
         let (kind, label) = match &grant.target {
             Target::Tenant => return Ok(Allowed::EveryLabel(scoped())),
@@ -186,7 +199,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use tuskdb_common::model::{Principal, PrincipalId, TenantId};
+    use tuskdb_common::model::{CredentialId, Principal, PrincipalId, TenantId};
 
     const CREDENTIAL: CredentialId = CredentialId(Uuid::from_u128(3));
 
@@ -225,12 +238,15 @@ mod tests {
             };
             (GrantId(Uuid::from_u128(id)), grant)
         });
-        Access {
+        let account = Account {
             kind: PrincipalKind::Account,
             display_name: String::new(),
             disabled: false,
             grants: grants.collect(),
-            credentials: BTreeMap::new(),
+        };
+        Access {
+            account,
+            credential: None,
         }
     }
 
@@ -355,14 +371,13 @@ mod tests {
         let caller = caller([(Permission::Read, Kinds::Every)]);
         let mut disabled = access(&[(Permission::Read, Target::Tenant)]);
         let mut revoked = disabled.clone();
-        disabled.disabled = true;
-        let credential = IssuedCredential {
+        disabled.account.disabled = true;
+        revoked.credential = Some(IssuedCredential {
             scopes: caller.principal.scopes.clone(),
             expires: UNIX_EPOCH,
             revoked: true,
             fingerprint: None,
-        };
-        revoked.credentials.insert(CREDENTIAL, credential);
+        });
         for access in [disabled, revoked] {
             assert_eq!(
                 allowed(&caller, Some(&access), Permission::Read),

@@ -427,6 +427,8 @@ These run on every change, before any system test, and catch most faults where t
 | A reader is granted Summary pages, and Entity pages labelled confidential | Confidential entities and ordinary summaries appear in reads, listings and counts, and confidential summaries do not |
 | SQL endpoint: an INSERT, or a SELECT on hist or ops tables | Refused; only kb\_v1 and sys\_v1 are readable |
 | A principal whose credential allows only writing representations commits a put, a relation or a cite | Refused |
+| A tenant is suspended, or a key revoked, after a request passed the gate | `open_session` and `refresh_session` are refused with permission\_denied, like a commit |
+| An account gets 1,000 keys | Issuing the last one writes one row, and checking a key takes as long as with one |
 | A revoked credential, mid-session | The next call is refused; earlier commits still name it |
 | A reader without a grant on a source’s label asks for the provenance of a block that cites it | That citation is not shown: no quote, no source and no count |
 | An entry is relabelled from internal to confidential; bob reads it at an earlier commit and under /history/ | Refused: every read uses the entry’s current label |
