@@ -2,7 +2,7 @@
 //! every rule can be tested with plain values.
 
 use std::collections::hash_map::Entry::Vacant;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -18,7 +18,7 @@ use tuskdb_contracts::v1::{
 use tuskdb_security::policy::{Access, Allowed, allowed};
 use tuskdb_store::model::{
     Anchor, Catalog, Citation, CitationState, Entry, Relation, RelationDefinition, Representation,
-    Row, RowChange, SchemaMode,
+    Row, RowChange, RowKey, SchemaMode,
 };
 
 use crate::failure::Failure;
@@ -72,6 +72,9 @@ pub(super) struct Draft<'a> {
     relations: Vec<Relation>,
     anchors: Vec<(Anchor, EntryId, BlockId)>,
     confirmed: Vec<Citation>,
+    /// Live relations and citations that this commit closes.
+    removed: Vec<Relation>,
+    uncited: Vec<Citation>,
     texts: Vec<(Representation, SourceRevision)>,
 }
 
@@ -96,6 +99,8 @@ impl<'a> Draft<'a> {
             relations: Vec::new(),
             anchors: Vec::new(),
             confirmed: Vec::new(),
+            removed: Vec::new(),
+            uncited: Vec::new(),
             texts: Vec::new(),
         }
     }
@@ -112,7 +117,7 @@ impl<'a> Draft<'a> {
         Ok(())
     }
 
-    /// Remember a visible entry that a new relation or a citation names. The one that makes the
+    /// Remember a visible entry that a relation or a citation names. The one that makes the
     /// statement needs write access. The other end of a relation, and the source of a
     /// citation, only need read.
     pub(super) fn link(&mut self, entry: &Entry, states: bool) -> Result<(), Failure> {
@@ -139,6 +144,30 @@ impl<'a> Draft<'a> {
     /// Add a relation whose ends are loaded, linked or created.
     pub(super) fn relate(&mut self, relation: Relation) {
         self.relations.push(relation);
+    }
+
+    /// Close a relation whose ends are loaded or linked. It takes the same access as adding it:
+    /// write on the end that states it, which can be either one of a symmetric relation.
+    pub(super) fn unrelate(&mut self, relation: Relation) -> Result<(), Failure> {
+        let states = |id| {
+            let entry = self.named(id)?;
+            let writable = self.writable(&entry.kind, &entry.label);
+            writable.map_err(|failure| failure.entry(id))
+        };
+        // A retired type still says whether it is symmetric.
+        let known = self.catalog.relations.get(&relation.kind);
+        let either = known.is_some_and(|known| known.symmetric);
+        states(relation.from).or_else(|denied| match either {
+            true => states(relation.to),
+            false => Err(denied),
+        })?;
+        self.removed.push(relation);
+        Ok(())
+    }
+
+    /// Close a citation, whatever its state is. The anchor stays.
+    pub(super) fn uncite(&mut self, citation: Citation) {
+        self.uncited.push(citation);
     }
 
     /// Cite a new anchor from a block.
@@ -279,7 +308,14 @@ impl<'a> Draft<'a> {
         }
         for relation in &self.relations {
             self.check_ends(relation)?;
-            written.events.push(relation_event(relation));
+            let added = event::Kind::RelationAdded(relation_change(relation));
+            written.events.push(Event { kind: Some(added) });
+        }
+        for relation in &self.removed {
+            let removed = event::Kind::RelationRemoved(relation_change(relation));
+            written.events.push(Event {
+                kind: Some(removed),
+            });
         }
         let mut rows = Vec::with_capacity(self.changes.len());
         for (made, revision) in &self.texts {
@@ -298,11 +334,22 @@ impl<'a> Draft<'a> {
                 continue;
             }
             if before.is_none_or(|before| before.state != citation.state) {
-                let place = (citation.entry, citation.block.clone(), citation.state);
+                let place = (citation.entry, citation.block.clone(), Some(citation.state));
                 let anchors = moved.entry(place).or_default();
                 anchors.push(citation.anchor.0.to_string());
             }
             rows.push(Row::Citation(citation));
+        }
+        let mut closed: Vec<_> = self
+            .removed
+            .iter()
+            .map(|r| RowKey::Relation(r.id))
+            .collect();
+        for citation in self.uncited {
+            let anchor = citation.anchor.0.to_string();
+            let place = (citation.entry, citation.block.clone(), None);
+            moved.entry(place).or_default().push(anchor);
+            closed.push(Row::Citation(citation).key());
         }
         written.events.extend(moved.into_iter().map(citation_event));
         rows.extend(
@@ -312,7 +359,9 @@ impl<'a> Draft<'a> {
         );
         rows.extend(self.relations.into_iter().map(Row::Relation));
         let changes = rows.into_iter().map(|row| RowChange::Put(Arc::new(row)));
-        written.changes = changes.collect();
+        written.changes = changes
+            .chain(closed.into_iter().map(RowChange::Delete))
+            .collect();
         Ok(written)
     }
 
@@ -331,8 +380,8 @@ impl<'a> Draft<'a> {
         Err(Failure::from(ErrorKind::InvalidUpdate).hint(hint))
     }
 
-    /// Work out the final state of each citation, next to what it was. A new or confirmed
-    /// one takes the text its block has now. The others are compared with it.
+    /// Work out the final state of each citation that stays, next to what it was. A new or
+    /// confirmed one takes the text its block has now. The others are compared with it.
     fn settle(
         &self,
         citations: Vec<Citation>,
@@ -354,7 +403,9 @@ impl<'a> Draft<'a> {
             })
         };
         let mut settled = BTreeMap::new();
-        for before in citations {
+        let uncited: HashSet<_> = self.uncited.iter().map(place).collect();
+        let stay = |citation: &Citation| !uncited.contains(&place(citation));
+        for before in citations.into_iter().filter(stay) {
             let mut after = before.clone();
             after.state = match text(before.entry, &before.block) {
                 None => CitationState::Dropped,
@@ -514,15 +565,12 @@ fn entry_event(before: Option<&Entry>, after: &Entry) -> Event {
     Event { kind: Some(kind) }
 }
 
-fn relation_event(relation: &Relation) -> Event {
-    let change = RelationChange {
+fn relation_change(relation: &Relation) -> RelationChange {
+    RelationChange {
         relation_id: relation.id.0.to_string(),
         r#type: relation.kind.0.as_str().to_owned(),
         from: relation.from.0.to_string(),
         to: relation.to.0.to_string(),
-    };
-    Event {
-        kind: Some(event::Kind::RelationAdded(change)),
     }
 }
 
@@ -567,8 +615,9 @@ fn place(citation: &Citation) -> (EntryId, BlockId, AnchorId) {
     (citation.entry, citation.block.clone(), citation.anchor)
 }
 
+/// Describe the citations of one block that came to the same state, or were removed.
 fn citation_event(
-    ((entry, block, state), anchors): ((EntryId, BlockId, CitationState), Vec<String>),
+    ((entry, block, state), anchors): ((EntryId, BlockId, Option<CitationState>), Vec<String>),
 ) -> Event {
     let change = CitationChange {
         entry: entry.0.to_string(),
@@ -576,9 +625,10 @@ fn citation_event(
         anchors,
     };
     let kind = match state {
-        CitationState::Stale => event::Kind::CitationStale(change),
-        CitationState::Dropped => event::Kind::CitationDropped(change),
-        CitationState::Current => event::Kind::CitationCurrent(change),
+        Some(CitationState::Stale) => event::Kind::CitationStale(change),
+        Some(CitationState::Dropped) => event::Kind::CitationDropped(change),
+        Some(CitationState::Current) => event::Kind::CitationCurrent(change),
+        None => event::Kind::CitationRemoved(change),
     };
     Event { kind: Some(kind) }
 }

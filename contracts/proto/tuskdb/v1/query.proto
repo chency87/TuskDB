@@ -20,6 +20,13 @@ service QueryService {
       body: "*"
     };
   }
+  // Streams the bytes of one part, whatever its size.
+  rpc ReadBlob(ReadBlobRequest) returns (stream ReadBlobResponse) {
+    option (google.api.http) = {
+      post: "/v1/read_blob"
+      body: "*"
+    };
+  }
   rpc Query(QueryRequest) returns (QueryResponse) {
     option (google.api.http) = {
       post: "/v1/query"
@@ -273,6 +280,33 @@ message ReadResponse {
   optional bytes raw = 14;
   repeated Representation representations = 15;
   repeated string aliases = 16;
+}
+
+// Names the bytes as a read does. Their hash names nothing.
+message ReadBlobRequest {
+  EntryRef entry = 1;
+  // body, raw, text or layout.
+  string part = 2;
+  // As in ReadRequest.
+  optional string revision = 3;
+  optional string representation_id = 4;
+  ReadOptions options = 5;
+  // The bytes to send, [start, end). Default: all.
+  optional uint64 start = 6;
+  optional uint64 end = 7;
+}
+message ReadBlobStart {
+  CommitRef at = 1;
+  // Hash and size of the whole part, whatever range is sent.
+  string blob = 2;
+  uint64 size = 3;
+}
+// The first frame is the start and the others carry the bytes.
+message ReadBlobResponse {
+  oneof frame {
+    ReadBlobStart start = 1;
+    bytes data = 2;
+  }
 }
 
 message GraphRequest {

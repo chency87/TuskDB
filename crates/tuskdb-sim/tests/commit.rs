@@ -1206,6 +1206,135 @@ async fn relations_follow_their_type_and_the_writers_access() {
         .expect("own page to a readable one");
 }
 
+fn unlink(relation: &str) -> Value {
+    json!({ "remove_relation": relation })
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_relation_is_removed_or_replaced() {
+    let world = world().await;
+    let made = world.now_all(pages(&["a", "b"])).await.expect("pages");
+    let [a, b] = ["a", "b"].map(|slug| &made.entries[slug]);
+    let linked = world.now(EDITOR, link("cites", "a", "b")).await;
+    let first = linked.expect("relation").assigned_ids.remove(0);
+    let base = world.head().await;
+
+    // A relation cannot be edited, so new properties take a new relation.
+    let mut next = link("cites", "a", "b");
+    next["add_relation"]["properties"] = json!({"since": 2026});
+    let early = json!([next, unlink(&first)]);
+    assert_eq!(
+        kind(world.now_all(early).await),
+        ErrorKind::RelationExists,
+        "updates apply in order"
+    );
+    let request = json!({"base": {"seq": base}, "idempotency_key": "replace",
+        "updates": [unlink(&first), next]});
+    let replaced = world.commit(EDITOR, request.clone()).await;
+    let replaced = replaced.expect("replaced");
+    let second = &replaced.assigned_ids[0];
+    assert_eq!(replaced.assigned_ids.len(), 1);
+    let change = |id: &str| json!({"relation_id": id, "type": "cites", "from": a, "to": b});
+    let mut events = world.event(base + 1).await;
+    events
+        .as_array_mut()
+        .expect("events")
+        .sort_by_key(Value::to_string);
+    assert_eq!(
+        events,
+        json!([{"relation_added": change(second)}, {"relation_removed": change(&first)}])
+    );
+    let find = async || {
+        let [from, to] = [a, b].map(|id| EntryId(id.parse().expect("ID")));
+        let (mut tx, _) = world.locked().await;
+        let kind = RelationType(name("cites"));
+        let live = tx.relation_between(&kind, from, to).await.expect("lookup");
+        live.map(|live| (live.id.0.to_string(), live.properties["since"].clone()))
+    };
+    assert_eq!(find().await, Some((second.clone(), json!(2026))));
+
+    // It is gone now, for a repeated update as for a second writer. A retry is no repetition.
+    assert_eq!(world.commit(EDITOR, request).await, Ok(replaced.clone()));
+    let twice = json!([unlink(second), unlink(second)]);
+    assert_eq!(kind(world.now_all(twice).await), ErrorKind::NotFound);
+    assert_eq!(
+        kind(world.now(EDITOR, unlink(&first)).await),
+        ErrorKind::NotFound
+    );
+    assert_eq!(
+        kind(world.now(EDITOR, unlink("rel_1")).await),
+        ErrorKind::NotFound
+    );
+    let removed = world.now(EDITOR, unlink(second)).await.expect("removed");
+    assert_eq!((removed.assigned_ids.len(), find().await), (0, None));
+    // Who has not seen that must look again before joining the two.
+    let late = world
+        .update(EDITOR, base + 1, json!([link("cites", "a", "b")]))
+        .await;
+    assert_eq!(kind(late), ErrorKind::WriteConflict);
+    world
+        .now(EDITOR, link("cites", "a", "b"))
+        .await
+        .expect("free again");
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_relation_takes_the_access_of_adding_it() {
+    let world = world().await;
+    let page = |slug: &str, label: &str| json!({"put": {"slug": slug, "kind": "Page", "access_label": label}});
+    // The IDs of these decide the stored order of a symmetric relation. Try both.
+    let made = world.now_all(json!([
+        page("inside", "internal"),
+        page("open", "public"),
+        page("inside-2", "internal"),
+        page("hidden", "secret"),
+    ]));
+    let made = made.await.expect("pages");
+    let join = async |kind: &str, from: &str, to: &str| {
+        let made = world.now(EDITOR, link(kind, from, to)).await;
+        made.expect("relation").assigned_ids.remove(0)
+    };
+    // The guest writes public pages and reads internal ones.
+    let theirs = join("cites", "inside", "open").await;
+    let denied = world
+        .now(GUEST, unlink(&theirs))
+        .await
+        .expect_err("their statement");
+    assert_eq!(denied.kind(), ErrorKind::PermissionDenied);
+    assert_eq!(
+        denied.detail().entry.as_ref(),
+        Some(&made.entries["inside"])
+    );
+    for relation in [
+        join("cites", "open", "inside").await,
+        join("works_with", "inside", "open").await,
+        join("works_with", "inside-2", "open").await,
+    ] {
+        world.now(GUEST, unlink(&relation)).await.expect("own page");
+    }
+    let between = join("works_with", "inside", "inside-2").await;
+    let denied = world.now(GUEST, unlink(&between)).await;
+    assert_eq!(kind(denied), ErrorKind::PermissionDenied);
+
+    // A relation to a hidden page looks like one that never was.
+    let missing = world
+        .now(GUEST, unlink(&Uuid::from_u128(5).to_string()))
+        .await;
+    assert_eq!(kind(missing.clone()), ErrorKind::NotFound);
+    for (from, to) in [("open", "hidden"), ("hidden", "open")] {
+        let hidden = join("cites", from, to).await;
+        assert_eq!(world.now(GUEST, unlink(&hidden)).await, missing);
+    }
+
+    // Retiring a type stops new relations. Those it has can still go.
+    let left = join("works_with", "open", "inside").await;
+    let mut next = catalog(2);
+    let known = next.relations.get_mut(&RelationType(name("works_with")));
+    known.expect("type").retired = true;
+    world.seed(vec![RowChange::Catalog(Arc::new(next))]).await;
+    world.now(GUEST, unlink(&left)).await.expect("retired type");
+}
+
 /// A page whose single block `b7` is its whole text.
 fn page(target: &Value, body: &str) -> Value {
     let mut put = json!({"kind": "Page", "body": body,
@@ -1222,6 +1351,10 @@ fn quote(entry: &str, source: EntryId, number: u64, words: &str) -> Value {
 
 fn confirm(entry: &str, anchor: &str) -> Value {
     json!({"cite": {"entry": {"name": entry}, "block": "b7", "anchor": anchor}})
+}
+
+fn uncite(entry: &str, anchor: &str) -> Value {
+    json!({"uncite": {"entry": {"name": entry}, "block": "b7", "anchor": anchor}})
 }
 
 impl<M: Metadata, B: BlobStore> World<M, B> {
@@ -1392,6 +1525,123 @@ async fn a_quote_must_name_one_passage() {
     }
 }
 
+/// The update of the Northwind story: new text, a passage of the source that supports it, and
+/// the old citation gone, all in one commit.
+#[tokio::test(start_paused = true)]
+async fn a_citation_is_removed_whatever_its_state() {
+    let world = world().await;
+    let source = world
+        .report("report", "default", "Cells reach 450, later 500.")
+        .await;
+    let note = page(&json!({"slug": "note"}), "450");
+    let made = world.now(EDITOR, note).await.expect("page");
+    let id = &made.entries["note"];
+    let target = json!({"entry_id": id});
+    let cite = async |words: &str| {
+        let made = world.now(EDITOR, quote("note", source, 1, words)).await;
+        made.expect("citation").anchors.remove(0)
+    };
+    let old = cite("reach 450").await;
+    let update = json!([
+        page(&target, "500"),
+        quote("note", source, 1, "later 500"),
+        uncite("note", &old)
+    ]);
+    let made = world.now_all(update).await.expect("update");
+    let new = &made.anchors[0];
+    assert_eq!(&made.assigned_ids, std::slice::from_ref(new));
+    let events = world.event(world.head().await).await;
+    let change = |anchor: &str| json!({"entry": id, "block": "b7", "anchors": [anchor]});
+    let events = events.as_array().expect("events");
+    assert!(events.contains(&json!({"citation_removed": change(&old)})));
+    assert!(events.contains(&json!({"citation_current": change(new)})));
+    // Nobody is told that a citation went stale which is not there any more.
+    assert!(
+        events
+            .iter()
+            .all(|event| event.get("citation_stale").is_none())
+    );
+
+    let entry = EntryId(id.parse().expect("ID"));
+    let live = async || {
+        let (mut tx, _) = world.locked().await;
+        let live = tx.citations(entry).await.expect("citations");
+        let live = live.iter().map(|citation| citation.anchor.0.to_string());
+        live.collect::<Vec<_>>()
+    };
+    assert_eq!(&live().await, std::slice::from_ref(new));
+    // The anchor stays, as a fact about the source.
+    let anchor = RowKey::Anchor(AnchorId(old.parse().expect("ID")));
+    let (mut tx, _) = world.locked().await;
+    assert_eq!(tx.current(&[anchor]).await.expect("anchor").len(), 1);
+    drop(tx);
+
+    // Neither can what is gone be removed or confirmed, nor in the same commit.
+    for updates in [
+        json!([uncite("note", &old)]),
+        json!([confirm("note", &old)]),
+        json!([uncite("note", new), uncite("note", new)]),
+        json!([uncite("note", new), confirm("note", new)]),
+    ] {
+        let refused = world.now_all(updates.clone()).await;
+        assert_eq!(kind(refused), ErrorKind::NotFound, "{updates}");
+    }
+    // The block is gone from the text, and the confirmation that came first does not count.
+    let base = world.head().await;
+    let mut blank = page(&target, "500");
+    blank["put"]["blocks"] = json!([]);
+    world.now(EDITOR, blank).await.expect("no block");
+    assert_eq!(world.citation(entry).await, CitationState::Dropped);
+    let late = world
+        .update(EDITOR, base, json!([uncite("note", new)]))
+        .await;
+    assert_eq!(kind(late), ErrorKind::WriteConflict);
+    let both = json!([confirm("note", new), uncite("note", new)]);
+    world.now_all(both).await.expect("dropped citation");
+    assert_eq!(live().await, Vec::<String>::new());
+}
+
+#[tokio::test(start_paused = true)]
+async fn removing_a_citation_needs_the_page_and_a_look_at_the_source() {
+    let world = world().await;
+    let inside = world.report("inside", "internal", "Cells reach 450.").await;
+    let hidden = world.report("hidden", "secret", "Cells reach 451.").await;
+    let mut anchors = Vec::new();
+    for (slug, label, source) in [
+        ("open", "public", inside),
+        ("theirs", "internal", inside),
+        ("unseen", "public", hidden),
+        ("later", "public", inside),
+    ] {
+        let new = json!({"slug": slug, "access_label": label});
+        let made = json!([page(&new, "450"), quote(slug, source, 1, "Cells reach")]);
+        anchors.push(world.now_all(made).await.expect("page").anchors.remove(0));
+    }
+    world
+        .now(GUEST, uncite("open", &anchors[0]))
+        .await
+        .expect("own page");
+    let denied = world.now(GUEST, uncite("theirs", &anchors[1])).await;
+    assert_eq!(kind(denied), ErrorKind::PermissionDenied);
+    // A citation of a hidden source looks like one that never was.
+    let missing = world
+        .now(GUEST, uncite("unseen", &Uuid::from_u128(5).to_string()))
+        .await;
+    assert_eq!(kind(missing.clone()), ErrorKind::NotFound);
+    assert_eq!(
+        world.now(GUEST, uncite("unseen", &anchors[2])).await,
+        missing
+    );
+
+    // An erased source takes no new citation, but what still points at it can go.
+    let linked = world.now(EDITOR, link("cites", "later", "inside")).await;
+    let relation = linked.expect("relation").assigned_ids.remove(0);
+    world.seed(vec![RowChange::Erase(inside)]).await;
+    let clean = json!([uncite("later", &anchors[3]), unlink(&relation)]);
+    let head = world.head().await;
+    world.update(GUEST, head, clean).await.expect("cleaned up");
+}
+
 #[tokio::test(start_paused = true)]
 async fn citing_needs_the_source_and_the_page() {
     let world = world().await;
@@ -1494,8 +1744,18 @@ async fn random_edits_leave_the_states_that_the_text_implies() {
     // The block's text now, if it is mapped, and the text each anchor was cited for.
     let mut text = Some(words[0]);
     let mut cited: BTreeMap<String, &str> = BTreeMap::new();
-    for step in 0..60 {
-        match next(4) {
+    let mut removed = 0;
+    for step in 0..80 {
+        match next(5) {
+            4 if cited.len() > 2 => {
+                let anchor = cited.keys().nth(next(cited.len())).expect("anchor").clone();
+                world
+                    .now(EDITOR, uncite("note", &anchor))
+                    .await
+                    .expect("removed");
+                cited.remove(&anchor);
+                removed += 1;
+            }
             0 => {
                 let update = quote("note", source, 1, words[next(3)]);
                 match (world.now(EDITOR, update).await, text) {
@@ -1534,7 +1794,7 @@ async fn random_edits_leave_the_states_that_the_text_implies() {
             assert_eq!(citation.state, expected, "step {step}");
         }
     }
-    assert!(cited.len() > 3);
+    assert!(cited.len() > 1 && removed > 1, "{} {removed}", cited.len());
 }
 
 #[tokio::test(start_paused = true)]

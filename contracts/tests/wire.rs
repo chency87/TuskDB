@@ -78,6 +78,7 @@ fn public_methods_have_unique_v1_http_bindings() {
         "commit",
         "resolve",
         "read",
+        "read_blob",
         "query",
         "explain",
         "graph",
@@ -254,7 +255,8 @@ fn update_catalog_and_streaming_are_explicit() {
         assert_eq!(service.package_name(), "tuskdb.v1");
         for method in service.methods() {
             assert_eq!(method.is_client_streaming(), method.name() == "PutBlob");
-            assert_eq!(method.is_server_streaming(), method.name() == "Subscribe");
+            let streams = ["ReadBlob", "Subscribe"].contains(&method.name());
+            assert_eq!(method.is_server_streaming(), streams);
         }
     }
 }

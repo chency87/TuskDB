@@ -32,7 +32,7 @@ const TEXT: [&str; 2] = [
 ];
 
 /// Every operation, update and administrative change that is built. The story uses each.
-const BUILT: [&str; 34] = [
+const BUILT: [&str; 36] = [
     "capture",
     "change_catalog create_principal",
     "change_catalog define_kind",
@@ -51,7 +51,9 @@ const BUILT: [&str; 34] = [
     "commit cite",
     "commit put",
     "commit put_representation",
+    "commit remove_relation",
     "commit set_properties",
+    "commit uncite",
     "get_setting",
     "history",
     "lookup_quote",
@@ -660,9 +662,29 @@ async fn the_report_is_replaced<M: Metadata>(tusk: &Deployment<M>, cast: &Cast, 
             "revision": revision, "quote": "target 500 Wh/kg cells by 2029"}}}
     ]);
     let updated = write(tusk, &cast.writer, update).await.expect("update");
-    let states = states(tusk, cast).await;
-    assert_eq!(states[&text(&updated["anchors"][0])], "current");
-    assert!(cited.keys().all(|anchor| states[anchor] == "stale"));
+    let new = text(&updated["anchors"][0]);
+    let after = states(tusk, cast).await;
+    assert_eq!(after[&new], "current");
+    assert!(cited.keys().all(|anchor| after[anchor] == "stale"));
+
+    // Then the writer drops the old citations and dates the relation.
+    let about = &before["relations"][0];
+    let mut updates = vec![
+        json!({"remove_relation": about["relation_id"]}),
+        json!({"add_relation": {"type": about["type"], "from": {"entry_id": about["from"]},
+            "to": {"entry_id": about["to"]}, "properties": {"since": 2026}}}),
+    ];
+    updates.extend(cited.keys().map(
+        |anchor| json!({"uncite": {"entry": {"entry_id": id}, "block": "b7", "anchor": anchor}}),
+    ));
+    let cleaned = write(tusk, &cast.writer, updates.into()).await;
+    let relation = &cleaned.expect("clean-up")["assigned_ids"][0];
+    let after = states(tusk, cast).await;
+    assert_eq!(after.keys().collect::<Vec<_>>(), [&new]);
+    let relations = page().await["relations"].take();
+    assert_eq!(relations.as_array().map(Vec::len), Some(1));
+    assert_eq!(&relations[0]["relation_id"], relation);
+    assert_eq!(relations[0]["properties"]["since"], 2026.0);
 }
 
 /// Confidential pages and sources look to a guest as if they did not exist.

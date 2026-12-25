@@ -57,11 +57,15 @@ struct Prepared {
 enum Named {
     Entry(EntryId),
     Ends(EntryId, EntryId),
+    /// The ends are known once the relation is loaded.
+    Relation(RelationId),
 }
 
 /// What one update writes.
 enum Resolved {
     Entry(EntryId),
+    /// A relation or a citation closed. The answer names neither.
+    Closed,
     Relation(Relation),
     /// The citing entry, and the anchor its block cites.
     Citation(EntryId, AnchorId),
@@ -77,8 +81,17 @@ struct Scope<'a> {
     changed: HashSet<EntryId>,
     /// Existing entries that a relation or citation names, and whether they state it.
     linked: HashMap<EntryId, bool>,
+    /// Entries that get a version, a relation, a citation or a text. An erased one cannot.
+    gaining: BTreeSet<EntryId>,
     /// Citations to confirm.
     confirmed: BTreeSet<RowKey>,
+    /// Citations to close.
+    uncited: BTreeSet<RowKey>,
+    /// Relations to close. The rows are there once they are loaded.
+    removed: BTreeMap<RelationId, Option<Relation>>,
+    /// Types and ends whose relation an earlier update closes, and those related again.
+    freed: HashSet<ConflictKey>,
+    replaced: HashSet<ConflictKey>,
     /// Conflict keys in update order, each once.
     keys: Vec<ConflictKey>,
     claimed: HashSet<ConflictKey>,
@@ -379,12 +392,31 @@ impl<'a> Scope<'a> {
                 self.link(to, false);
                 Named::Ends(from, to)
             }
+            Update::RemoveRelation(id) => {
+                if self.removed.insert(*id, None).is_some() {
+                    return Err(ErrorKind::NotFound.into());
+                }
+                Named::Relation(*id)
+            }
+            Update::Uncite(entry, block, anchor) => {
+                let entry = self.find(tx, entry).await?;
+                self.name(entry, true);
+                let key = RowKey::Citation(entry, block.clone(), *anchor);
+                self.confirmed.remove(&key);
+                if !self.uncited.insert(key) {
+                    return Err(ErrorKind::NotFound.into());
+                }
+                Named::Entry(entry)
+            }
             Update::Cite(cite) => {
                 let entry = self.find(tx, &cite.entry).await?;
                 self.link(entry, true);
                 match &cite.evidence {
                     Evidence::Anchor(id) => {
                         let key = RowKey::Citation(entry, cite.block.clone(), *id);
+                        if self.uncited.contains(&key) {
+                            return Err(ErrorKind::NotFound.into());
+                        }
                         self.confirmed.insert(key);
                     }
                     Evidence::Quote(revision, _) | Evidence::Proposal(revision, ..) => {
@@ -410,11 +442,21 @@ impl<'a> Scope<'a> {
     fn change(&mut self, id: EntryId) -> EntryId {
         if !self.new.contains(&id) {
             self.changed.insert(id);
+            self.gaining.insert(id);
         }
         id
     }
 
+    /// Name an entry in a relation, citation or text to add.
     fn link(&mut self, id: EntryId, states: bool) {
+        self.name(id, states);
+        if !self.new.contains(&id) {
+            self.gaining.insert(id);
+        }
+    }
+
+    /// Name an entry in a relation or citation to close.
+    fn name(&mut self, id: EntryId, states: bool) {
         if !self.new.contains(&id) {
             *self.linked.entry(id).or_default() |= states;
         }
@@ -454,6 +496,18 @@ impl<'a> Scope<'a> {
                 };
                 Resolved::Citation(id, anchor)
             }
+            (Update::Uncite(_, block, _), Named::Entry(id)) => {
+                self.add(ConflictKey::Block(id, block.clone()));
+                Resolved::Closed
+            }
+            (Update::RemoveRelation(_), Named::Relation(id)) => {
+                let relation = self.removed.get(&id).and_then(Option::as_ref);
+                let Relation { kind, from, to, .. } = relation.ok_or(ErrorKind::Internal)?;
+                let ends = ConflictKey::RelationEnds(kind.clone(), *from, *to);
+                self.freed.insert(ends);
+                self.add(ConflictKey::Relation(id));
+                Resolved::Closed
+            }
             // A relation changes neither entry, so its only key is its type and ends.
             (Update::AddRelation(link), Named::Ends(from, to)) => {
                 let symmetric = draft.relation_type(&link.kind)?.symmetric;
@@ -461,6 +515,9 @@ impl<'a> Scope<'a> {
                 let ConflictKey::RelationEnds(kind, from, to) = key.clone() else {
                     return Err(ErrorKind::Internal.into());
                 };
+                if self.freed.contains(&key) {
+                    self.replaced.insert(key.clone());
+                }
                 if !self.add(key) {
                     return Err(ErrorKind::RelationExists.into());
                 }
@@ -488,8 +545,20 @@ impl<'a> Scope<'a> {
     /// Read every existing entry the commit names. One that is missing looks like one
     /// that is hidden.
     async fn load(&mut self, tx: &mut impl CommitTx, draft: &mut Draft<'_>) -> Result<(), Failure> {
-        let confirmed: Vec<_> = self.confirmed.iter().cloned().collect();
-        let confirmed = self.load_citations(tx, confirmed).await?;
+        let confirmed = load_edges(tx, self.confirmed.iter().cloned(), as_citation).await?;
+        for citation in &confirmed {
+            self.link(citation.source, false);
+        }
+        let uncited = load_edges(tx, self.uncited.iter().cloned(), as_citation).await?;
+        for citation in &uncited {
+            self.name(citation.source, false);
+        }
+        let removed = self.removed.keys().copied().map(RowKey::Relation);
+        for relation in load_edges(tx, removed, as_relation).await? {
+            self.name(relation.from, false);
+            self.name(relation.to, false);
+            self.removed.insert(relation.id, Some(relation));
+        }
         let ids: BTreeSet<_> = self.changed.iter().chain(self.linked.keys()).collect();
         let ids: Vec<_> = ids.into_iter().copied().collect();
         let keys: Vec<_> = ids.iter().map(|id| RowKey::Entry(*id)).collect();
@@ -505,7 +574,8 @@ impl<'a> Scope<'a> {
             draft.visible(entry)?;
             entries.push(entry);
         }
-        if let Some(id) = tx.erased(&ids).await?.first() {
+        let gaining: Vec<_> = self.gaining.iter().copied().collect();
+        if let Some(id) = tx.erased(&gaining).await?.first() {
             return Err(Failure::from(ErrorKind::Erased).entry(*id));
         }
         for entry in entries {
@@ -518,26 +588,13 @@ impl<'a> Scope<'a> {
         for citation in confirmed {
             draft.confirm(citation);
         }
+        for citation in uncited {
+            draft.uncite(citation);
+        }
+        for relation in self.removed.values().flatten() {
+            draft.unrelate(relation.clone())?;
+        }
         Ok(())
-    }
-
-    async fn load_citations(
-        &mut self,
-        tx: &mut impl CommitTx,
-        keys: Vec<RowKey>,
-    ) -> Result<Vec<Citation>, Failure> {
-        let rows = tx.current(&keys).await?;
-        if rows.len() < keys.len() {
-            return Err(ErrorKind::NotFound.into());
-        }
-        let mut citations = Vec::with_capacity(rows.len());
-        for version in rows {
-            if let Row::Citation(citation) = &*version.row {
-                self.link(citation.source, false);
-                citations.push(citation.clone());
-            }
-        }
-        Ok(citations)
     }
 
     /// Refuse a name or a relation that is already there.
@@ -551,8 +608,9 @@ impl<'a> Scope<'a> {
             let ConflictKey::RelationEnds(kind, from, to) = key else {
                 continue;
             };
-            // Nothing can already join an entry that this commit creates.
-            if self.new.contains(from) || self.new.contains(to) {
+            // Nothing can already join an entry that this commit creates. The relation that
+            // joined these ends may be one that this commit closes.
+            if self.new.contains(from) || self.new.contains(to) || self.replaced.contains(key) {
                 continue;
             }
             if let Some(live) = tx.relation_between(kind, *from, *to).await? {
@@ -576,6 +634,37 @@ pub(super) fn authorize(
         }
     }
     Ok(())
+}
+
+fn as_relation(row: &Row) -> Option<&Relation> {
+    match row {
+        Row::Relation(relation) => Some(relation),
+        _ => None,
+    }
+}
+
+fn as_citation(row: &Row) -> Option<&Citation> {
+    match row {
+        Row::Citation(citation) => Some(citation),
+        _ => None,
+    }
+}
+
+/// Read relations or citations that the request names. One that is missing looks like one that
+/// is hidden.
+async fn load_edges<T: Clone>(
+    tx: &mut impl CommitTx,
+    keys: impl Iterator<Item = RowKey>,
+    edge: impl Fn(&Row) -> Option<&T>,
+) -> Result<Vec<T>, Failure> {
+    let keys: Vec<_> = keys.collect();
+    let rows = tx.current(&keys).await?;
+    if rows.len() < keys.len() {
+        return Err(ErrorKind::NotFound.into());
+    }
+    let edges = rows.iter().map(|version| edge(&version.row).cloned());
+    let edges: Option<_> = edges.collect();
+    edges.ok_or_else(|| ErrorKind::Internal.into())
 }
 
 /// Look up the revision and any text that has the same key, then insert the new text.
@@ -665,8 +754,10 @@ fn apply(draft: &mut Draft<'_>, prepared: &Prepared, targets: &[Resolved]) -> Re
                     draft.cite(*entry, cite.block.clone(), anchor(*id, passage)?);
                 }
             }
-            // Text was inserted when it was looked up.
-            (Update::PutRepresentation(_), Resolved::Text(..)) => {}
+            // Text was inserted when it was looked up, and what to close was handed over when
+            // it was loaded.
+            (Update::PutRepresentation(_), Resolved::Text(..))
+            | (Update::RemoveRelation(_) | Update::Uncite(..), Resolved::Closed) => {}
             (Update::SetProperties(_, patch), Resolved::Entry(id)) => draft.patch(*id, patch)?,
             (Update::Put(put), Resolved::Entry(id)) => {
                 let version = NewVersion {
@@ -741,7 +832,9 @@ fn respond(plan: &Plan, outcome: &StoredOutcome, warnings: Vec<String>) -> Commi
     let mut results = outcome.results.iter().map(|result| result.id.to_string());
     for update in &plan.updates {
         let id = match update {
-            Update::SetProperties(..) => continue,
+            Update::SetProperties(..) | Update::RemoveRelation(_) | Update::Uncite(..) => {
+                continue;
+            }
             _ => results.next(),
         };
         let Some(id) = id else {

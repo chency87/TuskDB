@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bytes::Bytes;
 use serde_json::Value;
 use tuskdb_common::model::{
-    AnchorId, BlockId, BlockRange, Caller, EntryId, Name, Permission, RelationType,
+    AnchorId, BlockId, BlockRange, Caller, EntryId, Name, Permission, RelationId, RelationType,
     RepresentationId, SessionId, UploadId,
 };
 use tuskdb_contracts::v1::{
@@ -42,7 +42,10 @@ pub(super) enum Update {
     Put(Put),
     SetProperties(EntryRef, Value),
     AddRelation(Link),
+    RemoveRelation(RelationId),
     Cite(Cite),
+    /// An entry, its block and an anchor that the block cites.
+    Uncite(EntryRef, BlockId, AnchorId),
     PutRepresentation(Extract),
 }
 
@@ -180,7 +183,13 @@ fn update_from(update: v1::Update) -> Result<Update, Failure> {
                 .into_iter()
                 .collect(),
         })),
+        update::Kind::RemoveRelation(id) => Ok(Update::RemoveRelation(RelationId(uuid(&id)?))),
         update::Kind::Cite(cite) => cite_from(cite).map(Update::Cite),
+        update::Kind::Uncite(edge) => Ok(Update::Uncite(
+            entry(edge.entry)?,
+            BlockId(name(&edge.block)?),
+            AnchorId(uuid(&edge.anchor)?),
+        )),
         update::Kind::PutRepresentation(made) => Ok(Update::PutRepresentation(Extract {
             revision: written(&made.revision)?,
             producer: name(&made.producer)?,

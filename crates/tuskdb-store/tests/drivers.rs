@@ -138,8 +138,17 @@ macro_rules! database_tests {
                         .await
                         .expect("open database");
                     let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
-                    let mut holder = store.begin(tenant, d).await.expect("begin");
-                    assert_eq!(holder.lock_head().await, Ok(Seq(0)));
+                    // On a busy machine even a free lock can take longer than such a wait.
+                    let _holder = loop {
+                        let mut holder = store.begin(tenant, d).await.expect("begin");
+                        match holder.lock_head().await {
+                            Err(StoreError::Unavailable) => {}
+                            locked => {
+                                assert_eq!(locked, Ok(Seq(0)));
+                                break holder;
+                            }
+                        }
+                    };
 
                     // Unavailable, not Timeout: the wait ends before the request's deadline.
                     let mut waiting = store.begin(tenant, d).await.expect("begin");

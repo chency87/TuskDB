@@ -570,7 +570,7 @@ When writes are available, replacement requires an ETag covering the ID, version
 
 ### MCP tools
 
-`describe`, `open_session`, `refresh_session`, `close_session`, `put_blob`, `resolve`, `search`, `read`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured entry query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
+`describe`, `open_session`, `refresh_session`, `close_session`, `put_blob`, `resolve`, `search`, `read`, `read_blob`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured entry query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
 
 ### Search as infrastructure
 

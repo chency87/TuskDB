@@ -6,7 +6,7 @@ TuskDB is built as one program on one server: a single binary, SQLite by default
 
 ## Version 1 plan
 
-**Scaffold status.** The code holds the contracts with their [wire tests](../contracts/tests/wire.rs); the common library, with block map validation, text normalization and hashing, and property schemas; query validation, the guard and the commit service in tuskdb-core; the path codec; the store ports and the metadata store with its SQLite, DuckDB and PostgreSQL drivers and conformance suites; and the blob trait with its backends, stages and conformance suite. The commit service handles sessions, retries, conflicts, uploads, `capture`, `put`, `set-properties`, `add-relation`, `put-representation` and `cite` with exact quotes, including citation states after an edit; it answers every other update type with `unsupported_update`. The query service answers `resolve`, `read`, `query`, `lookup_quote`, `provenance` and `history` from one snapshot per listing. The control plane manages tenants for the operator, and accounts, keys, grants, labels, kinds, relation types and settings inside each; embedding spaces come with search. Blobs persist in a local directory or an S3-compatible service through one adapter. There is no server or file mount yet.
+**Scaffold status.** The code holds the contracts with their [wire tests](../contracts/tests/wire.rs); the common library, with block map validation, text normalization and hashing, and property schemas; query validation, the guard and the commit service in tuskdb-core; the path codec; the store ports and the metadata store with its SQLite, DuckDB and PostgreSQL drivers and conformance suites; and the blob trait with its backends, stages and conformance suite. The commit service handles sessions, retries, conflicts, uploads, `capture`, `put`, `set-properties`, `add-relation`, `remove-relation`, `put-representation`, `cite` with exact quotes and `uncite`, including citation states after an edit; it answers every other update type with `unsupported_update`. The query service answers `resolve`, `read`, `query`, `lookup_quote`, `provenance` and `history` from one snapshot per listing. The control plane manages tenants for the operator, and accounts, keys, grants, labels, kinds, relation types and settings inside each; embedding spaces come with search. Blobs persist in a local directory or an S3-compatible service through one adapter. There is no server or file mount yet.
 
 The estimates include the shared entry query and file codec within the existing read and adapter packages. They are judgments, good to about half as much again either way. They are replaced by measured progress as the areas finish.
 
@@ -21,15 +21,15 @@ The estimates include the shared entry query and file codec within the existing 
 | Feed and search | subscribe and cursors; the text index; put-embeddings, snapshot-correct vector replay and the similarity index | 8 |
 | Access and catalog | Principals, credentials, grants, labels, kind schemas, relation types, embedding spaces, tenant settings, the rate limit per tenant | 8 |
 | Erasure and collection | Retire and delete, redaction, blob collection | 5 |
-| HTTP and MCP | The two network protocols and shared file codec for namespace navigation and bound saves | 5 |
-| File mount | The mount’s session, read bindings and editor replacement, Markdown marker and footnote translation, search folders | 8 |
+| HTTP and MCP | The two network protocols and the shared file codec for namespace navigation, bound saves, Markdown markers and footnotes; streamed downloads | 7 |
+| File mount | The mount’s session, read bindings and editor replacement, search folders | 6 |
 | Verification | Checkers, property tests, workflows W1 to W8, a seeded simulation of the commit path | 12 |
 | Operations | Packaging, metrics | 5 |
 | Total |  | 102 |
 
 | Milestone | Reached when | About |
 | --- | --- | --- |
-| First slice | A connector captures a PDF, an extractor from the upper layer inserts its text, and an agent writes a cited page with a block map through MCP and reads it back through `query` plus `read` and through its directory path. W2 and W3 pass for these interfaces | 35 to 40 person-weeks: three months for three engineers |
+| First slice | A connector captures a PDF, an extractor from the upper layer inserts its text, and an agent writes a cited page with a block map through MCP, reads it back through `query` plus `read` and through its directory path, and edits it as a file without losing its citations. W2 and W3 pass for these interfaces | 37 to 42 person-weeks: a little over three months for three engineers |
 | Version 1 | The version 1 parts of W1 to W8 pass on the single binary with every checker clean | 102 person-weeks: eight months for three engineers |
 
 **Order.** The [build steps](06%20TuskDB%20internal%20interfaces%20and%20interactions.md#9-scaffold-order) lead to the first slice before anything else. Steps 1 to 7 are built, and [system tests](../crates/tuskdb-sim/tests/system/main.rs) run them together as one story. The command `tuskdb-server operator-key` calls what step 5 built and comes with the server in step 8.

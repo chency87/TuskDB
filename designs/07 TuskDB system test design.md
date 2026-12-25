@@ -207,6 +207,14 @@ Run each variation on a separate copy of the fixture. Start rejected creations a
 
 With an open stale citation, confirm it by its existing anchor ID. Expect the same anchor, the updated block hash and one `citation.current`. Using another entry’s anchor, an absent block or an erased source must fail without creating an edge.
 
+**Removal cases**
+
+- In one commit put new text for `b7`, cite another passage and uncite A1. Expect `citation.removed` for A1, `citation.current` for the new anchor and no `citation.stale`. Anchor A1 stays readable at c43 and as a row.
+- Uncite an edge that is current, stale and dropped. Uncite it again, or confirm it after the `uncite` in the same commit: `not_found`.
+- Remove a relation and add one with the same type and ends in one commit: one live relation, with the new properties. In the other order: `relation_exists`. Another writer who adds it from the old base gets `write_conflict`.
+- Remove a symmetric relation as a writer of either end, and any other relation as a writer of `to` only: the second is `permission_denied`. When the other end, or the cited source, is hidden, the answer equals the one for an ID that never existed.
+- Erase the source, then uncite its anchor and remove a relation to it: both succeed.
+
 Checkers: I1, I2, I4, I8.
 
 ### W3 Concurrent writers (ST-W3)
@@ -289,8 +297,9 @@ Checkers: I5, I6.
 | 14 | Start again after step 12. Save the file unchanged, then remove only the `^b7` marker and save again | First save makes no commit. The second changes the map and drops that ID’s citations even if the body blob is identical. Its block vector is no longer served. |
 | 15 | Store a range inside a sentence via the core API and attempt to edit through each file interface | The file is read-only. A write returns `read_only` without changing the map. Direct calls preserve and can edit the range. |
 | 16 | Write the same two paragraphs via a direct map and via Markdown markers in separate fixtures | Body bytes, map, computed hashes and citation targets agree. Include multibyte text, front matter and rendered footnotes. |
+| 17 | Capture a file larger than `query.max_bytes` through `put_blob`, download it with `read_blob`, then break off a download and continue it with a range at the same snapshot | `read` answers `too_large`. The bytes and the hash agree with the original in both cases. The server’s memory does not grow with the file. A caller without access to the source gets `not_found` |
 
-Steps 7 to 16 run on a copy of the tenant taken at c54, so W7 and W8 continue from c54.
+Steps 7 to 17 run on a copy of the tenant taken at c54, so W7 and W8 continue from c54.
 
 **W6 namespace cases.** Run each case on a fresh copy at c53. Compare the file codec and the [structured contract](05%20TuskDB%20interface%20specification.md#entry-queries) against expected IDs and counts computed from the fixture. Exercise the mount and the MCP and HTTP file calls.
 

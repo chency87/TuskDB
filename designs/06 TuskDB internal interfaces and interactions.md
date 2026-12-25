@@ -385,17 +385,17 @@ Each step ends with something that runs and a test that proves it, and each buil
 | --- | --- | --- |
 | 1 | contracts/proto from the interface specification; contracts-rs; common-model with the value types of section 4 | The wire format compiles in Rust and generates the HTTP/JSON mapping |
 | 2 | The trait crates of section 4, except the projection traits, with each trait’s conformance suite; the metadata store on its SQLite, DuckDB and PostgreSQL drivers | Every driver and backend passes its suite before it is used |
-| 3 | The guard and `security.policy`; commit-domain and commit-app: the ten pipeline steps, block map validation, handlers for put, set-properties, add-relation and cite; sessions; idempotency | The commit half of W2, with a seeded representation, and W3 against the metadata store on SQLite, invariants I3 and I5 by property tests |
+| 3 | The guard and `security.policy`; commit-domain and commit-app: the ten pipeline steps, block map validation, handlers for put, set-properties, add-relation, remove-relation, cite and uncite; sessions; idempotency | The commit half of W2, with a seeded representation, and W3 against the metadata store on SQLite, invariants I3 and I5 by property tests |
 | 4 | Blobs in a local directory and in S3 | The blob suite on both, and the commit tests over real files |
 | 5 | The control plane: the operator account, `manage_tenant` and `change_catalog` for principals, keys, grants, labels, kinds and relation types | A first tenant from an empty database; catalog changes ordered with commits |
 | 6 | `put_blob`, `capture` and the put-representation handler; a test extractor that inserts pre-extracted text | W1 end to end, and W2 without a seeded representation |
 | 7 | The query service: `read`, `resolve`, `query` with entry steps, `lookup_quote`, `provenance` and `history` | W6 entry steps, fields, counted values, grouped children, membership and read-your-writes |
-| 8 | `tuskdb-server`: HTTP and MCP, with `describe` and the file tree (`ls`, `read_file`, `write_file`) | **The first slice.** W2 and W3 through the binary, W6 file paths and conditional saves |
+| 8 | `tuskdb-server`: HTTP and MCP, with `describe`, `read_blob` and the file tree (`ls`, `read_file`, `write_file`). The file codec with paragraph markers and footnote citations, so that a cited page can be saved as a file without losing its citations | **The first slice.** W2 and W3 through the binary, W6 file paths, conditional saves and marked paragraphs; a file larger than `query.max_bytes` comes back whole |
 | 9 | The change feed; the re-anchoring worker, ListAnchorInputs and CommitAnchorStatus; a seeded simulation of the commit path with failed and reordered steps | W4 and W7; I2 and I3 across seeds, and a failing seed replays |
-| 10 | Identity handlers, set-label, delete, remove-relation, uncite, revert | W5 |
+| 10 | Identity handlers, set-label, delete, revert; `graph` and `explain` | W5; `graph` returns the edges that the same hops of `query` follow |
 | 11 | Erasure, redaction, history truncation, tenant deletion and blob collection | W8 |
 | 12 | The projection traits and their suite; text search, embedding spaces and put-embeddings, similarity search | I8 by rebuild comparison |
-| 13 | The file mount: mount sessions, editor replacement, paragraph markers, footnote citations and search folders | The rest of W6 |
+| 13 | The file mount: mount sessions, editor replacement and search folders | The rest of W6 |
 | 14 | The SQL endpoint, the S3 gateway, the optional keys backends | Their access-protocol rows of the interface specification; W8 with keys on |
 
 In version 1 the crate names in the table are modules of the coarser crates in the components document’s Version 1 layout (tuskdb-core, tuskdb-store, tuskdb-blob, tuskdb-server); they stay modules.
