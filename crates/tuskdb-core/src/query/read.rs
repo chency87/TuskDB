@@ -10,7 +10,7 @@ use tuskdb_contracts::v1::{
     self, BlockRange, ErrorKind, ReadOptions, ReadRequest, ReadResponse, TextLayout,
 };
 use tuskdb_store::model::{
-    EntryRef, Listing, PageRequest, Representation, Revision, Row, RowKey, Texts, VersionedRow,
+    EntryRef, Listing, PageRequest, Representation, Revision, RowKey, Texts, VersionedRow,
 };
 use tuskdb_store::traits::Read;
 
@@ -237,9 +237,7 @@ impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
 }
 
 fn relation(row: &VersionedRow) -> Result<v1::Relation, Failure> {
-    let Row::Relation(link) = &*row.row else {
-        return Err(ErrorKind::Internal.into());
-    };
+    let link = row.row.as_relation().ok_or(ErrorKind::Internal)?;
     Ok(v1::Relation {
         relation_id: link.id.0.to_string(),
         r#type: link.kind.0.to_string(),
@@ -250,10 +248,7 @@ fn relation(row: &VersionedRow) -> Result<v1::Relation, Failure> {
 }
 
 fn revision(row: &VersionedRow) -> Result<&Revision, Failure> {
-    match &*row.row {
-        Row::Revision(revision) => Ok(revision),
-        _ => Err(ErrorKind::Internal.into()),
-    }
+    Ok(row.row.as_revision().ok_or(ErrorKind::Internal)?)
 }
 
 fn written_as(revision: &Revision) -> String {

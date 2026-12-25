@@ -12,12 +12,13 @@ use std::ops::Range;
 
 use serde_json::{Number, Value};
 use tuskdb_common::model::Name;
-use tuskdb_common::query::{EntryQuery, Field, Selection, Step};
+use tuskdb_common::query::{EntryQuery, Field, Selection, Step, System};
 
 use crate::model::{
     Catalog, CountedValue, EntryRef, FieldName, Page, PageRequest, Row, VersionedRow,
 };
-use crate::sql::versions::scalar;
+use crate::sql::broken;
+use crate::sql::versions::{ENTRY, scalar};
 use crate::traits::StoreError;
 
 use super::plan::{Op, Steps, Test};
@@ -64,22 +65,14 @@ impl Test {
 
 impl Discovery {
     fn new(query: &EntryQuery<'_>, namespace: Option<&str>) -> Result<Self> {
-        let fixed = [
-            ("kind", "", Field::Kind),
-            ("system", "access_label", Field::System("access_label")),
-            ("system", "anchor_status", Field::System("anchor_status")),
-            ("system", "citation_state", Field::System("citation_state")),
-            (
-                "system",
-                "cited_source_id",
-                Field::System("cited_source_id"),
-            ),
-        ];
-        let mut free = Vec::with_capacity(fixed.len());
-        for (space, name, field) in fixed {
-            if query.actions(field).0 {
-                free.push((space, name, Valued::new(field)?));
-            }
+        // Nothing is embedded yet, so nothing lacks an embedding.
+        let system = System::ALL.into_iter();
+        let system = system.filter(|field| *field != System::MissingEmbedding);
+        let fixed = std::iter::once(Field::Kind).chain(system.map(Field::System));
+        let mut free = Vec::with_capacity(System::ALL.len());
+        for field in fixed.filter(|field| query.actions(*field).0) {
+            let (space, name) = field.name();
+            free.push((space, name.unwrap_or_default(), Valued::new(field)?));
         }
         let used = query.run().iter().filter_map(|step| match step {
             Step::Filter(Field::Property(name), _) => Some(("property", (*name).to_owned())),
@@ -172,7 +165,7 @@ impl Discovery {
                      WHERE g.tenant_id = ?1 AND g.{from} = m.source_id
                      AND g.category = 'relation'{kinds} AND g.seq = {} AND {}",
                     view.version(query, "g.row_key"),
-                    view.readable(query, &format!("'0' || g.{to}"), false)
+                    view.readable(query, &format!("'{ENTRY}' || g.{to}"), false)
                 ));
             }
         }
@@ -187,6 +180,13 @@ struct Scope<'a> {
     catalog: &'a Catalog,
     /// Entries that the relation filters name, by operation.
     targets: &'a [Option<String>],
+}
+
+impl<'a> Scope<'a> {
+    /// The entry that the relation filter at `step` names.
+    fn target(self, step: usize) -> Result<&'a str> {
+        self.targets[step].as_deref().ok_or_else(|| broken())
+    }
 }
 
 /// The tables and conditions that give each member `m` once, with its live name `n`.
@@ -231,7 +231,7 @@ impl SelectionPlan {
         Ok(match &self.steps.ops()[step] {
             Op::Test(test) => test.sql(query, "m"),
             Op::Edge(hop, _) => {
-                let target = query.bind(scope.targets[step].clone().unwrap_or_default());
+                let target = query.bind(scope.target(step)?);
                 let versions = hop.versions(query, scope.catalog, Some(ID), Some(&target));
                 let alias = format!("r{step}");
                 let latest = view.version(query, &format!("{alias}.row_key"));
@@ -267,10 +267,10 @@ impl SelectionPlan {
     fn seeded(&self, scope: Scope<'_>, query: &mut Query, seed: usize) -> Result<String> {
         match &self.steps.ops()[seed] {
             Op::Edge(hop, _) => {
-                let target = query.bind(scope.targets[seed].clone().unwrap_or_default());
+                let target = query.bind(scope.target(seed)?);
                 let versions = hop.versions(query, scope.catalog, None, Some(&target));
                 Ok(format!(
-                    "SELECT '0' || start AS row_key FROM ({versions}) edges"
+                    "SELECT '{ENTRY}' || start AS row_key FROM ({versions}) edges"
                 ))
             }
             Op::Cites(Cites {
@@ -279,7 +279,7 @@ impl SelectionPlan {
             }) => {
                 let source = query.bind(source.as_str());
                 Ok(format!(
-                    "SELECT '0' || source_id AS row_key FROM versions
+                    "SELECT '{ENTRY}' || source_id AS row_key FROM versions
                      WHERE tenant_id = ?1 AND target_id = {source} AND category = 'citation'"
                 ))
             }
@@ -290,7 +290,7 @@ impl SelectionPlan {
     /// Conditions of the last run on the row that a listed value comes from.
     fn together(&self) -> Together {
         let mut together = Together::default();
-        let last = self.steps.runs().pop().unwrap_or_default();
+        let (_, last) = self.steps.runs();
         for op in &self.steps.ops()[last] {
             match op {
                 Op::Cites(cites) => together.cites = cites.clone(),
@@ -320,8 +320,7 @@ impl SelectionPlan {
     }
 
     fn members(&self, scope: Scope<'_>, query: &mut Query) -> Result<Members> {
-        let mut runs = self.steps.runs();
-        let last = runs.pop().unwrap_or_default();
+        let (runs, last) = self.steps.runs();
         let mut stages = Vec::with_capacity(runs.len());
         let mut reached = None;
         for run in runs {
@@ -365,11 +364,14 @@ impl SelectionPlan {
                     "(SELECT DISTINCT row_key FROM ({links}) links) found
                      CROSS JOIN versions m CROSS JOIN names n"
                 ),
-                "found.row_key",
+                "found.row_key".to_owned(),
             ),
-            None => ("names n CROSS JOIN versions m".to_owned(), "'0' || n.owner"),
+            None => (
+                "names n CROSS JOIN versions m".to_owned(),
+                format!("'{ENTRY}' || n.owner"),
+            ),
         };
-        let version = view.version(query, key);
+        let version = view.version(query, &key);
         // Names grow with renames only, while versions grow with every edit. A released
         // name has an empty owner, and an alias differs from its owner's slug.
         // The overlay can claim a name whose former owner's rename lies outside the base,
@@ -461,7 +463,7 @@ impl SelectionPlan {
             super::decode,
             |row: &VersionedRow| match row.row.as_ref() {
                 Row::Entry(entry) => Ok(entry.slug.clone()),
-                _ => Err(StoreError::Constraint),
+                _ => Err(broken()),
             },
         )
     }
@@ -569,7 +571,7 @@ impl SelectionPlan {
             branches.join(" UNION ALL ")
         );
         let field = |row: &str| {
-            let (namespace, name) = row.split_once(':').ok_or(StoreError::Constraint)?;
+            let (namespace, name) = row.split_once(':').ok_or_else(|| broken())?;
             Ok(FieldName {
                 namespace: namespace.to_owned(),
                 name: (!name.is_empty()).then(|| name.to_owned()),
@@ -590,15 +592,15 @@ fn empty<T, K>() -> Page<T, K> {
 /// Decode `type:count:members:value`.
 fn counted(row: &str) -> Result<CountedValue> {
     let mut parts = row.splitn(4, ':');
-    let mut part = || parts.next().ok_or(StoreError::Constraint);
+    let mut part = || parts.next().ok_or_else(|| broken());
     let (scalar_type, count, members, text) = (part()?, part()?, part()?, part()?);
-    let number = |text: &str| text.parse::<u64>().map_err(|_| StoreError::Constraint);
+    let number = |text: &str| text.parse::<u64>().map_err(|_| broken());
     let count = number(count)?;
     let value = match scalar_type {
         "boolean" => Value::Bool(text == "true"),
         "number" => {
             let number = text.parse().ok().and_then(Number::from_f64);
-            Value::Number(number.ok_or(StoreError::Constraint)?)
+            Value::Number(number.ok_or_else(|| broken())?)
         }
         _ => text.into(),
     };

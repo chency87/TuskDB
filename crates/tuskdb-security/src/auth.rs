@@ -30,6 +30,9 @@ pub enum AuthError {
     /// The issuer could not be reached.
     #[error("authentication unavailable")]
     Unavailable,
+    /// What is stored about the caller cannot be read. Trying again does not help.
+    #[error("stored access is broken")]
+    Broken,
     /// Verification exceeded the caller's deadline.
     #[error(transparent)]
     Timeout(#[from] Timeout),

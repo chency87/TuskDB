@@ -3094,6 +3094,7 @@ dependencies = [
  "sha2",
  "thiserror",
  "tokio",
+ "tracing",
  "tuskdb-blob",
  "tuskdb-common",
  "tuskdb-contracts",
@@ -3108,7 +3109,7 @@ version = "0.1.0"
 dependencies = [
  "pbjson-types",
  "serde_json",
- "thiserror",
+ "tuskdb-common",
  "tuskdb-contracts",
 ]
 

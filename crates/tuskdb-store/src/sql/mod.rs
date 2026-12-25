@@ -29,9 +29,9 @@ use catalog::Catalogs;
 pub use driver::duckdb;
 #[cfg(feature = "sqlite")]
 pub use driver::sqlite;
-use driver::{Driver, Sql};
+use driver::{Driver, Sql, broken};
 use pool::{Lease, Pool, awaited};
-use statements::{access, blob, decode, get, head, json, lease, prior, save_blob};
+use statements::{access, blob, decode, get, head, json, lease, prior, save_blob, typed};
 use versions::{padded, row_key, save_version, scrub_version};
 
 type Result<T> = std::result::Result<T, StoreError>;
@@ -89,9 +89,13 @@ impl<C, G, D: Driver> Store<C, G, D> {
 async fn blocking<T: Send + 'static>(
     work: impl FnOnce() -> Result<T> + Send + 'static,
 ) -> Result<T> {
+    // A panic is a fault to look into. Trying again, as after a shutdown, does not help.
     tokio::task::spawn_blocking(work)
         .await
-        .map_err(|_| StoreError::Unavailable)?
+        .map_err(|error| match error.is_panic() {
+            true => broken(),
+            false => StoreError::Unavailable,
+        })?
 }
 
 impl<C: Clock, G: Sync, D: Driver> Store<C, G, D> {
@@ -227,15 +231,49 @@ mod tests {
 
     const HOUR: Duration = Duration::from_secs(3_600);
 
+    /// A fault in a statement's own code is not reported as a busy database, which would
+    /// make callers try again for ever. The connection serves the next request.
+    async fn a_panic_is_an_internal_error<D: Driver<Location = PathBuf>>() {
+        let dir = tempfile::tempdir().expect("test directory");
+        let path = dir.path().join("metadata");
+        let wait = Duration::from_secs(10);
+        let store = Store::<_, _, D>::open(path, TestClock, (), NonZeroUsize::MIN, wait);
+        let store = store.await.expect("open database");
+        let (id, d) = (
+            TenantId(Uuid::from_u128(1)),
+            Deadline(Instant::now() + HOUR),
+        );
+        let failed = store.read_db(id, d, |_| -> Result<()> { panic!("test") });
+        assert_eq!(failed.await, Err(StoreError::Constraint));
+        let failed = store.write_db(id, d, |_| -> Result<()> { panic!("test") });
+        assert_eq!(failed.await, Err(StoreError::Constraint));
+        assert_eq!(
+            store.write_db(id, d, |db| statements::head(db)).await,
+            Ok(None)
+        );
+    }
+
     #[cfg(feature = "sqlite")]
     #[tokio::test]
     async fn sqlite_stops_abandoned_statements() {
         abandoned_statements_stop::<rusqlite::Connection>().await;
     }
 
+    #[cfg(feature = "sqlite")]
+    #[tokio::test]
+    async fn sqlite_reports_a_panic() {
+        a_panic_is_an_internal_error::<rusqlite::Connection>().await;
+    }
+
     #[cfg(feature = "duckdb")]
     #[tokio::test]
     async fn duckdb_stops_abandoned_statements() {
         abandoned_statements_stop::<duckdb::Connection>().await;
+    }
+
+    #[cfg(feature = "duckdb")]
+    #[tokio::test]
+    async fn duckdb_reports_a_panic() {
+        a_panic_is_an_internal_error::<duckdb::Connection>().await;
     }
 }

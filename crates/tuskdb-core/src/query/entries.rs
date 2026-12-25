@@ -4,7 +4,7 @@ use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::Deadline;
 use tuskdb_contracts::v1::{ErrorKind, Member, ResolveRequest, ResolveResponse};
-use tuskdb_store::model::{Entry, EntryRef, Row, VersionedRow};
+use tuskdb_store::model::{Entry, EntryRef, VersionedRow};
 
 use super::service::Service;
 use crate::Metadata;
@@ -15,9 +15,7 @@ use crate::wire::{commit, entry};
 
 /// An entry as listings show it.
 pub(super) fn member(row: &VersionedRow) -> Result<(Member, &Entry), Failure> {
-    let Row::Entry(entry) = &*row.row else {
-        return Err(ErrorKind::Internal.into());
-    };
+    let entry = row.row.as_entry().ok_or(ErrorKind::Internal)?;
     let member = Member {
         entry_id: entry.id.0.to_string(),
         slug: entry.slug.to_string(),

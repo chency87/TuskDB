@@ -4,10 +4,10 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use secrecy::ExposeSecret;
+use serde::Serialize;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    Caller, CommitId, CommitRef, CredentialId, Deadline, Name, Permission, PrincipalId, Seq,
-    TenantId,
+    Caller, CommitRef, CredentialId, Deadline, Name, Permission, PrincipalId, Seq, TenantId,
 };
 use tuskdb_contracts::v1::{
     self, ChangeCatalogRequest, ChangeCatalogResponse, ErrorKind, Event, GetSettingRequest,
@@ -26,7 +26,8 @@ use uuid::Uuid;
 use super::change::{self, Context, Edit};
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::history::{ATTEMPTS, digest, stage};
+use crate::history::{ATTEMPTS, Entered, digest, enter, key, next, same, stage};
+use crate::wire::commit;
 
 /// The account that `operator-key` issues keys for.
 const OPERATOR: PrincipalId = PrincipalId(Uuid::nil());
@@ -41,43 +42,30 @@ pub struct Service<M, C, G, S> {
 
 /// Who a commit is by, and the request it answers.
 struct Origin {
-    principal: PrincipalId,
     credential: CredentialId,
-    key: Name,
+    /// Names the author too.
+    key: IdempotencyKey,
     hash: [u8; 32],
 }
 
 impl Origin {
-    fn of(caller: &Caller, key: Name, hash: [u8; 32]) -> Self {
-        Self {
-            principal: caller.principal.id,
+    /// Take the key out of a request, which the digest of the request does not cover.
+    fn of(
+        caller: &Caller,
+        operation: &str,
+        key_text: String,
+        request: &impl Serialize,
+    ) -> Result<Self, Failure> {
+        Ok(Self {
             credential: caller.credential,
-            key,
-            hash,
-        }
+            key: key(caller.principal.id, key_text)?,
+            hash: digest(operation, request)?,
+        })
     }
 
-    fn key(&self) -> IdempotencyKey {
-        IdempotencyKey {
-            requester: self.principal,
-            name: self.key.clone(),
-        }
+    fn request(&self) -> (&IdempotencyKey, &[u8; 32]) {
+        (&self.key, &self.hash)
     }
-
-    /// Return the earlier outcome of the same request, if there is one.
-    async fn replay(&self, tx: &mut impl CommitTx) -> Result<Option<StoredOutcome>, Failure> {
-        match tx.prior_outcome(&self.key()).await? {
-            Some(outcome) if outcome.request_hash != self.hash => {
-                Err(ErrorKind::IdempotencyMismatch.into())
-            }
-            outcome => Ok(outcome),
-        }
-    }
-}
-
-fn key(text: String) -> Result<Name, Failure> {
-    let missing = "idempotency_key is required";
-    Name::new(text).map_err(|_| Failure::from(ErrorKind::InvalidUpdate).hint(missing))
 }
 
 /// Administration is of a whole tenant, so a narrower grant or key does not count.
@@ -126,18 +114,20 @@ where
     ) -> impl Reply<ChangeCatalogResponse> {
         async move {
             let (caller, mut request) = permit.into_parts();
-            let key = key(std::mem::take(&mut request.idempotency_key))?;
-            let origin = Origin::of(&caller, key, digest("change_catalog", &request)?);
+            let key = std::mem::take(&mut request.idempotency_key);
+            let origin = Origin::of(&caller, "change_catalog", key, &request)?;
             let change = request.change.ok_or(ErrorKind::UnsupportedUpdate)?;
             let subject = change::subject(&change);
             for _ in 0..ATTEMPTS {
                 let catalog = self.store.catalog(caller.tenant, d).await?;
-                let mut tx = self.store.begin(caller.tenant, d).await?;
-                let head = tx.lock_head().await?;
-                let access = tx.access(caller.principal.id, Some(caller.credential));
-                let access = access.await?;
-                authorize(&caller, access.as_ref())?;
-                if let Some(outcome) = origin.replay(&mut tx).await? {
+                let entered = enter(&*self.store, &caller, origin.request(), authorize, d);
+                let Entered {
+                    mut tx,
+                    head,
+                    prior,
+                    ..
+                } = entered.await?;
+                if let Some(outcome) = prior {
                     return replayed(&mut tx, &outcome, change::defines(&change)).await;
                 }
                 if tx.catalog_version().await? != catalog.version {
@@ -171,7 +161,7 @@ where
                     )
                     .await?;
                 return Ok(ChangeCatalogResponse {
-                    commit: Some(position(at)),
+                    commit: Some(commit(at)),
                     ..response
                 });
             }
@@ -225,8 +215,8 @@ where
     ) -> impl Reply<ManageTenantResponse> {
         async move {
             let (caller, mut request) = permit.into_parts();
-            let key = key(std::mem::take(&mut request.idempotency_key))?;
-            let origin = Origin::of(&caller, key, digest("manage_tenant", &request)?);
+            let key = std::mem::take(&mut request.idempotency_key);
+            let origin = Origin::of(&caller, "manage_tenant", key, &request)?;
             let action = request.action.ok_or(ErrorKind::UnsupportedUpdate)?;
             let (state, expires) = match &action {
                 Action::Create(create) => {
@@ -273,9 +263,8 @@ where
                 return Err(ErrorKind::InvalidUpdate.into());
             }
             let origin = Origin {
-                principal: OPERATOR,
                 credential: CredentialId(Uuid::nil()),
-                key: key((self.ids)().to_string())?,
+                key: key(OPERATOR, (self.ids)().to_string())?,
                 hash: [0; 32],
             };
             for _ in 0..ATTEMPTS {
@@ -317,12 +306,14 @@ where
         state: Option<TenantState>,
         d: Deadline,
     ) -> Result<(TenantId, TenantState), Failure> {
-        let mut tx = self.store.begin(caller.tenant, d).await?;
-        let head = tx.lock_head().await?;
-        let access = tx.access(caller.principal.id, Some(caller.credential));
-        let access = access.await?;
-        authorize(caller, access.as_ref())?;
-        if let Some(outcome) = origin.replay(&mut tx).await? {
+        let entered = enter(&*self.store, caller, origin.request(), authorize, d);
+        let Entered {
+            mut tx,
+            head,
+            prior,
+            ..
+        } = entered.await?;
+        if let Some(outcome) = prior {
             let result = outcome.results.first().ok_or(ErrorKind::Internal)?;
             let id = TenantId(result.id);
             let known = tx.tenant(id).await?.ok_or(ErrorKind::Internal)?;
@@ -375,7 +366,7 @@ where
             let catalog = self.store.catalog(tenant, d).await?;
             let mut tx = self.store.begin(tenant, d).await?;
             let head = tx.lock_head().await?;
-            if origin.replay(&mut tx).await?.is_some() {
+            if same(tx.prior_outcome(&origin.key).await?, &origin.hash)?.is_some() {
                 return Ok(None);
             }
             let known = tx.listed().await?.ok_or(ErrorKind::Internal)?;
@@ -446,12 +437,9 @@ where
         origin: &Origin,
         (changes, assigned, events): (Vec<RowChange>, Option<Uuid>, Vec<Event>),
     ) -> Result<CommitRef, Failure> {
-        let at = CommitRef {
-            seq: Seq(head.0.checked_add(1).ok_or(ErrorKind::Internal)?),
-            id: CommitId((self.ids)()),
-        };
+        let at = next(head, (self.ids)())?;
         let record = CommitRecord {
-            principal: origin.principal,
+            principal: origin.key.requester,
             credential: origin.credential,
             session: None,
             base: head,
@@ -460,7 +448,7 @@ where
             created: self.clock.wall_time(),
             message: None,
             outcome: StoredOutcome {
-                key: origin.key(),
+                key: origin.key.clone(),
                 request_hash: origin.hash,
                 commit: Some(at),
                 base: head,
@@ -489,7 +477,7 @@ async fn replayed(
     let at = outcome.commit.ok_or(ErrorKind::Internal)?;
     let before = tx.record_of(at.seq).await?.catalog;
     Ok(ChangeCatalogResponse {
-        commit: Some(position(at)),
+        commit: Some(commit(at)),
         catalog_version: before.0 + u64::from(defines),
         assigned_id: outcome.results.first().map(|result| result.id.to_string()),
         issued_credential: None,
@@ -498,11 +486,4 @@ async fn replayed(
 
 fn reveal(key: &Credential) -> String {
     key.0.expose_secret().to_owned()
-}
-
-fn position(at: CommitRef) -> v1::CommitRef {
-    v1::CommitRef {
-        seq: at.seq.0,
-        id: at.id.0.to_string(),
-    }
 }

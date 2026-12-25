@@ -164,14 +164,19 @@ impl Driver for Connection {
     /// collation and UTF-8. Concurrent openers create the tables one at a time.
     fn prepare(config: Config, writer_wait: Duration) -> Result<Config> {
         let mut db = Self::connect(&config, writer_wait)?;
+        // With an ICU locale, which PostgreSQL 15 added, `datcollate` does not say the order.
         db.client()
             .query_opt(
-                "SELECT 1 FROM pg_database WHERE datname = current_database()
-                 AND datcollate IN ('C', 'POSIX') AND encoding = pg_char_to_encoding('UTF8')",
+                "SELECT 1 FROM pg_database d WHERE datname = current_database()
+                 AND datcollate IN ('C', 'POSIX') AND encoding = pg_char_to_encoding('UTF8')
+                 AND COALESCE(to_jsonb(d) ->> 'datlocprovider', 'c') <> 'i'",
                 &[],
             )
             .map_err(failure)?
-            .ok_or(StoreError::Unavailable)?;
+            .ok_or_else(|| {
+                let cause = "the database must use the C collation, without ICU, and UTF-8";
+                report(Self::DIALECT, Fault::Other, &cause)
+            })?;
         // Two-key advisory locks never collide with the one-key tenant locks.
         db.batch(&format!(
             "BEGIN; SELECT pg_advisory_xact_lock(0, 0); {SCHEMA} COMMIT;"

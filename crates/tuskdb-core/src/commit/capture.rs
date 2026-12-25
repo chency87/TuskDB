@@ -10,12 +10,12 @@ use sha2::{Digest, Sha256};
 use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlobKey, Caller, CommitId, CommitRef, Deadline, EntryId, Name, Origin, Permission, Seq,
-    TenantId,
+    BlobKey, Caller, Deadline, EntryId, Name, Origin, Permission, TenantId,
 };
 use tuskdb_contracts::v1::{
     self, CaptureRequest, CaptureResponse, CapturedFile, ErrorKind, Event, capture_file, event,
 };
+use tuskdb_security::policy::Access;
 use tuskdb_store::model::{
     Catalog, CommitRecord, Entry, IdempotencyKey, ResultId, Revision, Row, RowChange, RowKey,
     Source, StoredOutcome,
@@ -30,10 +30,10 @@ use crate::Metadata;
 use crate::control::{SOURCE_KIND, holds_revisions};
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::history::{ATTEMPTS, digest, stage};
+use crate::history::{ATTEMPTS, Entered, digest, enter, key, next, same, stage};
 use crate::quotes::SourceRevision;
-use crate::wire::{address, invalid, name, upload};
-use crate::work::{PARALLEL, blocking};
+use crate::wire::{address, commit, invalid, name, upload};
+use crate::work::{self, PARALLEL, blocking};
 
 /// A decoded request.
 struct Plan {
@@ -63,8 +63,10 @@ struct Captured {
 
 impl Plan {
     fn decode(caller: &Caller, mut request: CaptureRequest) -> Result<Self, Failure> {
-        let key = Name::new(std::mem::take(&mut request.idempotency_key))
-            .map_err(|_| invalid("idempotency_key is required"))?;
+        let key = key(
+            caller.principal.id,
+            std::mem::take(&mut request.idempotency_key),
+        )?;
         let hash = digest("capture", &request)?;
         if request.files.is_empty() {
             return Err(invalid("a capture needs at least one file"));
@@ -92,22 +94,11 @@ impl Plan {
             });
         }
         Ok(Self {
-            key: IdempotencyKey {
-                requester: caller.principal.id,
-                name: key,
-            },
+            key,
             hash,
             label: request.access_label.as_deref().map(name).transpose()?,
             files,
         })
-    }
-
-    fn replay(&self, outcome: &StoredOutcome) -> Result<CaptureResponse, Failure> {
-        if outcome.request_hash == self.hash {
-            Ok(respond(outcome))
-        } else {
-            Err(ErrorKind::IdempotencyMismatch.into())
-        }
     }
 }
 
@@ -135,9 +126,10 @@ where
             let requester = caller.clone();
             let plan = blocking(move || Plan::decode(&requester, request)).await?;
             let access = self.access(&caller, d).await?;
-            authorize(&caller, access.as_ref(), &[Permission::Write].into())?;
-            if let Some(outcome) = self.store.prior_outcome(tenant, &plan.key, d).await? {
-                return plan.replay(&outcome);
+            may_write(&caller, access.as_ref())?;
+            let prior = self.store.prior_outcome(tenant, &plan.key, d).await?;
+            if let Some(outcome) = same(prior, &plan.hash)? {
+                return respond(&outcome);
             }
             let stored = self.store_files(tenant, &plan.files, d).await?;
             for _ in 0..ATTEMPTS {
@@ -193,7 +185,7 @@ where
             stored.push(async move {
                 let size = match size {
                     Some(size) => size,
-                    None => self.size(&blob, d).await?,
+                    None => work::size(&*self.blobs, &blob, d).await?,
                 };
                 Ok::<_, Failure>(Stored { blob, size })
             });
@@ -211,13 +203,15 @@ where
         catalog: &Catalog,
         d: Deadline,
     ) -> Result<Option<CaptureResponse>, Failure> {
-        let mut tx = self.store.begin(caller.tenant, d).await?;
-        let head = tx.lock_head().await?;
-        let access = tx.access(caller.principal.id, Some(caller.credential));
-        let access = access.await?;
-        authorize(caller, access.as_ref(), &[Permission::Write].into())?;
-        if let Some(outcome) = tx.prior_outcome(&plan.key).await? {
-            return plan.replay(&outcome).map(Some);
+        let request = (&plan.key, &plan.hash);
+        let Entered {
+            mut tx,
+            head,
+            access,
+            prior,
+        } = enter(&*self.store, caller, request, may_write, d).await?;
+        if let Some(outcome) = prior {
+            return respond(&outcome).map(Some);
         }
         if tx.catalog_version().await? != catalog.version {
             return Ok(None);
@@ -268,10 +262,7 @@ where
                 created: true,
             });
         }
-        let at = CommitRef {
-            seq: Seq(head.0.checked_add(1).ok_or(ErrorKind::Internal)?),
-            id: CommitId((self.ids)()),
-        };
+        let at = next(head, (self.ids)())?;
         let changed = !rows.is_empty();
         let outcome = StoredOutcome {
             key: plan.key.clone(),
@@ -283,7 +274,7 @@ where
         if !changed {
             tx.record_noop(&outcome).await?;
             tx.commit().await?;
-            return Ok(Some(respond(&outcome)));
+            return respond(&outcome).map(Some);
         }
         let mut written = draft.finish(Vec::new())?;
         for row in rows {
@@ -314,8 +305,12 @@ where
         )
         .await?;
         tx.commit().await?;
-        Ok(Some(respond(&record.outcome)))
+        respond(&record.outcome).map(Some)
     }
+}
+
+fn may_write(caller: &Caller, access: Option<&Access>) -> Result<(), Failure> {
+    authorize(caller, access, &[Permission::Write].into())
 }
 
 /// Find the sources that have one of the origins, with their latest revisions, and check
@@ -329,16 +324,13 @@ async fn known_sources(
     let sources = tx.current(&keys.collect::<Vec<_>>()).await?;
     let mut known = HashMap::with_capacity(sources.len());
     for source in &sources {
-        if let Row::Source(source) = &*source.row {
-            known.insert(source.origin.clone(), (source.entry, None));
-        }
+        let source = source.row.as_source().ok_or(ErrorKind::Internal)?;
+        known.insert(source.origin.clone(), (source.entry, None));
     }
     let ids: Vec<_> = known.values().map(|(entry, _)| *entry).collect();
     let keys: Vec<_> = ids.iter().map(|id| RowKey::Entry(*id)).collect();
     for entry in tx.current(&keys).await? {
-        if let Row::Entry(entry) = &*entry.row {
-            may_capture(draft, entry)?;
-        }
+        may_capture(draft, entry.row.as_entry().ok_or(ErrorKind::Internal)?)?;
     }
     if let Some(id) = tx.erased(&ids).await?.first() {
         return Err(Failure::from(ErrorKind::Erased).entry(*id));
@@ -412,23 +404,20 @@ fn revised(revision: &Revision) -> Event {
 }
 
 /// Describe a stored outcome. The first answer and a retry's answer are built alike.
-fn respond(outcome: &StoredOutcome) -> CaptureResponse {
+fn respond(outcome: &StoredOutcome) -> Result<CaptureResponse, Failure> {
     let files = outcome.results.iter().map(|result| {
         let revision = SourceRevision {
             source: EntryId(result.id),
-            number: result.revision.unwrap_or_default(),
+            number: result.revision.ok_or(ErrorKind::Internal)?,
         };
-        CapturedFile {
+        Ok(CapturedFile {
             source: result.id.to_string(),
             revision: revision.to_string(),
             created: Some(!result.reused),
-        }
+        })
     });
-    CaptureResponse {
-        files: files.collect(),
-        commit: outcome.commit.map(|at| v1::CommitRef {
-            seq: at.seq.0,
-            id: at.id.0.to_string(),
-        }),
-    }
+    Ok(CaptureResponse {
+        files: files.collect::<Result<_, Failure>>()?,
+        commit: outcome.commit.map(commit),
+    })
 }

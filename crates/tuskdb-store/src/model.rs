@@ -471,6 +471,30 @@ pub enum Row {
     Anchor(Anchor),
 }
 
+macro_rules! typed_rows {
+    ($($method:ident: $row:ident),+) => {
+        impl Row {
+            $(#[doc = concat!("Return the row if it is a ", stringify!($row), ".")]
+            pub fn $method(&self) -> Option<&$row> {
+                match self {
+                    Self::$row(row) => Some(row),
+                    _ => None,
+                }
+            })+
+        }
+    };
+}
+
+typed_rows!(
+    as_entry: Entry,
+    as_relation: Relation,
+    as_citation: Citation,
+    as_source: Source,
+    as_revision: Revision,
+    as_representation: Representation,
+    as_anchor: Anchor
+);
+
 impl Row {
     /// Return the stable identity used to open or close this version.
     pub fn key(&self) -> RowKey {

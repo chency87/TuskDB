@@ -3,7 +3,7 @@
 
 use tuskdb_blob::traits::{BlobError, BlobStore, ByteStream};
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{BlobKey, Deadline, SessionId, UploadId};
+use tuskdb_common::model::{BlobKey, Deadline, UploadId};
 use tuskdb_contracts::v1::{ErrorKind, PutBlobResponse, PutBlobStart};
 use tuskdb_store::traits::StoreError;
 
@@ -12,7 +12,7 @@ use super::service::{Service, authorize};
 use crate::Metadata;
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::wire::{address, invalid, sha256};
+use crate::wire::{address, invalid, session, sha256};
 
 impl<M: Metadata, B: BlobStore, C: Clock, G> Service<M, B, C, G>
 where
@@ -51,11 +51,8 @@ where
                 tenant: caller.tenant,
                 sha256: sha256(&start.sha256)?,
             };
-            let session = start
-                .session
-                .parse()
-                .map_err(|_| ErrorKind::SessionExpired)?;
-            let session = self.store.session(&caller, SessionId(session), d).await?;
+            let session = session(&start.session)?;
+            let session = self.store.session(&caller, session, d).await?;
             let size = start.size;
             let id = UploadId((self.ids)());
             let id = self.store.hold_upload(key, id, session.expires, d).await;

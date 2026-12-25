@@ -53,6 +53,7 @@ impl From<AuthError> for Refusal {
                 ErrorKind::Unauthenticated
             }
             AuthError::Unavailable => ErrorKind::Overloaded,
+            AuthError::Broken => ErrorKind::Internal,
             AuthError::Timeout(_) => ErrorKind::DeadlineExceeded,
         }
         .into()

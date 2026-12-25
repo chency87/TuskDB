@@ -28,6 +28,8 @@ base64 = "0.22" # Snapshot tokens.
 hex = "0.4"
 secrecy = "0.10" # Shows a new key once, in its answer.
 sha2 = "0.11" # Request digests and content addresses.
+# Where an internal error came from, which callers see only as its kind.
+tracing = { version = "0.1", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt", "time"] }

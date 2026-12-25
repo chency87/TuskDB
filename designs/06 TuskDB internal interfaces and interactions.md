@@ -68,10 +68,11 @@ Section 7 of the components document says which modules may depend on which. The
 | tuskdb-contracts, tuskdb-common | No other crate of the workspace |
 | tuskdb-security | tuskdb-common |
 | tuskdb-store, tuskdb-blob | tuskdb-common, tuskdb-security |
-| tuskdb (client library, step 8), tuskdb-files | tuskdb-contracts |
+| tuskdb (client library, step 8) | tuskdb-contracts |
+| tuskdb-files | tuskdb-common, tuskdb-contracts. It takes the limits, field names and slug rule of an entry query from tuskdb-common, so a path and a structured query obey one set of rules |
 | tuskdb-core | tuskdb-common, tuskdb-security, tuskdb-store, tuskdb-blob, tuskdb-contracts. It uses only traits of the store and blob crates and selects no driver |
 | tuskdb-server (step 8) | All of the above. The only product crate that selects drivers and backends |
-| tuskdb-fuse (step 13) | tuskdb-contracts, tuskdb, tuskdb-files |
+| tuskdb-fuse (step 13) | tuskdb-contracts, tuskdb, tuskdb-files, and tuskdb-common through it |
 | tuskdb-sim | tuskdb-common, tuskdb-security, tuskdb-core, tuskdb-store, tuskdb-blob, tuskdb-files, tuskdb-contracts. Selects drivers and backends for tests |
 
 Application code is generic over its traits and the server picks the concrete types, so dispatch is static and a driver is chosen at compile time by a Cargo feature. Names such as commit-domain, commit-app and query-api in this document are modules of tuskdb-core, one per layer and component.
@@ -139,7 +140,8 @@ pub trait CommitTx: Send {
     async fn name_owner(&mut self, name: &Name) -> Result<Option<EntryId>, StoreError>;
     async fn changes_of(&mut self, seq: Seq) -> Result<Vec<RowChange>, StoreError>;    // for revert
     async fn record_of(&mut self, seq: Seq) -> Result<CommitRecord, StoreError>;       // answers a retried catalog change
-    async fn access(&mut self, principal: PrincipalId) -> Result<Option<Access>, StoreError>;  // current grants, rechecked under the lock
+    async fn access(&mut self, principal: PrincipalId, credential: Option<CredentialId>)
+        -> Result<Option<Access>, StoreError>;  // current grants and that credential, rechecked under the lock
     async fn catalog_version(&mut self) -> Result<CatalogVersion, StoreError>;
     async fn write(&mut self, seq: Seq, changes: &[RowChange]) -> Result<(), StoreError>;
     async fn put_commit(&mut self, c: &CommitRecord) -> Result<(), StoreError>;  // base_seq, seen own commits, catalog version, message, time
@@ -171,7 +173,8 @@ pub trait KeyManager: Send + Sync + 'static {
 }
 /// The one lookup an API key needs; the metadata store implements it.
 pub trait AccessReader: Send + Sync + 'static {
-    async fn access(&self, tenant: TenantId, principal: PrincipalId, d: Deadline) -> Result<Option<Access>, AuthError>;
+    async fn access(&self, tenant: TenantId, principal: PrincipalId, credential: CredentialId, d: Deadline)
+        -> Result<Option<Access>, AuthError>;
 }
 pub trait Authenticator: Send + Sync + 'static {
     async fn verify(&self, credential: &Credential, d: Deadline) -> Result<Caller, AuthError>;
@@ -362,7 +365,9 @@ File adapters can reject unsupported writes before dispatch. Within services, a 
 | `StoreError::Unavailable` | The metadata store | overloaded, with a short retry-after |
 | `StoreError::Timeout`, `Deadline` passed | The metadata store, runtime-service | not\_yet\_applied on searches that waited for `min_commit`; deadline\_exceeded otherwise |
 | `StoreError::DuplicateRequest` | The metadata store, for a key that already has an outcome | internal: the pipeline looks the key up under the same lock, so it cannot happen |
-| `StoreError::Constraint`, any other | The metadata store | internal (500), logged with the commit’s trace; a constraint the domain did not foresee is a bug |
+| `StoreError::Constraint`, any other | The metadata store | internal (500); a constraint the domain did not foresee is a bug |
+| `AuthError::Broken`, `FeedError::Broken` | The metadata store, for a stored row that cannot be read | internal (500), never overloaded: trying again does not help |
+| A panic in a blocking task | The metadata store, the core | internal (500), for the same reason |
 | CommitError::RepresentationExists { key } | put-representation handler | representation\_exists |
 | `QuoteError::Ambiguous` | query.quotes or pipeline step 4 | `ambiguous_quote` with authorized proposals |
 | `QueryError::{InvalidQuery, InvalidCursor}` | Query binding or paging | `invalid_query`, `invalid_cursor` |
@@ -375,7 +380,9 @@ File adapters can reject unsupported writes before dispatch. Within services, a 
 | `QueryError::TooLarge` | Step, layout and page size limits | `too_large` |
 | `FeedError::Truncated { oldest }` | feed.app | feed\_truncated |
 
-The guard raises unsupported\_update for an update case that the contract does not name or that is not built yet.
+The guard raises unsupported\_update for an update case that the contract does not name, and the commit pipeline, as it decodes the request, for one that is not built yet.
+
+**Nothing is hidden.** An `internal` answer tells the caller nothing more, so it is always logged with the place in the code that noticed it. One conversion does this for the whole core, and one function for the metadata store, so no call site can leave it out. A log entry never has row values, because they are tenant content. A value that must exist is never replaced by an empty one, and a row of an unexpected type is an error, never skipped.
 
 ## 9. Scaffold order
 

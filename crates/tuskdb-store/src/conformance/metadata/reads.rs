@@ -4,7 +4,7 @@ use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
     BlockId, CommitRef, ConflictKey, CredentialId, Deadline, EntryId, PrincipalId, Seq, SessionId,
 };
-use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step};
+use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step, System};
 use tuskdb_security::policy::{Access, IssuedCredential};
 use uuid::Uuid;
 
@@ -113,7 +113,7 @@ async fn overlay_queries(store: &impl Provider, own: Read<'_>, head: Read<'_>, d
     let list = EntryQuery::new(
         vec![
             Step::Filter(Field::Kind, Scalar::String("Page")),
-            Step::Filter(Field::System("access_label"), Scalar::String("public")),
+            Step::Filter(Field::System(System::AccessLabel), Scalar::String("public")),
         ],
         descending.clone(),
     )

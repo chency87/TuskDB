@@ -6,15 +6,41 @@ use tuskdb_common::model::{
 };
 use tuskdb_security::policy::Access;
 
-use super::{BlobRecord, Result, Sql, StoreError};
-use crate::model::{IdempotencyKey, SessionRow, StoredOutcome};
+use super::{BlobRecord, Result, Sql, StoreError, broken};
+use crate::model::{IdempotencyKey, Row, SessionRow, StoredOutcome, VersionedRow};
 
+#[track_caller]
 pub(super) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
-    serde_json::to_string(value).map_err(|_| StoreError::Constraint)
+    match serde_json::to_string(value) {
+        Ok(text) => Ok(text),
+        Err(error) => Err(unreadable(&error)),
+    }
 }
 
+#[track_caller]
 pub(super) fn decode<T: DeserializeOwned>(value: &str) -> Result<T> {
-    serde_json::from_str(value).map_err(|_| StoreError::Constraint)
+    match serde_json::from_str(value) {
+        Ok(value) => Ok(value),
+        Err(error) => Err(unreadable(&error)),
+    }
+}
+
+// The error's own text can quote the value, which is tenant content.
+#[track_caller]
+fn unreadable(error: &serde_json::Error) -> StoreError {
+    let kind = error.classify();
+    tracing::error!(?kind, column = error.column(), "stored value is unreadable");
+    broken()
+}
+
+/// Read a stored row that has to be of one type.
+#[track_caller]
+pub(super) fn typed<T: Clone>(payload: &str, pick: fn(&Row) -> Option<&T>) -> Result<T> {
+    let version: VersionedRow = decode(payload)?;
+    match pick(&version.row) {
+        Some(row) => Ok(row.clone()),
+        None => Err(broken()),
+    }
 }
 
 pub(super) fn get<T: DeserializeOwned>(
@@ -27,10 +53,10 @@ pub(super) fn get<T: DeserializeOwned>(
 
 /// Parse a commit selected as `CAST(seq AS TEXT) || ':' || commit_id`.
 pub(super) fn commit_ref(value: &str) -> Result<CommitRef> {
-    let (seq, id) = value.split_once(':').ok_or(StoreError::Constraint)?;
+    let (seq, id) = value.split_once(':').ok_or_else(|| broken())?;
     Ok(CommitRef {
-        seq: Seq(seq.parse().map_err(|_| StoreError::Constraint)?),
-        id: CommitId(id.parse().map_err(|_| StoreError::Constraint)?),
+        seq: Seq(seq.parse().map_err(|_| broken())?),
+        id: CommitId(id.parse().map_err(|_| broken())?),
     })
 }
 

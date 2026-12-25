@@ -22,9 +22,10 @@ use crate::model::{
 use crate::traits::{CommitTx, StoreError};
 
 use self::batch::Batch;
+use super::versions::{CITATION, REVISION};
 use super::{
-    BlobState, Driver, Lease, Pool, Result, Sql, access, blob, check_live, decode, get, head, json,
-    lease, prior, publish, row_key, with_writer,
+    BlobState, Driver, Lease, Pool, Result, Sql, access, blob, broken, check_live, decode, get,
+    head, json, lease, prior, publish, row_key, typed, with_writer,
 };
 
 enum Stage {
@@ -68,7 +69,7 @@ impl<C: Clock, D: Driver> Transaction<C, D> {
         self.clock.check(self.deadline)?;
         match self.stage {
             Stage::Locked(seq) => Ok(seq),
-            _ => Err(StoreError::Constraint),
+            _ => Err(broken()),
         }
     }
 
@@ -86,7 +87,7 @@ impl<C: Clock, D: Driver> Transaction<C, D> {
         &mut self,
         work: impl FnOnce(&dyn Sql) -> Result<T> + Send + 'static,
     ) -> Result<T> {
-        let writer = self.writer.take().ok_or(StoreError::Constraint)?;
+        let writer = self.writer.take().ok_or_else(|| broken())?;
         let (writer, result) =
             with_writer(&self.clock, self.deadline, self.tenant, writer, work).await?;
         self.writer = Some(writer);
@@ -127,48 +128,38 @@ pub(super) fn citations(db: &dyn Sql, entry: EntryId) -> Result<Vec<Citation>> {
          JOIN versions c ON c.tenant_id = ?1 AND c.row_key = l.row_key AND c.seq = l.seq
          WHERE l.tenant_id = ?1 AND l.row_key > ?2 AND l.row_key < ?3
          ORDER BY l.row_key",
-        &[&format!("4{entry}!"), &format!("4{entry}\"")],
+        &[
+            &format!("{CITATION}{entry}!"),
+            &format!("{CITATION}{entry}\""),
+        ],
     )?
     .iter()
-    .map(|payload| {
-        let version: VersionedRow = decode(payload)?;
-        match Arc::unwrap_or_clone(version.row) {
-            Row::Citation(citation) => Ok(citation),
-            _ => Err(StoreError::Constraint),
-        }
-    })
+    .map(|payload| typed(payload, Row::as_citation))
     .collect()
 }
 
 pub(super) fn latest_revision(db: &dyn Sql, source: EntryId) -> Result<Option<Revision>> {
     // Numbers are padded, so the last key of the source's range is its newest revision.
     let source = source.0;
-    let version: Option<VersionedRow> = get(
-        db,
+    let payload = db.one(
         "SELECT payload FROM versions WHERE tenant_id = ?1 AND row_key > ?2 AND row_key < ?3
          ORDER BY row_key DESC LIMIT 1",
-        &[&format!("7{source}"), &format!("7{source}~")],
+        &[
+            &format!("{REVISION}{source}"),
+            &format!("{REVISION}{source}~"),
+        ],
     )?;
-    version
-        .map(|version| match Arc::unwrap_or_clone(version.row) {
-            Row::Revision(revision) => Ok(revision),
-            _ => Err(StoreError::Constraint),
-        })
-        .transpose()
+    payload.map(|row| typed(&row, Row::as_revision)).transpose()
 }
 
 pub(super) fn representation(db: &dyn Sql, id: RepresentationId) -> Result<Option<Representation>> {
-    let version: Option<VersionedRow> = get(
-        db,
+    let payload = db.one(
         "SELECT payload FROM versions
          WHERE tenant_id = ?1 AND representation_id = ?2 AND category = 'representation' LIMIT 1",
         &[&id.0.to_string()],
     )?;
-    version
-        .map(|version| match Arc::unwrap_or_clone(version.row) {
-            Row::Representation(made) => Ok(made),
-            _ => Err(StoreError::Constraint),
-        })
+    payload
+        .map(|row| typed(&row, Row::as_representation))
         .transpose()
 }
 
@@ -178,8 +169,7 @@ pub(super) fn relation_between(
     from: EntryId,
     to: EntryId,
 ) -> Result<Option<Relation>> {
-    let version: Option<VersionedRow> = get(
-        db,
+    let payload = db.one(
         "SELECT r.payload FROM versions r
          WHERE r.tenant_id = ?1 AND r.target_id = ?2 AND r.category = 'relation'
          AND r.kind = ?3 AND r.source_id = ?4 AND r.payload <> ''
@@ -189,12 +179,7 @@ pub(super) fn relation_between(
          LIMIT 1",
         &[&to.0.to_string(), kind.0.as_str(), &from.0.to_string()],
     )?;
-    version
-        .map(|version| match Arc::unwrap_or_clone(version.row) {
-            Row::Relation(relation) => Ok(relation),
-            _ => Err(StoreError::Constraint),
-        })
-        .transpose()
+    payload.map(|row| typed(&row, Row::as_relation)).transpose()
 }
 
 fn is_erased(db: &dyn Sql, id: EntryId) -> Result<bool> {
@@ -210,7 +195,7 @@ fn owner(db: &dyn Sql, name: &Name) -> Result<Option<EntryId>> {
         "SELECT owner FROM live_names WHERE tenant_id = ?1 AND name = ?2",
         &[name.as_str()],
     )?
-    .map(|id| id.parse().map(EntryId).map_err(|_| StoreError::Constraint))
+    .map(|id| id.parse().map(EntryId).map_err(|_| broken()))
     .transpose()
 }
 
@@ -231,7 +216,7 @@ fn unseen(db: &dyn Sql, sql: &str, params: [&str; 2], seen_own: &[Seq]) -> Resul
     let [key, base] = params;
     let rows = db.query(sql, &[key, base, &limit.to_string()])?;
     for row in rows {
-        let seq = Seq(row.parse().map_err(|_| StoreError::Constraint)?);
+        let seq = Seq(row.parse().map_err(|_| broken())?);
         if !seen_own.contains(&seq) {
             return Ok(Some(seq));
         }
@@ -274,7 +259,7 @@ fn latest(db: &dyn Sql, key: &ConflictKey, base: Seq, seen_own: &[Seq]) -> Resul
 impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
     async fn lock_head(&mut self) -> Result<Seq> {
         if !matches!(self.stage, Stage::Started) {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         self.writer = Some(
             self.pool
@@ -293,7 +278,7 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
 
     async fn record_noop(&mut self, outcome: &StoredOutcome) -> Result<()> {
         if outcome.commit.is_some() {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         let key = outcome.key.clone();
         self.read(move |db| ensure_fresh(db, &key)).await?;
@@ -303,7 +288,7 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
 
     async fn lock_session(&mut self, caller: &Caller, id: SessionId) -> Result<SessionRow> {
         if self.session.is_some() {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         if caller.tenant != self.tenant {
             return Err(StoreError::Denied);
@@ -461,7 +446,7 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
                 "SELECT managed_id FROM tenants WHERE tenant_id = ?1 AND name = ?2",
                 &[name.as_str()],
             )?
-            .map(|id| id.parse().map(TenantId).map_err(|_| StoreError::Constraint))
+            .map(|id| id.parse().map(TenantId).map_err(|_| broken()))
             .transpose()
         })
         .await
@@ -508,7 +493,7 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
 
     async fn put_commit(&mut self, record: &CommitRecord) -> Result<()> {
         let head = self.locked()?;
-        let at = record.outcome.commit.ok_or(StoreError::Constraint)?;
+        let at = record.outcome.commit.ok_or_else(|| broken())?;
         if head.0.checked_add(1) != Some(at.seq.0)
             || record.base > head
             || !own_after(record.base, &record.seen_own, head)
@@ -520,7 +505,7 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
                     || row.credential != record.credential
             })
         {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         let catalog = record.catalog;
         let key = record.outcome.key.clone();
@@ -533,7 +518,7 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
                     )?
                     .is_some()
             {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             }
             ensure_fresh(db, &key)
         })
@@ -544,10 +529,10 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
 
     async fn write(&mut self, seq: Seq, changes: &[RowChange]) -> Result<()> {
         let Stage::Recorded(record) = std::mem::replace(&mut self.stage, Stage::Failed) else {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         };
         if record.outcome.commit.map(|at| at.seq) != Some(seq) {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         let changes = changes.to_vec();
         let reserved = std::mem::take(&mut self.reserved);
@@ -564,10 +549,10 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         self.clock.check(self.deadline)?;
         let Stage::Written(record, batch) = std::mem::replace(&mut self.stage, Stage::Failed)
         else {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         };
         if event.tenant != self.tenant || Some(event.at) != record.outcome.commit {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         self.stage = Stage::Appended(record, batch, event.clone());
         Ok(())
@@ -578,17 +563,17 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         let Stage::Appended(record, batch, event) =
             std::mem::replace(&mut self.stage, Stage::Failed)
         else {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         };
         if event.at.seq != seq {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         self.stage = Stage::Ready(record, batch, event);
         Ok(())
     }
 
     async fn commit(self) -> Result<()> {
-        let writer = self.writer.ok_or(StoreError::Constraint)?;
+        let writer = self.writer.ok_or_else(|| broken())?;
         let clock = self.clock.clone();
         publish(&self.clock, self.deadline, self.tenant, writer, move |db| {
             if let Some(row) = self.session {
@@ -600,7 +585,7 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
                     batch.publish(db, &record, &event)?;
                     record.outcome
                 }
-                _ => return Err(StoreError::Constraint),
+                _ => return Err(broken()),
             };
             db.execute(
                 "INSERT INTO outcomes (tenant_id, requester, request_key, payload)

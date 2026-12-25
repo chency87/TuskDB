@@ -11,6 +11,15 @@ pub const MAX_LAYOUT: usize = 8;
 /// Default and maximum page size.
 pub const MAX_PAGE: u32 = 100;
 
+/// Numbers stay below this size, so every client reads them exactly.
+pub const MAX_NUMBER: f64 = 9_007_199_254_740_992.0;
+
+/// Whether text can be the slug of an entry.
+pub fn is_slug(text: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    !text.is_empty() && text.bytes().all(plain)
+}
+
 /// Errors distinguished by the public query interface.
 #[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
 pub enum QueryError {
@@ -22,6 +31,38 @@ pub enum QueryError {
     TooLarge,
 }
 
+/// Fields that TuskDB itself gives every entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum System {
+    AccessLabel,
+    AnchorStatus,
+    CitationState,
+    CitedSourceId,
+    MissingEmbedding,
+}
+
+impl System {
+    /// Every field, in the order of the names.
+    pub const ALL: [Self; 5] = [
+        Self::AccessLabel,
+        Self::AnchorStatus,
+        Self::CitationState,
+        Self::CitedSourceId,
+        Self::MissingEmbedding,
+    ];
+
+    /// Return the public spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::AccessLabel => "access_label",
+            Self::AnchorStatus => "anchor_status",
+            Self::CitationState => "citation_state",
+            Self::CitedSourceId => "cited_source_id",
+            Self::MissingEmbedding => "missing_embedding",
+        }
+    }
+}
+
 /// A descriptor borrows the exact application spelling from the request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Field<'a> {
@@ -30,7 +71,7 @@ pub enum Field<'a> {
     Outgoing(&'a str),
     Incoming(&'a str),
     Extracted(&'a str),
-    System(&'a str),
+    System(System),
 }
 
 /// Property values have distinct types even when their printed values agree.
@@ -84,6 +125,16 @@ pub fn page_limit(size: Option<u32>) -> Result<usize, QueryError> {
 }
 
 impl<'a> Field<'a> {
+    /// Namespaces as the interface spells them.
+    pub const NAMESPACES: [&'static str; 6] = [
+        "kind",
+        "property",
+        "outgoing",
+        "incoming",
+        "extracted",
+        "system",
+    ];
+
     /// Parse a namespace and optional name. Reject malformed or unknown system fields.
     pub fn parse(namespace: &str, name: Option<&'a str>) -> Result<Self, QueryError> {
         if namespace == "kind" && name.is_none() {
@@ -97,17 +148,9 @@ impl<'a> Field<'a> {
             "outgoing" => Ok(Self::Outgoing(name)),
             "incoming" => Ok(Self::Incoming(name)),
             "extracted" => Ok(Self::Extracted(name)),
-            "system"
-                if matches!(
-                    name,
-                    "access_label"
-                        | "cited_source_id"
-                        | "citation_state"
-                        | "anchor_status"
-                        | "missing_embedding"
-                ) =>
-            {
-                Ok(Self::System(name))
+            "system" => {
+                let known = System::ALL.into_iter().find(|field| field.as_str() == name);
+                known.map(Self::System).ok_or(InvalidQuery)
             }
             _ => Err(InvalidQuery),
         }
@@ -121,7 +164,7 @@ impl<'a> Field<'a> {
             Self::Outgoing(name) => ("outgoing", Some(name)),
             Self::Incoming(name) => ("incoming", Some(name)),
             Self::Extracted(name) => ("extracted", Some(name)),
-            Self::System(name) => ("system", Some(name)),
+            Self::System(field) => ("system", Some(field.as_str())),
         }
     }
 
@@ -133,7 +176,7 @@ impl<'a> Field<'a> {
         let property = matches!(self, Self::Property(_) | Self::Extracted(_));
         match value {
             Scalar::Boolean(_) => property,
-            Scalar::Number(n) => property && n.is_finite() && n.abs() < 9_007_199_254_740_992.0,
+            Scalar::Number(n) => property && n.is_finite() && n.abs() < MAX_NUMBER,
             Scalar::String(s) => !s.contains('\0') && (property || !s.is_empty()),
         }
     }
@@ -175,22 +218,10 @@ impl<'a> EntryQuery<'a> {
             Selection::Entries {
                 member_slug: Some(slug),
                 ..
-            } if slug.is_empty()
-                || !slug
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') =>
-            {
-                return Err(InvalidQuery);
-            }
+            } if !is_slug(slug) => return Err(InvalidQuery),
             Selection::Fields {
                 namespace: Some(ns),
-            } if !matches!(
-                *ns,
-                "kind" | "property" | "outgoing" | "incoming" | "extracted" | "system"
-            ) =>
-            {
-                return Err(InvalidQuery);
-            }
+            } if !Field::NAMESPACES.contains(ns) => return Err(InvalidQuery),
             Selection::Values(field)
                 if !field.relation()
                     && steps[run..]

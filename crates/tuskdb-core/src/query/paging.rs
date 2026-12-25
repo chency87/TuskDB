@@ -1,8 +1,6 @@
 //! Pages of one listing. A cursor holds the snapshot of the first page, so pages never mix
 //! two states, and a digest of the request, so it continues nothing else.
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tuskdb_common::model::{Caller, Deadline};
@@ -14,6 +12,7 @@ use crate::Metadata;
 use crate::failure::Failure;
 use crate::history::digest;
 use crate::snapshot::{Pinned, Token};
+use crate::wire::{seal, unseal};
 
 /// A request that is answered in pages.
 pub(super) trait Paged: Serialize {
@@ -95,7 +94,7 @@ impl<K: Serialize + DeserializeOwned + Send> Paging<K> {
         let options = request.options();
         let (pinned, after) = match cursor {
             Some(cursor) => {
-                let cursor: Cursor<K> = decode(&cursor).ok_or(ErrorKind::InvalidCursor)?;
+                let cursor: Cursor<K> = unseal(&cursor).ok_or(ErrorKind::InvalidCursor)?;
                 if cursor.request != digest {
                     return Err(ErrorKind::InvalidCursor.into());
                 }
@@ -119,12 +118,6 @@ impl<K: Serialize + DeserializeOwned + Send> Paging<K> {
             request: self.request,
             after: after?,
         };
-        let json = serde_json::to_vec(&cursor).expect("a cursor has only plain fields");
-        Some(URL_SAFE_NO_PAD.encode(json))
+        Some(seal(&cursor))
     }
-}
-
-fn decode<K: DeserializeOwned>(text: &str) -> Option<Cursor<K>> {
-    let json = URL_SAFE_NO_PAD.decode(text).ok()?;
-    serde_json::from_slice(&json).ok()
 }

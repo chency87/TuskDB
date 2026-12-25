@@ -14,11 +14,15 @@ use crate::model::{
 };
 use crate::traits::StoreError;
 
+use super::super::versions::{REPRESENTATION, REVISION};
 use super::super::{save_blob, save_version, scrub_version};
 use super::{
-    Result, Sql, blob, current, decode, is_erased, json, latest_revision, owner, relation_between,
-    representation, row_key,
+    Result, Sql, blob, broken, current, decode, is_erased, json, latest_revision, owner,
+    relation_between, representation, row_key,
 };
+
+/// Rows scrubbed at a time, so an erasure holds few of a source's versions in memory.
+const PAGE: usize = 32;
 
 pub(super) struct Batch {
     changes: Vec<RowChange>,
@@ -37,7 +41,7 @@ impl Batch {
         changes: Vec<RowChange>,
         reserved: &HashSet<BlobKey>,
     ) -> Result<Self> {
-        let at = record.outcome.commit.ok_or(StoreError::Constraint)?;
+        let at = record.outcome.commit.ok_or_else(|| broken())?;
         let mut batch = Self {
             changes,
             names: HashMap::new(),
@@ -60,32 +64,32 @@ impl Batch {
                 RowChange::Delete(key) => key.clone(),
                 RowChange::Catalog(next) => {
                     if catalog_changed || record.catalog.0.checked_add(1) != Some(next.version.0) {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     catalog_changed = true;
                     continue;
                 }
                 RowChange::Account(id, _) => {
                     if !principals.insert(*id) {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     continue;
                 }
                 RowChange::Credential(_, id, _) => {
                     if !credentials.insert(*id) {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     continue;
                 }
                 RowChange::Tenant(id, _) => {
                     if !tenants.insert(*id) {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     continue;
                 }
                 RowChange::Redact(id, seq) => {
                     if *seq >= at.seq || erased.contains(id) || !redacted.insert((*id, *seq)) {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     redaction_target(db, *id, *seq)?;
                     batch.conflicts.insert(ConflictKey::Entry(*id));
@@ -97,7 +101,7 @@ impl Batch {
                 RowChange::Erase(id) => {
                     // Erasing twice would release the source's blobs twice.
                     if !erased.insert(*id) || is_erased(db, *id)? {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     if db
                         .one(
@@ -115,11 +119,11 @@ impl Batch {
                 }
             };
             if !seen.insert(key.clone()) {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             }
             let old = current(db, &key)?;
             if key.append_only() && (old.is_some() || matches!(change, RowChange::Delete(_))) {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             }
             if let Some(version) = &old {
                 conflicts(&version.row, &mut batch.conflicts);
@@ -129,7 +133,7 @@ impl Batch {
                     batch.released.insert(name.clone(), owner);
                 }
             } else if matches!(change, RowChange::Delete(_)) {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             }
             if let RowKey::Entry(id) = key
                 && replaces_body(old.as_ref(), change)
@@ -155,7 +159,7 @@ impl Batch {
                     None => owner(db, name)?.is_some(),
                 };
                 if taken {
-                    return Err(StoreError::Constraint);
+                    return Err(broken());
                 }
                 batch.names.insert(name.clone(), Some(id));
             }
@@ -169,13 +173,13 @@ impl Batch {
                 let taken = relation_between(db, kind, *from, *to)?
                     .is_some_and(|live| !seen.contains(&RowKey::Relation(live.id)));
                 if taken || !joined.insert((kind, *from, *to)) {
-                    return Err(StoreError::Constraint);
+                    return Err(broken());
                 }
             }
             let source = match row.as_ref() {
                 Row::Entry(entry) => {
                     if entry.body.is_none() && !entry.blocks.is_empty() {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     entry.id
                 }
@@ -193,7 +197,7 @@ impl Batch {
                         .map(|(source, _)| source)
                         != Some(citation.source)
                     {
-                        return Err(StoreError::Constraint);
+                        return Err(broken());
                     }
                     // An erased source gets no new citations. Those it has still change state.
                     if current(db, &row.key())?.is_some() {
@@ -219,7 +223,7 @@ impl Batch {
                 continue;
             }
             if erased.contains(&source) || is_erased(db, source)? {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             }
         }
         Ok(batch)
@@ -300,7 +304,7 @@ impl Batch {
                     "INSERT INTO live_names (tenant_id, name, owner) VALUES (?1, ?2, ?3)",
                     &[name.as_str(), &owner],
                 )?,
-                (false, None) => return Err(StoreError::Constraint),
+                (false, None) => return Err(broken()),
             }
             self.conflicts.insert(ConflictKey::Name(name));
         }
@@ -365,11 +369,7 @@ impl Captured {
             }
             _ => true,
         };
-        if fresh {
-            Ok(())
-        } else {
-            Err(StoreError::Constraint)
-        }
+        if fresh { Ok(()) } else { Err(broken()) }
     }
 
     fn check_source(&self, db: &dyn Sql, entry: EntryId) -> Result<()> {
@@ -377,7 +377,7 @@ impl Captured {
         if known && !is_source(db, entry)? {
             Ok(())
         } else {
-            Err(StoreError::Constraint)
+            Err(broken())
         }
     }
 
@@ -388,7 +388,7 @@ impl Captured {
         if known && latest.checked_add(1) == Some(revision.number) {
             Ok(())
         } else {
-            Err(StoreError::Constraint)
+            Err(broken())
         }
     }
 
@@ -400,7 +400,7 @@ impl Captured {
         if held && representation(db, made.id)?.is_none() {
             Ok(())
         } else {
-            Err(StoreError::Constraint)
+            Err(broken())
         }
     }
 }
@@ -447,7 +447,7 @@ impl Captured {
         let complete = anchor.quote_hash.is_some() && !anchor.selectors.is_null();
         match anchor.representation {
             Some(id) if complete && self.is_made_from(db, id, place)? => Ok(()),
-            _ => Err(StoreError::Constraint),
+            _ => Err(broken()),
         }
     }
 
@@ -459,7 +459,7 @@ impl Captured {
         if later && self.is_made_from(db, key.representation, place)? {
             Ok(())
         } else {
-            Err(StoreError::Constraint)
+            Err(broken())
         }
     }
 }
@@ -600,7 +600,7 @@ fn redaction_target(db: &dyn Sql, id: EntryId, seq: Seq) -> Result<VersionedRow>
         .ok_or(StoreError::NotFound)?;
     let row: VersionedRow = decode(&payload)?;
     if row.redacted {
-        return Err(StoreError::Constraint);
+        return Err(broken());
     }
     Ok(row)
 }
@@ -620,7 +620,7 @@ fn scrub(db: &dyn Sql, mut version: VersionedRow) -> Result<()> {
             anchor.selectors = serde_json::Value::Null;
             anchor.quote_hash = None;
         }
-        _ => return Err(StoreError::Constraint),
+        _ => return Err(broken()),
     }
     version.redacted = true;
     scrub_version(db, &version)
@@ -640,10 +640,12 @@ fn erase(db: &dyn Sql, id: EntryId) -> Result<()> {
         let mut key = String::new();
         loop {
             let page = db.query(
-                "SELECT payload FROM versions
+                &format!(
+                    "SELECT payload FROM versions
                  WHERE tenant_id = ?1 AND source_id = ?2 AND category = ?3 AND payload <> ''
                  AND (seq, row_key) > (CAST(?4 AS BIGINT), ?5)
-                 ORDER BY seq, row_key LIMIT 32",
+                 ORDER BY seq, row_key LIMIT {PAGE}"
+                ),
                 &[&source, category, &seq, &key],
             )?;
             if page.is_empty() {
@@ -665,12 +667,12 @@ fn erase(db: &dyn Sql, id: EntryId) -> Result<()> {
 // The revision rows stay, so history still names what was captured. Their bytes are
 // released, and so is any text made from bytes that no other source holds.
 fn release_revisions(db: &dyn Sql, id: EntryId) -> Result<()> {
-    let end = format!("7{}~", id.0);
-    let mut key = format!("7{}", id.0);
+    let end = format!("{REVISION}{}~", id.0);
+    let mut key = format!("{REVISION}{}", id.0);
     loop {
         let page = db.query(
-            "SELECT payload FROM versions WHERE tenant_id = ?1 AND row_key > ?2 AND row_key < ?3
-             ORDER BY row_key LIMIT 32",
+            &format!("SELECT payload FROM versions WHERE tenant_id = ?1 AND row_key > ?2 AND row_key < ?3
+             ORDER BY row_key LIMIT {PAGE}"),
             &[&key, &end],
         )?;
         if page.is_empty() {
@@ -680,7 +682,7 @@ fn release_revisions(db: &dyn Sql, id: EntryId) -> Result<()> {
             let version: VersionedRow = decode(&payload)?;
             key = row_key(&version.row.key());
             let Row::Revision(revision) = version.row.as_ref() else {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             };
             update_reference(db, revision.blob, -1)?;
             if !is_held(db, &revision.blob.sha256)? {
@@ -693,12 +695,12 @@ fn release_revisions(db: &dyn Sql, id: EntryId) -> Result<()> {
 // Extracted properties repeat the source's content, so the rows go too, along with their
 // copies in the change set.
 fn delete_representations(db: &dyn Sql, input: &[u8; 32]) -> Result<()> {
-    let start = format!("8{}", hex::encode(input));
+    let start = format!("{REPRESENTATION}{}", hex::encode(input));
     let end = format!("{start}~");
     loop {
         let page = db.query(
-            "SELECT payload FROM versions WHERE tenant_id = ?1 AND row_key > ?2 AND row_key < ?3
-             ORDER BY row_key LIMIT 32",
+            &format!("SELECT payload FROM versions WHERE tenant_id = ?1 AND row_key > ?2 AND row_key < ?3
+             ORDER BY row_key LIMIT {PAGE}"),
             &[&start, &end],
         )?;
         if page.is_empty() {

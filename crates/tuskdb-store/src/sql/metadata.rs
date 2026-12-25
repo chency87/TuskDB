@@ -18,8 +18,8 @@ use crate::traits::{CatalogStore, MetadataStore, StoreError};
 use super::commit::Transaction;
 use super::statements::commit_ref;
 use super::{
-    BlobRecord, BlobState, Driver, Result, Sql, Store, access, blob, check_live, head, json, lease,
-    prior, save_blob,
+    BlobRecord, BlobState, Driver, Result, Sql, Store, access, blob, broken, check_live, head,
+    json, lease, prior, save_blob,
 };
 
 // A caller that passed the gate can have lost its tenant or its access since.
@@ -87,7 +87,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
         d: Deadline,
     ) -> Result<SessionRow> {
         if ttl.is_zero() {
-            return Err(StoreError::Constraint);
+            return Err(broken());
         }
         let id = (self.next_session)();
         let clock = self.clock.clone();
@@ -104,7 +104,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
                 )?
                 .is_some()
             {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             }
             let row = SessionRow {
                 id,
@@ -112,10 +112,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
                 principal,
                 credential,
                 base: head(db)?.map_or(Seq(0), |at| at.seq),
-                expires: clock
-                    .wall_time()
-                    .checked_add(ttl)
-                    .ok_or(StoreError::Constraint)?,
+                expires: clock.wall_time().checked_add(ttl).ok_or_else(|| broken())?,
                 closed: false,
             };
             db.execute(
@@ -210,7 +207,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
                 &[&digest],
             )?;
             let known = known.and_then(|known| known.parse().ok());
-            known.map(UploadId).ok_or(StoreError::Constraint)
+            known.map(UploadId).ok_or_else(|| broken())
         })
         .await
     }
@@ -232,7 +229,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
                     return Ok(None);
                 };
                 let mut sha256 = [0; 32];
-                hex::decode_to_slice(digest, &mut sha256).map_err(|_| StoreError::Constraint)?;
+                hex::decode_to_slice(digest, &mut sha256).map_err(|_| broken())?;
                 Ok(Some(BlobKey { tenant, sha256 }))
             };
             ids.into_iter().map(find).collect()
@@ -249,7 +246,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
             let now = clock.wall_time();
             let eligible = record.state.eligible(now);
             if eligible {
-                let until = now.checked_add(lease).ok_or(StoreError::Constraint)?;
+                let until = now.checked_add(lease).ok_or_else(|| broken())?;
                 record.state = BlobState::Deleting(until);
                 save_blob(db, key, record)?;
             }
@@ -261,7 +258,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
     async fn finish_delete(&self, key: BlobKey, d: Deadline) -> Result<()> {
         self.write_db(key.tenant, d, move |db| {
             if blob(db, key)?.is_some_and(|r| !matches!(r.state, BlobState::Deleting(_))) {
-                return Err(StoreError::Constraint);
+                return Err(broken());
             }
             let digest = hex::encode(key.sha256);
             for table in ["uploads", "blobs"] {
@@ -295,7 +292,8 @@ impl<C: Clock, G: Send + Sync + 'static, D: Driver> AccessReader for Store<C, G,
         let row = self.read_db(tenant, d, move |db| access(db, principal, Some(credential)));
         row.await.map_err(|error| match error {
             StoreError::Timeout(timeout) => AuthError::Timeout(timeout),
-            _ => AuthError::Unavailable,
+            StoreError::Unavailable => AuthError::Unavailable,
+            _ => AuthError::Broken,
         })
     }
 }

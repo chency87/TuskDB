@@ -6,8 +6,6 @@
 
 use std::collections::HashSet;
 
-use base64::Engine;
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::{Deserialize, Serialize};
 use tuskdb_common::model::{
     Caller, CommitId, CommitRef, Deadline, Seq, SessionId, Snapshot, TenantId,
@@ -18,7 +16,7 @@ use tuskdb_store::traits::Read;
 
 use crate::Metadata;
 use crate::failure::Failure;
-use crate::wire::{At, commit, invalid, selector, session};
+use crate::wire::{At, commit, invalid, seal, selector, session, unseal};
 
 /// A decoded snapshot token.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -38,8 +36,7 @@ pub struct Token {
 impl Token {
     /// Write the token as text.
     pub fn encode(&self) -> String {
-        let json = serde_json::to_vec(self).expect("a token has only plain fields");
-        URL_SAFE_NO_PAD.encode(json)
+        seal(self)
     }
 
     /// Read a token.
@@ -48,10 +45,7 @@ impl Token {
     ///
     /// Returns InvalidCursor for text that is not a token.
     pub fn decode(text: &str) -> Result<Self, ErrorKind> {
-        let json = URL_SAFE_NO_PAD
-            .decode(text)
-            .map_err(|_| ErrorKind::InvalidCursor)?;
-        let token: Self = serde_json::from_slice(&json).map_err(|_| ErrorKind::InvalidCursor)?;
+        let token: Self = unseal(text).ok_or(ErrorKind::InvalidCursor)?;
         let first = token.own.first().is_none_or(|first| *first > token.base);
         if first && token.own.is_sorted_by(|a, b| a < b) {
             Ok(token)

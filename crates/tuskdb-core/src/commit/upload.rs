@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use futures_util::{StreamExt, TryStreamExt, stream};
 use prost::Message;
 use sha2::{Digest, Sha256};
@@ -16,8 +16,8 @@ use super::request::{Content, Put, Update};
 use super::service::Service;
 use crate::Metadata;
 use crate::failure::Failure;
-use crate::wire::{address, invalid};
-use crate::work::{PARALLEL, blocking};
+use crate::wire::invalid;
+use crate::work::{PARALLEL, blocking, size, whole};
 
 /// A body in storage and the hashes of its blocks.
 #[derive(Clone, Debug, Default)]
@@ -124,8 +124,8 @@ where
         let mut sizes = Vec::with_capacity(times.len());
         for (key, times) in times {
             sizes.push(async move {
-                let size = self.size(&key, d).await?;
-                Ok::<_, Failure>(size.saturating_mul(times))
+                let bytes = size(&*self.blobs, &key, d).await?;
+                Ok::<_, Failure>(bytes.saturating_mul(times))
             });
         }
         let sizes = stream::iter(sizes).buffered(PARALLEL);
@@ -147,7 +147,7 @@ where
     ) -> Result<Stored, Failure> {
         // A body without blocks need not be text, and nothing in it is hashed.
         if let Some(key) = uploaded.filter(|_| !ranges.is_empty()) {
-            body = self.whole(&key, d).await?;
+            body = whole(&*self.blobs, &key, d).await?;
         }
         blocking(move || {
             let key = uploaded.unwrap_or_else(|| BlobKey {
@@ -173,9 +173,9 @@ where
         layout: Option<BlobKey>,
         d: Deadline,
     ) -> Result<Stored, Failure> {
-        let body = self.whole(&text, d).await?;
+        let body = whole(&*self.blobs, &text, d).await?;
         let pages = match &layout {
-            Some(layout) => Some(self.whole(layout, d).await?),
+            Some(layout) => Some(whole(&*self.blobs, layout, d).await?),
             None => None,
         };
         blocking(move || {
@@ -191,18 +191,6 @@ where
             blocks: Vec::new(),
             layout,
         })
-    }
-
-    /// Size of an uploaded blob.
-    pub(super) async fn size(&self, key: &BlobKey, d: Deadline) -> Result<u64, Failure> {
-        let size = self.blobs.head(key, d).await?;
-        size.ok_or_else(|| Failure::from(ErrorKind::BlobMissing).hint(address(&key.sha256)))
-    }
-
-    pub(super) async fn whole(&self, key: &BlobKey, d: Deadline) -> Result<Bytes, Failure> {
-        let chunks = self.blobs.get(key, None, d).await?;
-        let body: BytesMut = chunks.try_collect().await?;
-        Ok(body.freeze())
     }
 
     /// Store bodies that came with the request, each once.

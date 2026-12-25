@@ -42,6 +42,15 @@ pub fn report(driver: &str, fault: Fault, cause: &dyn std::fmt::Display) -> Stor
     }
 }
 
+/// A stored value, or a commit that a service made, breaks a rule that earlier checks keep.
+/// The caller only learns that something is wrong inside, so log where it was noticed.
+#[track_caller]
+pub fn broken() -> StoreError {
+    let at = std::panic::Location::caller();
+    tracing::error!(%at, "metadata breaks a rule");
+    StoreError::Constraint
+}
+
 /// Statements of one tenant. `?1` is the tenant ID and `?N` binds `params[N - 2]`.
 /// Every table a statement names is filtered or written with `tenant_id = ?1`, and
 /// statements use only numbered placeholders. Each result row is one text column.
@@ -194,7 +203,8 @@ pub mod sqlite {
         type Source = PathBuf;
 
         fn prepare(path: PathBuf, writer_wait: Duration) -> Result<PathBuf> {
-            let path = std::path::absolute(path).map_err(|_| StoreError::Unavailable)?;
+            let path = std::path::absolute(path)
+                .map_err(|error| report(Self::DIALECT, Fault::Other, &error))?;
             let db = Self::connect(&path, writer_wait)?;
             // WAL lets readers see the last commit while a writer holds the lock.
             db.execute_batch(&format!(

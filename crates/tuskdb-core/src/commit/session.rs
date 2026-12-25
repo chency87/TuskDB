@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{Deadline, Seq, TenantId};
+use tuskdb_common::model::{self, Deadline, Seq, TenantId};
 use tuskdb_contracts::v1::{
     CloseSessionRequest, CloseSessionResponse, CommitRef, ErrorKind, OpenSessionRequest,
     OpenSessionResponse, RefreshSessionRequest, RefreshSessionResponse,
@@ -14,7 +14,7 @@ use super::service::Service;
 use crate::Metadata;
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::wire::{invalid, session, timestamp};
+use crate::wire::{commit, invalid, session, timestamp};
 
 impl<M: Metadata, B: BlobStore, C: Clock, G> Service<M, B, C, G>
 where
@@ -95,9 +95,6 @@ where
         d: Deadline,
     ) -> Result<Option<CommitRef>, Failure> {
         let id = self.store.commit_id(tenant, seq, d).await?;
-        Ok(id.map(|id| CommitRef {
-            seq: seq.0,
-            id: id.0.to_string(),
-        }))
+        Ok(id.map(|id| commit(model::CommitRef { seq, id })))
     }
 }

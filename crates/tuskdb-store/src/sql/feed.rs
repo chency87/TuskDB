@@ -6,12 +6,13 @@ use tuskdb_common::model::{CommitId, CommitRef, Deadline, PrincipalId, Seq, Tena
 use crate::feed::{ChangeEvent, ConsumerName, CursorStore, FeedError, OutboxReader};
 use crate::traits::StoreError;
 
-use super::{Driver, Sql, Store, decode, get, head, json};
+use super::{Driver, Sql, Store, broken, decode, get, head, json};
 
 fn feed_error(error: StoreError) -> FeedError {
     match error {
         StoreError::Timeout(timeout) => FeedError::Timeout(timeout),
-        _ => FeedError::Unavailable,
+        StoreError::Unavailable => FeedError::Unavailable,
+        _ => FeedError::Broken,
     }
 }
 
@@ -34,7 +35,7 @@ fn commit_id(db: &dyn Sql, seq: Seq) -> super::Result<Option<CommitId>> {
         "SELECT commit_id FROM commits WHERE tenant_id = ?1 AND seq = CAST(?2 AS BIGINT)",
         &[&position.to_string()],
     )?
-    .map(|id| id.parse().map(CommitId).map_err(|_| StoreError::Constraint))
+    .map(|id| id.parse().map(CommitId).map_err(|_| broken()))
     .transpose()
 }
 

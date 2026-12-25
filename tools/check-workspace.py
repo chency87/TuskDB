@@ -10,7 +10,7 @@ ALLOWED = {
     "tuskdb-security": {"tuskdb-common"},
     "tuskdb-store": {"tuskdb-common", "tuskdb-security"},
     "tuskdb-blob": {"tuskdb-common", "tuskdb-security"},
-    "tuskdb-files": {"tuskdb-contracts"},
+    "tuskdb-files": {"tuskdb-contracts", "tuskdb-common"},
     "tuskdb-core": {
         "tuskdb-common", "tuskdb-security", "tuskdb-store", "tuskdb-blob",
         "tuskdb-contracts",

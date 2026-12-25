@@ -7,9 +7,10 @@
 
 use tuskdb_common::anchoring::MATCHER;
 use tuskdb_common::model::{Name, RelationType};
-use tuskdb_common::query::Field;
+use tuskdb_common::query::{Field, System};
 
 use crate::model::Catalog;
+use crate::sql::versions::{ANCHOR, COMPARISON, ENTRY};
 use crate::traits::StoreError;
 
 use super::{Query, Result, View};
@@ -86,7 +87,7 @@ impl Hop {
         let latest = view.version(query, "g.row_key");
         let sides = self.sides(catalog).into_iter().map(|(from, to)| {
             format!(
-                "SELECT '0' || g.{to} AS row_key FROM {stage} near CROSS JOIN versions g
+                "SELECT '{ENTRY}' || g.{to} AS row_key FROM {stage} near CROSS JOIN versions g
                  WHERE g.tenant_id = ?1 AND g.{from} = near.id AND g.category = 'relation'
                  AND g.kind = {kind} AND g.seq = {latest}"
             )
@@ -108,7 +109,7 @@ impl Cites {
     /// Predicate that version `c` is a visible citation by `id` that meets the conditions.
     pub(super) fn matches(&self, view: &View<'_>, query: &mut Query, c: &str, id: &str) -> String {
         let latest = view.version(query, &format!("{c}.row_key"));
-        let cited = view.readable(query, &format!("'0' || {c}.target_id"), false);
+        let cited = view.readable(query, &format!("'{ENTRY}' || {c}.target_id"), false);
         let mut terms = vec![format!(
             "{c}.tenant_id = ?1 AND {c}.source_id = {id} AND {c}.category = 'citation'"
         )];
@@ -147,7 +148,7 @@ fn unrevised(view: &View<'_>, query: &mut Query, c: &str) -> String {
     let newest = newest(view, query, &format!("{c}.target_id"), "revision");
     format!(
         "(SELECT a.revision FROM versions a WHERE a.tenant_id = ?1
-          AND a.row_key = '9' || {c}.anchor_id ORDER BY a.seq DESC LIMIT 1) = {newest}"
+          AND a.row_key = '{ANCHOR}' || {c}.anchor_id ORDER BY a.seq DESC LIMIT 1) = {newest}"
     )
 }
 
@@ -155,7 +156,7 @@ fn unrevised(view: &View<'_>, query: &mut Query, c: &str) -> String {
 /// An older revision never stands in for it.
 fn compared(view: &View<'_>, query: &mut Query, c: &str) -> String {
     let newest = newest(view, query, &format!("{c}.target_id"), "revision");
-    let prefix = format!("'5' || {c}.target_id || {c}.anchor_id || {newest}");
+    let prefix = format!("'{COMPARISON}' || {c}.target_id || {c}.anchor_id || {newest}");
     let matcher = query.bind(MATCHER);
     let sees = view.sees(query, "k");
     format!(
@@ -273,10 +274,10 @@ impl Valued {
             Field::Property(name) => Self::Property(name.to_owned()),
             Field::Extracted(name) => Self::Extracted(name.to_owned()),
             Field::Outgoing(_) | Field::Incoming(_) => Self::Relation(Hop::new(field)?),
-            Field::System("access_label") => Self::Label,
-            Field::System("cited_source_id") => Self::CitedSource,
-            Field::System("citation_state") => Self::CitationState,
-            Field::System("anchor_status") => Self::AnchorStatus,
+            Field::System(System::AccessLabel) => Self::Label,
+            Field::System(System::CitedSourceId) => Self::CitedSource,
+            Field::System(System::CitationState) => Self::CitationState,
+            Field::System(System::AnchorStatus) => Self::AnchorStatus,
             Field::System(_) => return Err(StoreError::UnsupportedQuery),
         })
     }
@@ -316,7 +317,7 @@ impl Valued {
                 let kind = query.bind(hop.kind.as_str());
                 let latest = view.version(query, "g.row_key");
                 let sides = hop.sides(catalog).into_iter().map(|(from, to)| {
-                    let key = format!("'0' || g.{to}");
+                    let key = format!("'{ENTRY}' || g.{to}");
                     let condition = format!(
                         "g.tenant_id = ?1 AND g.{from} = {ID} AND g.category = 'relation'
                          AND g.kind = {kind} AND g.seq = {latest} AND {}",

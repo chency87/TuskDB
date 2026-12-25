@@ -7,15 +7,15 @@ use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::anchoring::MATCHER;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    AnchorId, Caller, CommitId, CommitRef, ConflictKey, Deadline, EntryId, Name, Permission,
-    RelationId, RepresentationId, Seq, SessionId,
+    AnchorId, Caller, CommitRef, ConflictKey, Deadline, EntryId, Name, Permission, RelationId,
+    RepresentationId, Seq, SessionId,
 };
-use tuskdb_contracts::v1::{self, CommitRequest, CommitResponse, ErrorKind};
+use tuskdb_contracts::v1::{CommitRequest, CommitResponse, ErrorKind};
 use tuskdb_security::auth::AccessReader;
 use tuskdb_security::policy::{Access, allowed};
 use tuskdb_store::model::{
-    Anchor, Catalog, Citation, CommitRecord, EntryRef, Relation, Representation, RepresentationKey,
-    ResultId, Row, RowKey, StoredOutcome,
+    Anchor, Catalog, CommitRecord, EntryRef, Relation, Representation, RepresentationKey, ResultId,
+    Row, RowKey, StoredOutcome,
 };
 use tuskdb_store::traits::CommitTx;
 use uuid::Uuid;
@@ -27,9 +27,10 @@ use super::upload::Stored;
 use crate::Metadata;
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::history::{ATTEMPTS, stage};
+use crate::history::{ATTEMPTS, Entered, enter, next, same, stage};
 use crate::quotes::{Passage, SourceRevision};
 use crate::snapshot::{Token, position};
+use crate::wire::commit;
 use crate::work::blocking;
 
 /// Orders the metadata store and the blob store. It keeps no state between calls.
@@ -150,8 +151,9 @@ where
         let plan = blocking(move || Plan::decode(&requester, request)).await?;
         let access = self.access(&caller, d).await?;
         authorize(&caller, access.as_ref(), &plan.needs)?;
-        if let Some(outcome) = self.store.prior_outcome(tenant, &plan.key, d).await? {
-            return replay(&plan, &outcome);
+        let prior = self.store.prior_outcome(tenant, &plan.key, d).await?;
+        if let Some(outcome) = same(prior, &plan.hash)? {
+            return Ok(replay(&plan, &outcome));
         }
         let prepared = self.prepare(&caller, plan, d).await?;
         for _ in 0..ATTEMPTS {
@@ -231,13 +233,16 @@ where
         d: Deadline,
     ) -> Result<Option<CommitResponse>, Failure> {
         let plan = &prepared.plan;
-        let mut tx = self.store.begin(caller.tenant, d).await?;
-        let head = tx.lock_head().await?;
-        let access = tx.access(caller.principal.id, Some(caller.credential));
-        let access = access.await?;
-        authorize(caller, access.as_ref(), &plan.needs)?;
-        if let Some(outcome) = tx.prior_outcome(&plan.key).await? {
-            return replay(plan, &outcome).map(Some);
+        let request = (&plan.key, &plan.hash);
+        let may = |caller: &Caller, access: Option<&Access>| authorize(caller, access, &plan.needs);
+        let Entered {
+            mut tx,
+            head,
+            access,
+            prior,
+        } = enter(&*self.store, caller, request, may, d).await?;
+        if let Some(outcome) = prior {
+            return Ok(Some(replay(plan, &outcome)));
         }
         if let Some(id) = prepared.session
             && tx.lock_session(caller, id).await?.base != prepared.base
@@ -271,10 +276,7 @@ where
             citations.extend(tx.citations(entry).await?);
         }
         let written = draft.finish(citations)?;
-        let at = CommitRef {
-            seq: Seq(head.0.checked_add(1).ok_or(ErrorKind::Internal)?),
-            id: CommitId((self.ids)()),
-        };
+        let at = next(head, (self.ids)())?;
         let record = self.record(caller, prepared, catalog, results(plan, &targets), at);
         tx.reserve_blobs(&written.blobs).await?;
         stage(
@@ -557,16 +559,16 @@ impl<'a> Scope<'a> {
     /// Read every existing entry the commit names. One that is missing looks like one
     /// that is hidden.
     async fn load(&mut self, tx: &mut impl CommitTx, draft: &mut Draft<'_>) -> Result<(), Failure> {
-        let confirmed = load_edges(tx, self.confirmed.iter().cloned(), as_citation).await?;
+        let confirmed = load_edges(tx, self.confirmed.iter().cloned(), Row::as_citation).await?;
         for citation in &confirmed {
             self.link(citation.source, false);
         }
-        let uncited = load_edges(tx, self.uncited.iter().cloned(), as_citation).await?;
+        let uncited = load_edges(tx, self.uncited.iter().cloned(), Row::as_citation).await?;
         for citation in &uncited {
             self.name(citation.source, false);
         }
         let removed = self.removed.keys().copied().map(RowKey::Relation);
-        for relation in load_edges(tx, removed, as_relation).await? {
+        for relation in load_edges(tx, removed, Row::as_relation).await? {
             self.name(relation.from, false);
             self.name(relation.to, false);
             self.removed.insert(relation.id, Some(relation));
@@ -580,9 +582,7 @@ impl<'a> Scope<'a> {
         }
         let mut entries = Vec::with_capacity(rows.len());
         for version in &rows {
-            let Row::Entry(entry) = &*version.row else {
-                return Err(ErrorKind::Internal.into());
-            };
+            let entry = version.row.as_entry().ok_or(ErrorKind::Internal)?;
             draft.visible(entry)?;
             entries.push(entry);
         }
@@ -648,20 +648,6 @@ pub(super) fn authorize(
     Ok(())
 }
 
-fn as_relation(row: &Row) -> Option<&Relation> {
-    match row {
-        Row::Relation(relation) => Some(relation),
-        _ => None,
-    }
-}
-
-fn as_citation(row: &Row) -> Option<&Citation> {
-    match row {
-        Row::Citation(citation) => Some(citation),
-        _ => None,
-    }
-}
-
 /// Read relations or citations that the request names. One that is missing looks like one that
 /// is hidden.
 async fn load_edges<T: Clone>(
@@ -690,9 +676,7 @@ async fn insert_text(
     let SourceRevision { source, number } = made.revision;
     let revision = tx.current(&[RowKey::Revision(source, number)]).await?.pop();
     let revision = revision.ok_or(ErrorKind::NotFound)?;
-    let Row::Revision(revision) = &*revision.row else {
-        return Err(ErrorKind::Internal.into());
-    };
+    let revision = revision.row.as_revision().ok_or(ErrorKind::Internal)?;
     let key = RepresentationKey {
         input: revision.blob.sha256,
         producer: made.producer.clone(),
@@ -700,10 +684,11 @@ async fn insert_text(
         config: made.config.clone(),
     };
     let stored = tx.current(&[RowKey::Representation(key.clone())]).await?;
-    let stored = stored.first().and_then(|stored| match &*stored.row {
-        Row::Representation(stored) => Some(stored.clone()),
-        _ => None,
+    let stored = stored.first().map(|stored| {
+        let stored = stored.row.as_representation();
+        stored.cloned().ok_or(ErrorKind::Internal)
     });
+    let stored = stored.transpose()?;
     let text = Representation {
         id,
         key,
@@ -735,9 +720,7 @@ async fn check(
             let id = find(tx, entry).await?;
             let row = tx.current(&[RowKey::Entry(id)]).await?.pop();
             let row = row.ok_or(ErrorKind::NotFound)?;
-            if let Row::Entry(entry) = &*row.row {
-                draft.visible(entry)?;
-            }
+            draft.visible(row.row.as_entry().ok_or(ErrorKind::Internal)?)?;
             row.at.seq <= *at
         }
     };
@@ -827,13 +810,9 @@ fn results(plan: &Plan, targets: &[Resolved]) -> Vec<ResultId> {
     results.collect()
 }
 
-fn replay(plan: &Plan, outcome: &StoredOutcome) -> Result<CommitResponse, Failure> {
-    if outcome.request_hash == plan.hash {
-        // Warnings are advice about the first attempt and are not kept.
-        Ok(respond(plan, outcome, Vec::new()))
-    } else {
-        Err(ErrorKind::IdempotencyMismatch.into())
-    }
+/// Answer a retry. Warnings are advice about the first attempt and are not kept.
+fn replay(plan: &Plan, outcome: &StoredOutcome) -> CommitResponse {
+    respond(plan, outcome, Vec::new())
 }
 
 /// Describe a stored outcome. The first answer and a retry's answer are built alike.
@@ -864,10 +843,7 @@ fn respond(plan: &Plan, outcome: &StoredOutcome, warnings: Vec<String>) -> Commi
     }
     let assigned = outcome.results.iter().filter(|result| !result.reused);
     CommitResponse {
-        commit: outcome.commit.map(|at| v1::CommitRef {
-            seq: at.seq.0,
-            id: at.id.0.to_string(),
-        }),
+        commit: outcome.commit.map(commit),
         assigned_ids: assigned.map(|result| result.id.to_string()).collect(),
         entries,
         anchors,

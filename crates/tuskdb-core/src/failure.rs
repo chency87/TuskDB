@@ -98,7 +98,13 @@ impl fmt::Display for Failure {
 impl std::error::Error for Failure {}
 
 impl From<ErrorKind> for Failure {
+    #[track_caller]
     fn from(kind: ErrorKind) -> Self {
+        // The caller learns only that something is wrong inside, so log where it was noticed.
+        if kind == ErrorKind::Internal {
+            let at = std::panic::Location::caller();
+            tracing::error!(%at, "internal error");
+        }
         let retry = matches!(kind, ErrorKind::Overloaded | ErrorKind::NotYetApplied);
         Self(Box::new(ErrorDetail {
             error: kind.into(),
@@ -109,6 +115,7 @@ impl From<ErrorKind> for Failure {
 }
 
 impl From<StoreError> for Failure {
+    #[track_caller]
     fn from(error: StoreError) -> Self {
         match error {
             StoreError::Unavailable => ErrorKind::Overloaded,
@@ -126,6 +133,7 @@ impl From<StoreError> for Failure {
 }
 
 impl From<BlobError> for Failure {
+    #[track_caller]
     fn from(error: BlobError) -> Self {
         match error {
             BlobError::Missing => ErrorKind::BlobMissing,
@@ -151,6 +159,7 @@ impl From<QueryError> for Failure {
 }
 
 impl From<FeedError> for Failure {
+    #[track_caller]
     fn from(error: FeedError) -> Self {
         match error {
             FeedError::Truncated { oldest } => {
@@ -160,11 +169,13 @@ impl From<FeedError> for Failure {
             }
             FeedError::Timeout(_) => ErrorKind::DeadlineExceeded.into(),
             FeedError::Unavailable => ErrorKind::Overloaded.into(),
+            FeedError::Broken => ErrorKind::Internal.into(),
         }
     }
 }
 
 impl From<Refusal> for Failure {
+    #[track_caller]
     fn from(refusal: Refusal) -> Self {
         let mut failure = Self::from(refusal.kind);
         // Rounded up, so that waiting as long as stated is enough.
@@ -178,6 +189,7 @@ impl From<Refusal> for Failure {
 }
 
 impl From<AuthError> for Failure {
+    #[track_caller]
     fn from(error: AuthError) -> Self {
         Refusal::from(error).into()
     }
@@ -192,5 +204,69 @@ impl From<Timeout> for Failure {
 impl From<Denied> for Failure {
     fn from(_: Denied) -> Self {
         ErrorKind::PermissionDenied.into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use tracing::field::{Field, Visit};
+    use tracing::{Event, Metadata, Subscriber, span};
+
+    use super::*;
+
+    /// Keeps the fields of every event.
+    struct Log(Arc<Mutex<String>>);
+
+    impl Visit for Log {
+        fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+            let mut log = self.0.lock().expect("log");
+            log.push_str(&format!("{field}={value:?} "));
+        }
+    }
+
+    impl Subscriber for Log {
+        fn enabled(&self, _: &Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &span::Attributes<'_>) -> span::Id {
+            span::Id::from_u64(1)
+        }
+        fn record(&self, _: &span::Id, _: &span::Record<'_>) {}
+        fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+        fn event(&self, event: &Event<'_>) {
+            event.record(&mut Log(self.0.clone()));
+        }
+        fn enter(&self, _: &span::Id) {}
+        fn exit(&self, _: &span::Id) {}
+    }
+
+    #[test]
+    fn an_internal_error_is_logged_where_it_was_noticed() {
+        fn direct() -> Result<(), Failure> {
+            Err(ErrorKind::Internal)?
+        }
+        fn stored() -> Result<(), Failure> {
+            Err(StoreError::Constraint)?
+        }
+        fn expected() -> Result<(), Failure> {
+            Err(StoreError::NotFound)?
+        }
+        for (fails, places) in [(direct as fn() -> _, 1), (stored, 1), (expected, 0)] {
+            let log = Arc::new(Mutex::new(String::new()));
+            let failed = tracing::subscriber::with_default(Log(log.clone()), fails);
+            assert!(failed.is_err());
+            let log = log.lock().expect("log");
+            // This test, not the conversion that every error passes through.
+            let line = |text: &str| text.starts_with(concat!("at=", file!(), ":"));
+            let lines = log.split(' ').filter(|text| line(text));
+            let lines: Vec<_> = lines.collect();
+            assert_eq!(lines.len(), places, "{log}");
+            let noticed = lines
+                .iter()
+                .filter_map(|text| text.split(':').nth(1)?.parse::<u32>().ok());
+            assert!(noticed.into_iter().all(|at| at > line!() - 50), "{log}");
+        }
     }
 }

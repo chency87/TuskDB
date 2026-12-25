@@ -169,7 +169,7 @@ then fails with `Unavailable`:
   lock instead and serializes like SQLite. Only one process can open the file.
 - PostgreSQL takes a transaction-level advisory lock on the tenant, so writers of
   different tenants proceed in parallel. Several processes may share the database.
-  The database must use the `C` collation and UTF-8, for example
+  The database must use the `C` collation, without an ICU locale, and UTF-8, for example
   `CREATE DATABASE tuskdb TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`.
   Right after a large first import, grouped listings can be slow until PostgreSQL has
   collected statistics, which autovacuum does within about a minute.

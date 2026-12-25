@@ -4,24 +4,15 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use pbjson_types::Value;
-use thiserror::Error;
+use tuskdb_common::query::{
+    self, MAX_FILTERS, MAX_HOPS, MAX_LAYOUT, MAX_NUMBER, QueryError, is_slug,
+};
 use tuskdb_contracts::v1::{
     CommitSelector, EntryQuery, Field, FileOptions, Filter, Follow, QueryStep, commit_selector::At,
     query_step::Step,
 };
 
-/// A malformed logical path or client configuration.
-#[derive(Clone, Copy, Debug, Error, PartialEq, Eq)]
-pub enum PathError {
-    /// The component has no unambiguous canonical interpretation.
-    #[error("invalid entry path or file options")]
-    InvalidQuery,
-    /// The path or layout exceeds the v1 request budget.
-    #[error("entry path exceeds a query limit")]
-    TooLarge,
-}
-
-use PathError::{InvalidQuery, TooLarge};
+use QueryError::{InvalidQuery, TooLarge};
 
 /// A path translator borrowing the options pinned for a file or directory handle.
 #[derive(Debug)]
@@ -32,8 +23,8 @@ pub struct Codec<'a> {
 impl<'a> Codec<'a> {
     /// Check short-name syntax, uniqueness and layout shape before handling paths.
     /// Invalid mappings fail even if no visible entry uses them.
-    pub fn new(options: &'a FileOptions) -> Result<Self, PathError> {
-        if options.layout.len() > 8 {
+    pub fn new(options: &'a FileOptions) -> Result<Self, QueryError> {
+        if options.layout.len() > MAX_LAYOUT {
             return Err(TooLarge);
         }
         let mut seen = BTreeSet::new();
@@ -67,7 +58,7 @@ impl<'a> Codec<'a> {
     /// Expand an absolute live or historical entry path to an unbound wire query.
     /// Reject malformed syntax and positional values outside the configured layout.
     /// The service still checks the complete query and authorizes every step.
-    pub fn entry_query(&self, path: &str) -> Result<EntryQuery, PathError> {
+    pub fn entry_query(&self, path: &str) -> Result<EntryQuery, QueryError> {
         let relative = path.strip_prefix('/').ok_or(InvalidQuery)?;
         let mut parts = relative
             .strip_suffix('/')
@@ -112,13 +103,7 @@ impl<'a> Codec<'a> {
             let step = if let Some(action) = self.action(raw)? {
                 action
             } else if let Some(slug) = raw.strip_suffix(".md") {
-                if parts.peek().is_some()
-                    || path.ends_with('/')
-                    || slug.is_empty()
-                    || !slug
-                        .bytes()
-                        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
-                {
+                if parts.peek().is_some() || path.ends_with('/') || !is_slug(slug) {
                     return Err(InvalidQuery);
                 }
                 query.member_slug = Some(slug.to_owned());
@@ -148,7 +133,7 @@ impl<'a> Codec<'a> {
                     });
                 }
             }
-            if filters > 8 || hops > 4 {
+            if filters > MAX_FILTERS || hops > MAX_HOPS {
                 return Err(TooLarge);
             }
             query.steps.push(QueryStep { step: Some(step) });
@@ -161,7 +146,7 @@ impl<'a> Codec<'a> {
     /// Resolve a descriptor file to its field listing and the requested action.
     /// Reject a mismatched action or malformed path. The adapter must check that
     /// the authorized listing actually offers the action before rendering it.
-    pub fn descriptor(&self, path: &str) -> Result<(EntryQuery, QueryStep), PathError> {
+    pub fn descriptor(&self, path: &str) -> Result<(EntryQuery, QueryStep), QueryError> {
         let (directory, name) = path.rsplit_once('/').ok_or(InvalidQuery)?;
         let (parent, field) = directory.rsplit_once('/').ok_or(InvalidQuery)?;
         if !parent.ends_with("/.fields") || name.split('=').next() != Some(field) {
@@ -172,7 +157,7 @@ impl<'a> Codec<'a> {
         Ok((listing, QueryStep { step: Some(step) }))
     }
 
-    fn action(&self, raw: &str) -> Result<Option<Step>, PathError> {
+    fn action(&self, raw: &str) -> Result<Option<Step>, QueryError> {
         if let Some((key, value)) = raw.split_once('=') {
             let field = self.field(key)?.ok_or(InvalidQuery)?;
             return self.filter(field, value, false).map(Some);
@@ -189,7 +174,7 @@ impl<'a> Codec<'a> {
         })))
     }
 
-    fn field(&self, raw: &str) -> Result<Option<Field>, PathError> {
+    fn field(&self, raw: &str) -> Result<Option<Field>, QueryError> {
         if raw == "kind" {
             return Ok(Some(Field {
                 namespace: "kind".into(),
@@ -209,7 +194,7 @@ impl<'a> Codec<'a> {
         Ok(self.options.short_names.get(raw).cloned())
     }
 
-    fn filter(&self, field: Field, raw: &str, positional: bool) -> Result<Step, PathError> {
+    fn filter(&self, field: Field, raw: &str, positional: bool) -> Result<Step, QueryError> {
         let property = matches!(field.namespace.as_str(), "property" | "extracted");
         let value: Value = match raw.strip_prefix('~') {
             None => self.decode(raw, positional)?.into(),
@@ -219,7 +204,7 @@ impl<'a> Codec<'a> {
             Some(token) if property => {
                 let n = token.parse::<f64>().map_err(|_| InvalidQuery)?;
                 if !n.is_finite()
-                    || n.abs() >= 9_007_199_254_740_992.0
+                    || n.abs() >= MAX_NUMBER
                     || token == "-0"
                     || n.to_string() != token
                 {
@@ -238,7 +223,7 @@ impl<'a> Codec<'a> {
 
     /// Encode one string value for a layout directory or the right side of an equality.
     /// A NUL has no legal spelling. An empty string uses the reserved tilde token.
-    pub fn encode(&self, value: &str, positional: bool) -> Result<String, PathError> {
+    pub fn encode(&self, value: &str, positional: bool) -> Result<String, QueryError> {
         if value.contains('\0') {
             return Err(InvalidQuery);
         }
@@ -264,7 +249,7 @@ impl<'a> Codec<'a> {
         Ok(encoded)
     }
 
-    fn decode(&self, raw: &str, positional: bool) -> Result<String, PathError> {
+    fn decode(&self, raw: &str, positional: bool) -> Result<String, QueryError> {
         if raw.is_empty() {
             return Err(InvalidQuery);
         }
@@ -288,19 +273,5 @@ impl<'a> Codec<'a> {
 }
 
 fn valid_field(field: &Field) -> bool {
-    match (field.namespace.as_str(), field.name.as_deref()) {
-        ("kind", None) => true,
-        ("property" | "extracted" | "outgoing" | "incoming", Some(name)) => {
-            !name.is_empty() && !name.contains('\0')
-        }
-        ("system", Some(name)) => matches!(
-            name,
-            "access_label"
-                | "cited_source_id"
-                | "citation_state"
-                | "anchor_status"
-                | "missing_embedding"
-        ),
-        _ => false,
-    }
+    query::Field::parse(&field.namespace, field.name.as_deref()).is_ok()
 }

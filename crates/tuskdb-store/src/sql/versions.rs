@@ -4,38 +4,53 @@
 use crate::model::{Row, RowChange, RowKey, VersionedRow};
 use serde_json::Value;
 use tuskdb_common::model::Seq;
+use tuskdb_common::query::Scalar;
 
-use super::{Result, Sql, StoreError, json};
+use super::{Result, Sql, broken, json};
+
+// The first character of a row key is its type. Statements that build or range over keys use
+// these too.
+pub(super) const ENTRY: char = '0';
+pub(super) const CITATION: char = '4';
+pub(super) const COMPARISON: char = '5';
+pub(super) const REVISION: char = '7';
+pub(super) const REPRESENTATION: char = '8';
+pub(super) const ANCHOR: char = '9';
 
 // Keep this byte order identical to the derived Ord on RowKey. UUIDs are fixed
 // width. A delimiter below every hex digit terminates a variable-length block.
 pub(super) fn row_key(key: &RowKey) -> String {
     match key {
-        RowKey::Entry(id) => format!("0{}", id.0),
+        RowKey::Entry(id) => format!("{ENTRY}{}", id.0),
         RowKey::Alias(name) => format!("1{}", name.as_str()),
         RowKey::Redirect(id) => format!("2{}", id.0),
         RowKey::Relation(id) => format!("3{}", id.0),
         RowKey::Citation(id, block, anchor) => {
-            format!("4{}!{}!{}", id.0, hex::encode(block.0.as_str()), anchor.0)
+            format!(
+                "{CITATION}{}!{}!{}",
+                id.0,
+                hex::encode(block.0.as_str()),
+                anchor.0
+            )
         }
         RowKey::Comparison(key) => format!(
-            "5{}{}{:020}{}{}",
+            "{COMPARISON}{}{}{}{}{}",
             key.source.0,
             key.anchor.0,
-            key.revision,
+            padded(key.revision),
             key.representation.0,
             key.matcher.as_str()
         ),
         RowKey::Source(origin) => format!("6{}", origin.as_str()),
-        RowKey::Revision(source, number) => format!("7{}{number:020}", source.0),
+        RowKey::Revision(source, number) => format!("{REVISION}{}{}", source.0, padded(*number)),
         RowKey::Representation(key) => format!(
-            "8{}{}!{}!{}",
+            "{REPRESENTATION}{}{}!{}!{}",
             hex::encode(key.input),
             hex::encode(key.producer.as_str()),
             hex::encode(key.version.as_str()),
             key.config.as_str()
         ),
-        RowKey::Anchor(id) => format!("9{}", id.0),
+        RowKey::Anchor(id) => format!("{ANCHOR}{}", id.0),
     }
 }
 
@@ -137,19 +152,25 @@ impl<'a> Columns<'a> {
     }
 }
 
-/// Type and text of a value that filters can match. Equal numbers have equal texts.
+/// Type and text of a value, as stored and as searched for. Equal numbers have equal texts.
+pub(super) fn text(value: Scalar<'_>) -> (&'static str, String) {
+    match value {
+        Scalar::String(text) => ("string", text.to_owned()),
+        Scalar::Boolean(value) => ("boolean", value.to_string()),
+        // Negative zero is zero.
+        Scalar::Number(0.0) => ("number", "0".to_owned()),
+        Scalar::Number(number) => ("number", number.to_string()),
+    }
+}
+
+/// Type and text of a property, if filters can match its value.
 pub(super) fn scalar(value: &Value) -> Result<Option<(&'static str, String)>> {
-    Ok(Some(match value {
-        Value::String(text) => ("string", text.clone()),
-        Value::Bool(value) => ("boolean", value.to_string()),
-        Value::Number(number) => {
-            let number = number.as_f64().ok_or(StoreError::Constraint)?;
-            // Negative zero is stored as zero.
-            let number = if number == 0.0 { 0.0 } else { number };
-            ("number", number.to_string())
-        }
+    Ok(Some(text(match value {
+        Value::String(text) => Scalar::String(text),
+        Value::Bool(value) => Scalar::Boolean(*value),
+        Value::Number(number) => Scalar::Number(number.as_f64().ok_or_else(|| broken())?),
         Value::Null | Value::Array(_) | Value::Object(_) => return Ok(None),
-    }))
+    })))
 }
 
 pub(super) fn save_version(

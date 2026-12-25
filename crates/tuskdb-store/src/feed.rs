@@ -39,6 +39,9 @@ pub enum FeedError {
     /// Temporary storage or transport failure.
     #[error("feed unavailable")]
     Unavailable,
+    /// A stored event or cursor cannot be read. Trying again does not help.
+    #[error("stored feed is broken")]
+    Broken,
 }
 
 /// Source of truth for subscribe.

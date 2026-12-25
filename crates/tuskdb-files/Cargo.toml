@@ -10,8 +10,8 @@ workspace = true
 
 [dependencies]
 tuskdb-contracts.workspace = true
+tuskdb-common.workspace = true # The rules of an entry query.
 pbjson-types.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

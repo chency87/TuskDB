@@ -9,7 +9,7 @@ use tuskdb_contracts::v1::{
     self, ErrorKind, LookupQuoteRequest, LookupQuoteResponse, ProvenanceRequest,
     ProvenanceResponse, provenance_request::Subject,
 };
-use tuskdb_store::model::{Anchor, Citation, Listing, PageRequest, Row, RowKey, VersionedRow};
+use tuskdb_store::model::{Anchor, Citation, Listing, PageRequest, RowKey, VersionedRow};
 use tuskdb_store::traits::Read;
 
 use super::paging::Paging;
@@ -85,24 +85,22 @@ impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
         rows: &[VersionedRow],
         d: Deadline,
     ) -> Result<Vec<v1::Citation>, Failure> {
-        let citations = rows.iter().filter_map(|row| match &*row.row {
-            Row::Citation(citation) => Some((row, citation)),
-            _ => None,
+        let citations = rows.iter().map(|row| {
+            let citation = row.row.as_citation().ok_or(ErrorKind::Internal)?;
+            Ok((row, citation))
         });
-        let citations: Vec<_> = citations.collect();
+        let citations: Vec<_> = citations.collect::<Result<_, Failure>>()?;
         if citations.is_empty() {
             return Ok(Vec::new());
         }
         let anchors: BTreeSet<_> = citations.iter().map(|(_, c)| c.anchor).collect();
         let anchors = anchors.into_iter().map(RowKey::Anchor).collect();
         let anchors = self.rows(read, anchors, d).await?;
-        let anchors: HashMap<_, _> = anchors
-            .iter()
-            .filter_map(|row| match &*row.row {
-                Row::Anchor(anchor) => Some((anchor.id, anchor)),
-                _ => None,
-            })
-            .collect();
+        let anchors = anchors.iter().map(|row| {
+            let anchor = row.row.as_anchor().ok_or(ErrorKind::Internal)?;
+            Ok((anchor.id, anchor))
+        });
+        let anchors: HashMap<_, _> = anchors.collect::<Result<_, Failure>>()?;
         let sources: BTreeSet<_> = citations.iter().map(|(_, c)| c.source).collect();
         let page = PageRequest {
             after: None,
@@ -110,13 +108,11 @@ impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
         };
         let sources = Listing::Sources(sources.into_iter().collect());
         let sources = self.store.list(read, &sources, page, d).await?.items;
-        let origins: HashMap<_, _> = sources
-            .iter()
-            .filter_map(|row| match &*row.row {
-                Row::Source(source) => Some((source.entry, source.origin.as_str())),
-                _ => None,
-            })
-            .collect();
+        let origins = sources.iter().map(|row| {
+            let source = row.row.as_source().ok_or(ErrorKind::Internal)?;
+            Ok((source.entry, source.origin.as_str()))
+        });
+        let origins: HashMap<_, _> = origins.collect::<Result<_, Failure>>()?;
         let known = citations.into_iter().filter_map(|(row, citation)| {
             let anchor = anchors.get(&citation.anchor)?;
             let origin = origins.get(&citation.source)?;

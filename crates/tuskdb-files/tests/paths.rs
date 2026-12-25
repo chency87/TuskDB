@@ -1,6 +1,7 @@
 use serde_json::{Value, json};
+use tuskdb_common::query::QueryError;
 use tuskdb_contracts::v1::{EntryQuery, FileOptions};
-use tuskdb_files::path::{Codec, PathError};
+use tuskdb_files::path::Codec;
 
 fn options() -> FileOptions {
     let spec = include_str!("../../../designs/05 TuskDB interface specification.md");
@@ -143,20 +144,20 @@ fn malformed_syntax_never_falls_back_to_data() {
     ] {
         assert_eq!(
             codec.entry_query(&format!("/entries/{part}")),
-            Err(PathError::InvalidQuery),
+            Err(QueryError::InvalidQuery),
             "{part}"
         );
     }
     for part in ["develops/".repeat(5), "domain=x/".repeat(9)] {
         assert_eq!(
             codec.entry_query(&format!("/entries/{part}")),
-            Err(PathError::TooLarge)
+            Err(QueryError::TooLarge)
         );
     }
     for short in ["kind", "1domain", "bad.name", "duplicate"] {
         let mut bad = options();
         bad.short_names.insert(short.into(), bad.layout[0].clone());
-        assert_eq!(Codec::new(&bad).unwrap_err(), PathError::InvalidQuery);
+        assert_eq!(Codec::new(&bad).unwrap_err(), QueryError::InvalidQuery);
     }
 }
 
@@ -189,6 +190,6 @@ fn descriptor_lookup_preserves_the_original_selection() {
         "/entries/.fields/develops/develops/",
         "/entries/develops/develops",
     ] {
-        assert_eq!(codec.descriptor(path), Err(PathError::InvalidQuery));
+        assert_eq!(codec.descriptor(path), Err(QueryError::InvalidQuery));
     }
 }

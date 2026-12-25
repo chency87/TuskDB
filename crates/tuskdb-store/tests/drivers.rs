@@ -10,7 +10,10 @@ use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::join_all;
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{BlobKey, Deadline, EntryId, Seq, SessionId, TenantId};
+use tuskdb_common::model::{
+    BlobKey, CredentialId, Deadline, EntryId, PrincipalId, Seq, SessionId, TenantId,
+};
+use tuskdb_security::auth::{AccessReader, AuthError};
 use tuskdb_store::conformance::metadata;
 use tuskdb_store::feed::{FeedError, OutboxReader};
 use tuskdb_store::model::{Catalog, RowKey};
@@ -98,7 +101,7 @@ async fn verify_selective_reads(store: &impl metadata::Provider, tenant: TenantI
     assert_eq!(events[0].at.seq, Seq(3));
     assert_eq!(
         store.read(tenant, Seq(4), 1, d).await,
-        Err(FeedError::Unavailable)
+        Err(FeedError::Broken)
     );
 
     let mut tx = store.begin(tenant, d).await.expect("begin");
@@ -224,6 +227,27 @@ macro_rules! database_tests {
 
                 let reopened = open(&fixture, POOL).await;
                 verify_selective_reads(&reopened, TenantId(Uuid::from_u128(1))).await;
+            }
+
+            #[tokio::test]
+            async fn stored_rows_that_cannot_be_read_are_not_a_busy_database() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                metadata::seed(&store, &TestClock).await;
+                drop(store);
+                fixture.execute(&unreadable(&[
+                    ("principals", "1 = 1"),
+                    ("outbox", "seq = 4"),
+                ]));
+
+                let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
+                let store = open(&fixture, POOL).await;
+                let author = PrincipalId(Uuid::from_u128(3));
+                let credential = CredentialId(Uuid::from_u128(4));
+                let access = store.access(tenant, author, credential, d).await;
+                assert_eq!(access, Err(AuthError::Broken));
+                let events = store.read(tenant, Seq(4), 1, d).await;
+                assert_eq!(events, Err(FeedError::Broken));
             }
 
             #[tokio::test]
@@ -458,6 +482,23 @@ mod server {
         config.connect(NoTls).expect("connect to PostgreSQL")
     }
 
+    fn admin() -> Config {
+        let _ = dotenvy::dotenv();
+        let url = std::env::var("TUSKDB_TEST_POSTGRES_URL").expect(
+            "TUSKDB_TEST_POSTGRES_URL must name a PostgreSQL server, in the environment or .env",
+        );
+        url.parse().expect("valid TUSKDB_TEST_POSTGRES_URL")
+    }
+
+    /// The server's version, such as 150004 for 15.4.
+    pub fn version() -> i32 {
+        off_runtime(|| {
+            let sql = "SELECT current_setting('server_version_num')::int";
+            let version = connect(&admin()).query_one(sql, &[]);
+            version.expect("server version").get(0)
+        })
+    }
+
     /// One database per test, created with the byte-order collation the driver needs
     /// and dropped afterwards, so tests and reruns never share tenants.
     pub struct Database {
@@ -468,12 +509,13 @@ mod server {
 
     impl Database {
         pub fn new() -> Self {
+            Self::with("LC_COLLATE 'C' LC_CTYPE 'C'")
+        }
+
+        /// A database whose text sorts by `locale`.
+        pub fn with(locale: &str) -> Self {
             static NEXT: AtomicU64 = AtomicU64::new(0);
-            let _ = dotenvy::dotenv();
-            let url = std::env::var("TUSKDB_TEST_POSTGRES_URL").expect(
-                "TUSKDB_TEST_POSTGRES_URL must name a PostgreSQL server, in the environment or .env",
-            );
-            let admin: Config = url.parse().expect("valid TUSKDB_TEST_POSTGRES_URL");
+            let admin = admin();
             let started = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .expect("clock after epoch")
@@ -486,8 +528,7 @@ mod server {
             off_runtime(|| {
                 connect(&admin)
                     .batch_execute(&format!(
-                        "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8'
-                         LC_COLLATE 'C' LC_CTYPE 'C'"
+                        "CREATE DATABASE {name} TEMPLATE template0 ENCODING 'UTF8' {locale}"
                     ))
                     .expect("create test database");
             });
@@ -709,4 +750,28 @@ async fn postgres_stops_abandoned_statements() {
     };
     let closed = tokio::time::timeout(Duration::from_secs(10), closed).await;
     assert!(closed.is_ok(), "the interrupted connection is still open");
+}
+
+/// The order of names and cursors is the order of bytes. An ICU locale has another one, even
+/// if the collation is called C.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_refuses_a_database_with_another_order() {
+    use tuskdb_store::postgres::PostgresStore;
+
+    let mut locales = vec!["LC_COLLATE 'en_US.utf8' LC_CTYPE 'en_US.utf8'"];
+    // Older servers cannot have such a database.
+    if server::version() >= 150_000 {
+        locales.push("LC_COLLATE 'C' LC_CTYPE 'C' LOCALE_PROVIDER icu ICU_LOCALE 'en-US'");
+    }
+    for locale in locales {
+        let fixture = server::Database::with(locale);
+        let location = fixture.location();
+        let opened = PostgresStore::open(location, TestClock, session_ids(), POOL, WRITER_WAIT);
+        assert_eq!(
+            opened.await.err(),
+            Some(StoreError::Unavailable),
+            "{locale}"
+        );
+    }
 }

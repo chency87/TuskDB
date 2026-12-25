@@ -9,6 +9,7 @@ use tuskdb_common::model::{
     AnchorId, BlockId, BlockRange, Caller, EntryId, Name, Permission, RelationId, RelationType,
     RepresentationId, SessionId, UploadId,
 };
+use tuskdb_common::query::is_slug;
 use tuskdb_contracts::v1::{
     self, CommitRequest, ErrorKind, cite, commit_request, precondition, put, update,
 };
@@ -16,7 +17,7 @@ use tuskdb_store::model::{EntryRef, IdempotencyKey};
 
 use crate::failure::Failure;
 use crate::guard::Request;
-use crate::history::digest;
+use crate::history::{digest, key as key_of};
 use crate::quotes::SourceRevision;
 use crate::snapshot::Token;
 use crate::wire::{
@@ -126,8 +127,8 @@ pub(super) struct Plan {
 
 impl Plan {
     pub(super) fn decode(caller: &Caller, mut request: CommitRequest) -> Result<Self, Failure> {
-        let name = Name::new(std::mem::take(&mut request.idempotency_key))
-            .map_err(|_| invalid("idempotency_key is required"))?;
+        let key = std::mem::take(&mut request.idempotency_key);
+        let key = key_of(caller.principal.id, key)?;
         let hash = digest("commit", &request)?;
         let needs = request.needs();
         let context = match request
@@ -148,16 +149,15 @@ impl Plan {
             .enumerate()
             .map(|(index, update)| {
                 update_from(update).map_err(|failure| {
-                    let hint = failure.detail().hint.as_deref().unwrap_or("not supported");
-                    let hint = format!("update {index}: {hint}");
+                    let hint = match &failure.detail().hint {
+                        Some(hint) => format!("update {index}: {hint}"),
+                        None => format!("update {index}"),
+                    };
                     failure.hint(hint)
                 })
             });
         Ok(Self {
-            key: IdempotencyKey {
-                requester: caller.principal.id,
-                name,
-            },
+            key,
             hash,
             context,
             preconditions: preconditions.collect::<Result<_, _>>()?,
@@ -201,7 +201,7 @@ fn update_from(update: v1::Update) -> Result<Update, Failure> {
                 .into_iter()
                 .collect(),
         })),
-        _ => Err(ErrorKind::UnsupportedUpdate.into()),
+        _ => Err(Failure::from(ErrorKind::UnsupportedUpdate).hint("not supported yet")),
     }
 }
 
@@ -276,12 +276,11 @@ fn precondition(input: v1::Precondition) -> Result<Precondition, Failure> {
 }
 
 fn slug_from(text: &str) -> Result<Name, Failure> {
-    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
-    if text.bytes().all(plain) {
+    if is_slug(text) {
         name(text)
     } else {
         Err(invalid(
-            "a slug has only lowercase letters, digits and hyphens",
+            "a slug has only lowercase letters, digits and hyphens, and at least one",
         ))
     }
 }

@@ -7,7 +7,7 @@ use tuskdb_common::model::{
     AnchorId, BlockId, Caller, EntryId, RelationId, RelationType, RepresentationId, Seq, Snapshot,
     TenantId,
 };
-use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step};
+use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step, System};
 use uuid::Uuid;
 
 use crate::model::{
@@ -296,7 +296,7 @@ async fn values(reader: &Reader<'_, impl Provider>) {
         (&[], Field::Kind, json!([["Page", 5, false]])),
         (
             &[],
-            Field::System("access_label"),
+            Field::System(System::AccessLabel),
             json!([["public", 5, false]]),
         ),
         (
@@ -353,10 +353,10 @@ async fn evidence_fields(reader: &Reader<'_, impl Provider>) {
         descending: false,
     };
     let system = Field::System;
-    let status = system("anchor_status");
+    let status = system(System::AnchorStatus);
     let report = SOURCE.0.to_string();
     let cited = [Step::Filter(
-        system("cited_source_id"),
+        system(System::CitedSourceId),
         Scalar::String(&report),
     )];
     // The words are in the cited revision, unknown in the next, and then compared.
@@ -387,10 +387,12 @@ async fn evidence_fields(reader: &Reader<'_, impl Provider>) {
         );
     }
     let state = [Step::Filter(
-        system("citation_state"),
+        system(System::CitationState),
         Scalar::String("dropped"),
     )];
-    let sources = reader.values(6, &state, system("cited_source_id")).await;
+    let sources = reader
+        .values(6, &state, system(System::CitedSourceId))
+        .await;
     assert_eq!(sources, json!([[report, 1, false]]));
 
     // Two extracted properties have to come from one text.
@@ -477,7 +479,7 @@ async fn erased(reader: &Reader<'_, impl Provider>) {
     ];
     for base in [6, 7] {
         assert_eq!(reader.fields(base, &[], None).await, left);
-        let status = Field::System("anchor_status");
+        let status = Field::System(System::AnchorStatus);
         assert_eq!(reader.values(base, &[], status).await, json!([]));
         let pages = Field::Extracted("pages");
         assert_eq!(reader.values(base, &[], pages).await, json!([]));

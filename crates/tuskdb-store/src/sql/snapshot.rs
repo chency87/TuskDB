@@ -29,7 +29,8 @@ use crate::model::{
 use crate::traits::{Read, SnapshotStore, StoreError};
 
 use super::statements::commit_ref;
-use super::{Driver, Result, Sql, Store, access, decode, head, padded, row_key};
+use super::versions::{ANCHOR, CITATION, COMPARISON, ENTRY, REPRESENTATION, REVISION};
+use super::{Driver, Result, Sql, Store, access, broken, decode, head, padded, row_key, typed};
 use selection::SelectionPlan;
 
 /// Decode only the requested rows. A bounded query fetches one extra row to
@@ -47,7 +48,7 @@ fn page<T, K>(
         .map(|row| decode_row(row))
         .collect::<Result<Vec<_>>>()?;
     let next = if more {
-        Some(key(items.last().ok_or(StoreError::Constraint)?)?)
+        Some(key(items.last().ok_or_else(|| broken())?)?)
     } else {
         None
     };
@@ -320,7 +321,7 @@ fn visibility(db: &dyn Sql, caller: &Caller, snapshot: &Snapshot) -> Result<(i64
                 &caller.credential.0.to_string(),
             ],
         )?
-        .ok_or(StoreError::Constraint)?;
+        .ok_or_else(|| broken())?;
     let expected = own.len().to_string();
     let mut counts = counts.split(':');
     if counts.next() != Some(expected.as_str()) {
@@ -364,7 +365,7 @@ fn listed(query: &mut Query, listing: &Listing) -> String {
             let block = block.as_ref().map_or(String::new(), |block| {
                 format!("{}!", hex::encode(block.0.as_str()))
             });
-            range(query, format!("4{}!{block}", entry.0))
+            range(query, format!("{CITATION}{}!{block}", entry.0))
         }
         Listing::Citing(anchor) => {
             let key = query.bind(row_key(&RowKey::Anchor(*anchor)));
@@ -377,7 +378,7 @@ fn listed(query: &mut Query, listing: &Listing) -> String {
                          ORDER BY a.seq DESC LIMIT 1))"
             )
         }
-        Listing::Revisions(source) => range(query, format!("7{}", source.0)),
+        Listing::Revisions(source) => range(query, format!("{REVISION}{}", source.0)),
         Listing::Sources(entries) => {
             let entries = entries.iter().map(|entry| entry.0.to_string());
             let entries = any(query, entries.collect());
@@ -645,16 +646,16 @@ impl<'a> View<'a> {
     /// Predicate that the caller may read row `r` and both ends of an edge. With `history`,
     /// entries that are not live any more count too.
     fn visible(&self, query: &mut Query, history: bool) -> String {
-        let source = self.readable(query, "'0' || r.source_id", history);
-        let merged = self.readable(query, "'0' || r.source_id", true);
-        let target = self.readable(query, "'0' || r.target_id", history);
+        let source = self.readable(query, &format!("'{ENTRY}' || r.source_id"), history);
+        let merged = self.readable(query, &format!("'{ENTRY}' || r.source_id"), true);
+        let target = self.readable(query, &format!("'{ENTRY}' || r.target_id"), history);
         // A representation is readable through any readable source with its raw bytes.
         let held = format!(
             "EXISTS (SELECT 1 FROM versions v
                          WHERE v.tenant_id = ?1 AND v.target_id = r.target_id
                          AND v.category = 'revision' AND v.seq = {} AND {})",
             self.version(query, "v.row_key"),
-            self.readable(query, "'0' || v.source_id", history)
+            self.readable(query, &format!("'{ENTRY}' || v.source_id"), history)
         );
         format!(
             "((r.category = 'redirect' AND {merged})
@@ -680,9 +681,7 @@ impl<'a> View<'a> {
                 ),
                 &query,
             )?;
-            let Some(record) = record else {
-                continue;
-            };
+            let record = record.ok_or_else(|| broken())?;
             let visible = self.visible(&mut query, true);
             let hidden = self.one(
                 &format!(
@@ -741,10 +740,10 @@ impl<'a> View<'a> {
         let mut query = Query::default();
         let start = match request.after {
             Some(after) => row_key(&RowKey::Representation(after)),
-            None => format!("8{input}"),
+            None => format!("{REPRESENTATION}{input}"),
         };
         let start = query.bind(start);
-        let end = query.bind(format!("8{input}~"));
+        let end = query.bind(format!("{REPRESENTATION}{input}~"));
         let sees = self.sees(&mut query, "p");
         let named = only.map_or(String::new(), |id| {
             format!(
@@ -758,13 +757,7 @@ impl<'a> View<'a> {
              ORDER BY p.row_key"
         );
         let rows = self.rows(query, &sql, request.limit)?;
-        let made = |payload: &str| {
-            let version: VersionedRow = decode(payload)?;
-            match Arc::unwrap_or_clone(version.row) {
-                Row::Representation(made) => Ok(made),
-                _ => Err(StoreError::Constraint),
-            }
-        };
+        let made = |payload: &str| typed(payload, Row::as_representation);
         page(rows, request.limit, made, |made| Ok(made.key.clone())).map(Some)
     }
 
@@ -777,14 +770,13 @@ impl<'a> View<'a> {
         request: PageRequest<ComparisonKey>,
     ) -> Result<Page<AnchorInput, ComparisonKey>> {
         let mut query = Query::default();
-        let mut terms = vec![
+        let mut terms = vec![format!(
             "a.tenant_id = ?1 AND r.tenant_id = ?1 AND p.tenant_id = ?1
-             AND a.category = 'anchor' AND a.row_key > '9' AND a.row_key < ':'
+             AND a.category = 'anchor' AND a.row_key > '{ANCHOR}' AND a.row_key < '{ANCHOR}~'
              AND r.category = 'revision' AND r.source_id = a.source_id
              AND r.revision > a.revision
              AND p.category = 'representation' AND p.target_id = r.target_id"
-                .to_owned(),
-        ];
+        )];
         // The join starts at the table that the scope narrows. SQLite keeps this order.
         let tables = match scope {
             AnchorScope::All => ["a", "r", "p"],
@@ -816,11 +808,11 @@ impl<'a> View<'a> {
         for alias in tables {
             terms.push(self.sees(&mut query, alias));
         }
-        terms.push(self.readable(&mut query, "'0' || a.source_id", false));
+        terms.push(self.readable(&mut query, &format!("'{ENTRY}' || a.source_id"), false));
         let name = query.bind(matcher.as_str());
         terms.push(format!(
             "NOT EXISTS (SELECT 1 FROM versions c
-                         WHERE c.tenant_id = ?1 AND c.row_key = '5' || a.source_id || a.anchor_id
+                         WHERE c.tenant_id = ?1 AND c.row_key = '{COMPARISON}' || a.source_id || a.anchor_id
                              || r.revision || p.representation_id || {name} AND {})",
             self.sees(&mut query, "c")
         ));
@@ -834,13 +826,10 @@ impl<'a> View<'a> {
         let rows = self.rows(query, &sql, request.limit)?;
         let input = |row: &str| {
             let mut parts = row.splitn(3, ':');
-            let mut part = || parts.next().ok_or(StoreError::Constraint);
-            let revision = part()?.parse().map_err(|_| StoreError::Constraint)?;
-            let made = part()?.parse().map_err(|_| StoreError::Constraint)?;
-            let version: VersionedRow = decode(part()?)?;
-            let Row::Anchor(anchor) = Arc::unwrap_or_clone(version.row) else {
-                return Err(StoreError::Constraint);
-            };
+            let mut part = || parts.next().ok_or_else(|| broken());
+            let revision = part()?.parse().map_err(|_| broken())?;
+            let made = part()?.parse().map_err(|_| broken())?;
+            let anchor = typed(part()?, Row::as_anchor)?;
             Ok(AnchorInput {
                 key: ComparisonKey {
                     source: anchor.source,
@@ -912,7 +901,7 @@ impl<'a> View<'a> {
         let upper = query.bind(upper.to_string());
         let count = i64::try_from(request.limit.saturating_add(1)).unwrap_or(i64::MAX);
         let count = query.bind(count.to_string());
-        let other = self.readable(&mut query, "'0' || x.other_id", true);
+        let other = self.readable(&mut query, &format!("'{ENTRY}' || x.other_id"), true);
         let shown = format!("(x.other_id = '' OR {other})");
         let ids = lineage
             .iter()
@@ -951,10 +940,7 @@ impl<'a> View<'a> {
 }
 
 fn parse_id(value: &str) -> Result<EntryId> {
-    value
-        .parse()
-        .map(EntryId)
-        .map_err(|_| StoreError::Constraint)
+    value.parse().map(EntryId).map_err(|_| broken())
 }
 
 #[cfg(all(test, feature = "sqlite"))]
@@ -967,7 +953,7 @@ mod tests {
         AnchorId, BlockId, CredentialId, Kinds, Principal, PrincipalId, PrincipalKind,
         RelationType, RepresentationId, Scopes,
     };
-    use tuskdb_common::query::{Field, Scalar, Selection, Step};
+    use tuskdb_common::query::{Field, Scalar, Selection, Step, System};
     use uuid::Uuid;
 
     use super::*;
@@ -1125,8 +1111,11 @@ mod tests {
         .expect("listing");
         let cited = EntryQuery::new(
             vec![
-                Step::Filter(Field::System("citation_state"), Scalar::String("stale")),
-                Step::Filter(Field::System("cited_source_id"), Scalar::String(&id)),
+                Step::Filter(
+                    Field::System(System::CitationState),
+                    Scalar::String("stale"),
+                ),
+                Step::Filter(Field::System(System::CitedSourceId), Scalar::String(&id)),
             ],
             Selection::Entries {
                 member_slug: None,
@@ -1229,8 +1218,8 @@ mod tests {
             Field::Extracted("title"),
             Field::Outgoing("uses"),
             Field::Incoming("works_with"),
-            Field::System("cited_source_id"),
-            Field::System("anchor_status"),
+            Field::System(System::CitedSourceId),
+            Field::System(System::AnchorStatus),
         ] {
             let query = EntryQuery::new(vec![], Selection::Values(field)).expect("values");
             let plan = SelectionPlan::compile(&query).expect("values");

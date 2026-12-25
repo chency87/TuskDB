@@ -3,7 +3,7 @@
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{AnchorId, BlockId, Deadline, EntryId, Seq, Snapshot, TenantId};
-use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step};
+use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step, System};
 use uuid::Uuid;
 
 use crate::model::{Citation, CitationState, Entry, Row, RowChange};
@@ -38,7 +38,12 @@ async fn live(store: &impl Provider, head: u64, d: Deadline) -> Vec<Citation> {
 }
 
 /// Whether the page is the only match of the filters, supplied in either order.
-async fn selects(store: &impl Provider, base: u64, filters: &[(&str, &str)], d: Deadline) -> bool {
+async fn selects(
+    store: &impl Provider,
+    base: u64,
+    filters: &[(System, &str)],
+    d: Deadline,
+) -> bool {
     let user = member(CITING);
     let snapshot = Snapshot {
         tenant: CITING,
@@ -51,7 +56,7 @@ async fn selects(store: &impl Provider, base: u64, filters: &[(&str, &str)], d: 
     };
     let forward = filters
         .iter()
-        .map(|(field, value)| Step::Filter(Field::System(field), Scalar::String(value)))
+        .map(|(field, value)| Step::Filter(Field::System(*field), Scalar::String(value)))
         .collect::<Vec<_>>();
     let backward = forward.iter().rev().copied().collect::<Vec<_>>();
     let mut found = Vec::with_capacity(2);
@@ -108,16 +113,16 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
     commit_blobs(store, CITING, 2, (&changes, &blobs), d).await;
 
     let (report_id, memo_id) = (SOURCE.0.to_string(), FORMER.0.to_string());
-    let from_report = ("cited_source_id", report_id.as_str());
-    let from_memo = ("cited_source_id", memo_id.as_str());
-    let state = |value| ("citation_state", value);
+    let from_report = (System::CitedSourceId, report_id.as_str());
+    let from_memo = (System::CitedSourceId, memo_id.as_str());
+    let state = |value| (System::CitationState, value);
     assert_eq!(live(store, 2, d).await, [report.clone(), memo.clone()]);
     assert!(selects(store, 2, &[from_report, state("current")], d).await);
     assert!(selects(store, 2, &[from_memo, state("stale")], d).await);
     // Each condition holds for some citation, but not for one citation.
     assert!(!selects(store, 2, &[from_report, state("stale")], d).await);
     assert!(!selects(store, 2, &[state("dropped")], d).await);
-    assert!(!selects(store, 2, &[("cited_source_id", "unknown")], d).await);
+    assert!(!selects(store, 2, &[(System::CitedSourceId, "unknown")], d).await);
 
     report.state = CitationState::Stale;
     memo.state = CitationState::Dropped;

@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use hashlink::LruCache;
 use tuskdb_common::model::{CommitId, TenantId};
 
-use super::{Result, Sql, StoreError, decode};
+use super::{Result, Sql, broken, decode};
 use crate::model::Catalog;
 
 /// Encoded bytes of the images kept for all tenants. A larger catalog is decoded per read.
@@ -54,7 +54,7 @@ impl Catalogs {
         let Some(stored) = stored else {
             return Ok(Arc::default());
         };
-        let (revision, id) = stored.split_once(':').ok_or(StoreError::Constraint)?;
+        let (revision, id) = stored.split_once(':').ok_or_else(|| broken())?;
         self.load(db, tenant, revision, id)
     }
 
@@ -65,10 +65,7 @@ impl Catalogs {
         revision: &str,
         id: &str,
     ) -> Result<Arc<Catalog>> {
-        let key = (
-            tenant,
-            CommitId(id.parse().map_err(|_| StoreError::Constraint)?),
-        );
+        let key = (tenant, CommitId(id.parse().map_err(|_| broken())?));
         if let Some(catalog) = self.get(&key) {
             return Ok(catalog);
         }
@@ -78,7 +75,7 @@ impl Catalogs {
                  WHERE tenant_id = ?1 AND revision = CAST(?2 AS BIGINT)",
                 &[revision],
             )?
-            .ok_or(StoreError::Constraint)?;
+            .ok_or_else(|| broken())?;
         let catalog: Arc<Catalog> = decode(&payload)?;
         self.insert(key, catalog.clone(), payload.len());
         Ok(catalog)

@@ -325,7 +325,7 @@ impl<'a> Draft<'a> {
             rows.push(Row::Representation(made.clone()));
         }
         for (anchor, entry, block) in &self.anchors {
-            written.events.push(anchor_event(anchor, *entry, block));
+            written.events.push(anchor_event(anchor, *entry, block)?);
             rows.push(Row::Anchor(anchor.clone()));
         }
         let mut moved: BTreeMap<_, Vec<String>> = BTreeMap::new();
@@ -588,17 +588,17 @@ fn text_event(made: &Representation, revision: &SourceRevision) -> Event {
     }
 }
 
-fn anchor_event(anchor: &Anchor, entry: EntryId, block: &BlockId) -> Event {
+fn anchor_event(anchor: &Anchor, entry: EntryId, block: &BlockId) -> Result<Event, Failure> {
     let revision = SourceRevision {
         source: anchor.source,
         number: anchor.revision,
     };
-    let representation = anchor.representation.map(|id| id.0.to_string());
+    let representation = anchor.representation.ok_or(ErrorKind::Internal)?;
     let change = AnchorChange {
         anchor: anchor.id.0.to_string(),
         source: anchor.source.0.to_string(),
         revision: revision.to_string(),
-        representation_id: representation.unwrap_or_default(),
+        representation_id: representation.0.to_string(),
         matcher_version: anchor.matcher.as_str().to_owned(),
         status: None,
         cited_by: vec![BlockRef {
@@ -606,9 +606,9 @@ fn anchor_event(anchor: &Anchor, entry: EntryId, block: &BlockId) -> Event {
             block: block.0.as_str().to_owned(),
         }],
     };
-    Event {
+    Ok(Event {
         kind: Some(event::Kind::AnchorCreated(change)),
-    }
+    })
 }
 
 fn place(citation: &Citation) -> (EntryId, BlockId, AnchorId) {

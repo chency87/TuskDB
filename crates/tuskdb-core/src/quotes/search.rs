@@ -3,8 +3,7 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bytes::{Bytes, BytesMut};
-use futures_util::TryStreamExt;
+use bytes::Bytes;
 use prost::Message;
 use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::anchoring::{CANDIDATES, find};
@@ -18,8 +17,7 @@ use tuskdb_store::traits::Read;
 use super::{SourceRevision, SourceText, proposal};
 use crate::Metadata;
 use crate::failure::Failure;
-use crate::wire::address;
-use crate::work::blocking;
+use crate::work::{blocking, size, whole};
 
 /// Representations looked up at once.
 const PAGE: usize = 32;
@@ -95,16 +93,13 @@ impl<'a, M: Metadata, B: BlobStore, C: Clock> Library<'a, M, B, C> {
 
     /// Read a whole blob.
     pub(crate) async fn whole(&self, key: &BlobKey, d: Deadline) -> Result<Bytes, Failure> {
-        let missing = || Failure::from(ErrorKind::BlobMissing).hint(address(&key.sha256));
-        let size = self.blobs.head(key, d).await?.ok_or_else(missing)?;
+        let size = size(self.blobs, key, d).await?;
         let take = |left: u64| left.checked_sub(size);
         let taken = self
             .left
             .try_update(Ordering::Relaxed, Ordering::Relaxed, take);
         taken.map_err(|_| ErrorKind::TooLarge)?;
-        let chunks = self.blobs.get(key, None, d).await?;
-        let body: BytesMut = chunks.try_collect().await?;
-        Ok(body.freeze())
+        whole(self.blobs, key, d).await
     }
 
     /// Read a text with its pages. Both were checked when they were inserted.

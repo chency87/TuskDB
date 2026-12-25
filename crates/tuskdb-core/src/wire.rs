@@ -3,10 +3,15 @@
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use pbjson_types::value::Kind;
 use pbjson_types::{Struct, Timestamp};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value};
 use tuskdb_common::model::{CommitId, CommitRef, EntryId, Name, Seq, SessionId, UploadId};
+use tuskdb_common::query::MAX_NUMBER;
 use tuskdb_contracts::v1::{self, ErrorKind, commit_selector, entry_ref};
 use tuskdb_store::model::EntryRef;
 use uuid::Uuid;
@@ -84,7 +89,6 @@ pub(crate) fn object(input: pbjson_types::Struct) -> Result<Map<String, Value>, 
 
 /// Numbers keep one spelling: whole numbers without a fraction, as other clients read them.
 pub(crate) fn json(input: pbjson_types::Value) -> Result<Value, Failure> {
-    const LIMIT: f64 = 9_007_199_254_740_992.0;
     // The JSON form of null decodes to an absent kind.
     let Some(kind) = input.kind else {
         return Ok(Value::Null);
@@ -98,9 +102,9 @@ pub(crate) fn json(input: pbjson_types::Value) -> Result<Value, Failure> {
         }
         Kind::StringValue(value) => value.into(),
         #[allow(clippy::cast_possible_truncation)] // Whole and within the limit.
-        Kind::NumberValue(n) if n.fract() == 0.0 && n.abs() < LIMIT => (n as i64).into(),
+        Kind::NumberValue(n) if n.fract() == 0.0 && n.abs() < MAX_NUMBER => (n as i64).into(),
         Kind::NumberValue(n) => Number::from_f64(n)
-            .filter(|_| n.abs() < LIMIT)
+            .filter(|_| n.abs() < MAX_NUMBER)
             .map(Value::Number)
             .ok_or_else(|| invalid("a number must be finite and below 2^53"))?,
         Kind::StructValue(value) => {
@@ -149,6 +153,18 @@ pub(crate) fn quote(text: String) -> Result<String, Failure> {
         return Err(invalid("the quote is empty"));
     }
     Ok(text)
+}
+
+/// Write a value as text that a caller hands back unread.
+pub(crate) fn seal(value: &impl Serialize) -> String {
+    let json = serde_json::to_vec(value).expect("tokens and cursors have only plain fields");
+    URL_SAFE_NO_PAD.encode(json)
+}
+
+/// Read such text. Returns None for any other text.
+pub(crate) fn unseal<T: DeserializeOwned>(text: &str) -> Option<T> {
+    let json = URL_SAFE_NO_PAD.decode(text).ok()?;
+    serde_json::from_slice(&json).ok()
 }
 
 /// Name a commit as the interface does.
