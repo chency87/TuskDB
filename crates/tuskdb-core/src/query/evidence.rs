@@ -3,6 +3,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use tuskdb_blob::traits::BlobStore;
+use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{AnchorId, BlockId, Deadline, RepresentationId};
 use tuskdb_contracts::v1::{
     self, ErrorKind, LookupQuoteRequest, LookupQuoteResponse, ProvenanceRequest,
@@ -20,7 +21,7 @@ use crate::quotes::{Library, SourceRevision, Wanted, proposal};
 use crate::snapshot::Pinned;
 use crate::wire::{commit, entry, invalid, name, quote, revision, uuid};
 
-impl<M: Metadata, B: BlobStore> Service<M, B> {
+impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
     pub(super) async fn quote(
         &self,
         permit: Permit<LookupQuoteRequest>,
@@ -33,7 +34,7 @@ impl<M: Metadata, B: BlobStore> Service<M, B> {
         let wanted = [Wanted::Quote(quote(request.quote)?, within)];
         let options = request.options.unwrap_or_default();
         let pinned = Pinned::choose(&*self.store, &caller, options, d).await?;
-        let library = Library::new(&*self.store, &*self.blobs, self.limits.bytes);
+        let library = Library::new(&*self.store, &*self.blobs, &self.clock, self.limits.bytes);
         let found = library.search(pinned.read(&caller), revision, &wanted, d);
         let found = found.await?.ok_or(ErrorKind::NotFound)?;
         let passage = wanted[0].settle(found.into_iter().flatten().collect())?;

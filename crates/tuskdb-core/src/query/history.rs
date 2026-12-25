@@ -1,6 +1,7 @@
 //! Who changed what, and when.
 
 use tuskdb_blob::traits::BlobStore;
+use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{CommitRef, Deadline, Seq};
 use tuskdb_contracts::v1::{
     CommitRange, CommitSelector, ErrorKind, HistoryItem, HistoryRequest, HistoryResponse,
@@ -16,7 +17,7 @@ use crate::guard::Permit;
 use crate::snapshot::{Token, position};
 use crate::wire::{commit, entry, invalid, selector, timestamp};
 
-impl<M: Metadata, B: BlobStore> Service<M, B> {
+impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
     pub(super) async fn commits(
         &self,
         permit: Permit<HistoryRequest>,

@@ -373,6 +373,8 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | The re-anchoring worker dies or falls behind | Mid-run | Anchors keep their last status; the worker resumes from its feed cursor and each status commits once; commits and reads continue | I2 |
 | Connection to PostgreSQL lost | During a transaction | Requests fail within their deadline; no partial commit | I2, I3 |
 | Duplicate and reordered messages | Simulated network | Effects applied once per seq | I2, I8 |
+| The process dies while it creates a tenant | After the tenant is listed, before its first account | A retry opens the account and returns its key. If the tenant was deleted meanwhile, the retry is refused and the tenant gets no commit | — |
+| A grant is revoked while a copy of a finished request waits | Before the copy takes the head lock | The copy gets permission\_denied and learns nothing of the result | — |
 | PostgreSQL ends every pooled connection | Between two requests | The next read and the next commit succeed on new connections | — |
 | A request stops waiting for a PostgreSQL statement | While the statement runs | The connection is free again at once, and no other request receives the late cancellation | — |
 | Many writers of one tenant wait for its head lock | On PostgreSQL, more writers than connections | A commit of another tenant and every read proceed without waiting | — |

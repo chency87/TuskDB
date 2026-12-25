@@ -213,11 +213,11 @@ where
     ) -> Result<Option<CaptureResponse>, Failure> {
         let mut tx = self.store.begin(caller.tenant, d).await?;
         let head = tx.lock_head().await?;
+        let access = tx.access(caller.principal.id).await?;
+        authorize(caller, access.as_ref(), &[Permission::Write].into())?;
         if let Some(outcome) = tx.prior_outcome(&plan.key).await? {
             return plan.replay(&outcome).map(Some);
         }
-        let access = tx.access(caller.principal.id).await?;
-        authorize(caller, access.as_ref(), &[Permission::Write].into())?;
         if tx.catalog_version().await? != catalog.version {
             return Ok(None);
         }

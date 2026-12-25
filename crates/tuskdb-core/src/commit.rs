@@ -62,8 +62,11 @@ pub fn capture_guard(limits: CommitLimits) -> Guard<CaptureRequest> {
     Guard::default().then(limits)
 }
 
-/// Build the guard of `put_blob`. Bytes can only end up in a commit or a representation,
-/// so either permission will do.
+/// Permissions of which an uploader needs one. Bytes can only end up in a commit or a
+/// representation.
+const UPLOADERS: [Permission; 2] = [Permission::Write, Permission::Represent];
+
+/// Build the guard of `put_blob`.
 pub fn upload_guard() -> Guard<PutBlobStart> {
     Guard::default().then(MayStore)
 }
@@ -72,7 +75,7 @@ struct MayStore;
 
 impl Filter<PutBlobStart> for MayStore {
     fn check(&self, caller: &Caller, _: &PutBlobStart) -> Result<(), ErrorKind> {
-        let mut uses = [Permission::Write, Permission::Represent].into_iter();
+        let mut uses = UPLOADERS.into_iter();
         if uses.any(|permission| listed(caller, permission).is_ok()) {
             Ok(())
         } else {

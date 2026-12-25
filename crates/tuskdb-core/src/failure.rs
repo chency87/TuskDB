@@ -5,6 +5,7 @@ use std::fmt;
 use std::time::Duration;
 
 use tuskdb_blob::traits::BlobError;
+use tuskdb_common::clock::Timeout;
 use tuskdb_common::model::{CommitRef, EntryId};
 use tuskdb_common::query::QueryError;
 use tuskdb_contracts::v1::{ErrorDetail, ErrorKind, Proposal};
@@ -165,6 +166,12 @@ impl From<FeedError> for Failure {
 impl From<AuthError> for Failure {
     fn from(error: AuthError) -> Self {
         crate::guard::Refusal::from(error).kind.into()
+    }
+}
+
+impl From<Timeout> for Failure {
+    fn from(_: Timeout) -> Self {
+        ErrorKind::DeadlineExceeded.into()
     }
 }
 

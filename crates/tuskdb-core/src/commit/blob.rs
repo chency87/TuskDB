@@ -7,7 +7,8 @@ use tuskdb_common::model::{BlobKey, Deadline, SessionId, UploadId};
 use tuskdb_contracts::v1::{ErrorKind, PutBlobResponse, PutBlobStart};
 use tuskdb_store::traits::StoreError;
 
-use super::service::Service;
+use super::UPLOADERS;
+use super::service::{Service, authorize};
 use crate::Metadata;
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
@@ -29,7 +30,8 @@ where
     ///
     /// # Errors
     ///
-    /// Returns InvalidUpdate if the bytes are not those the first frame named, and
+    /// Returns PermissionDenied for a caller whose grants let it neither write nor add
+    /// representations, InvalidUpdate if the bytes are not those the first frame named, and
     /// SessionExpired for a session that is over. An upload that fails leaves nothing
     /// readable.
     pub fn put_blob(
@@ -40,6 +42,12 @@ where
     ) -> impl Reply<PutBlobResponse> {
         async move {
             let (caller, start) = permit.into_parts();
+            let access = self.store.access(caller.tenant, caller.principal.id, d);
+            let access = access.await?;
+            let mut uses = UPLOADERS.into_iter();
+            if !uses.any(|need| authorize(&caller, access.as_ref(), &[need].into()).is_ok()) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             let key = BlobKey {
                 tenant: caller.tenant,
                 sha256: sha256(&start.sha256)?,

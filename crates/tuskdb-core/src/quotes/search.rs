@@ -8,6 +8,7 @@ use futures_util::TryStreamExt;
 use prost::Message;
 use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::anchoring::{CANDIDATES, find};
+use tuskdb_common::clock::{Clock, Timeout};
 use tuskdb_common::model::{BlobKey, Deadline, RepresentationId};
 use tuskdb_common::text;
 use tuskdb_contracts::v1::{ErrorKind, Proposal, Selector, TextLayout};
@@ -73,19 +74,21 @@ impl Passage {
 }
 
 /// The texts of one tenant's sources, for one request.
-pub(crate) struct Library<'a, M, B> {
+pub(crate) struct Library<'a, M, B, C> {
     store: &'a M,
     blobs: &'a B,
+    clock: &'a C,
     /// Bytes that this request may still read.
     left: AtomicU64,
 }
 
-impl<'a, M: Metadata, B: BlobStore> Library<'a, M, B> {
+impl<'a, M: Metadata, B: BlobStore, C: Clock> Library<'a, M, B, C> {
     /// Open the texts for a request that reads at most `bytes` of them.
-    pub(crate) fn new(store: &'a M, blobs: &'a B, bytes: u64) -> Self {
+    pub(crate) fn new(store: &'a M, blobs: &'a B, clock: &'a C, bytes: u64) -> Self {
         Self {
             store,
             blobs,
+            clock,
             left: AtomicU64::new(bytes),
         }
     }
@@ -149,9 +152,14 @@ impl<'a, M: Metadata, B: BlobStore> Library<'a, M, B> {
                     continue;
                 }
                 let text = self.text(&made, d).await?;
-                let wanted = wanted.to_vec();
-                let here = blocking(move || Ok(passages(revision, &text, &wanted)));
-                for (all, here) in found.iter_mut().zip(here.await?) {
+                let (wanted, clock) = (wanted.to_vec(), self.clock.clone());
+                // The answer comes on time, and the search ends soon after.
+                let here = blocking(move || {
+                    let check = || clock.check(d);
+                    Ok(passages(revision, &text, &wanted, check)?)
+                });
+                let here = self.clock.within(d, here).await??;
+                for (all, here) in found.iter_mut().zip(here) {
                     all.extend(here);
                 }
             }
@@ -165,12 +173,17 @@ impl<'a, M: Metadata, B: BlobStore> Library<'a, M, B> {
 
 /// Passages of one text for each thing wanted. A proposal names its place, so only quotes
 /// are searched for.
-fn passages(revision: SourceRevision, text: &SourceText, wanted: &[Wanted]) -> Vec<Vec<Passage>> {
+fn passages(
+    revision: SourceRevision,
+    text: &SourceText,
+    wanted: &[Wanted],
+    check: impl Fn() -> Result<(), Timeout>,
+) -> Result<Vec<Vec<Passage>>, Timeout> {
     let quotes = wanted.iter().map(|wanted| match wanted {
         Wanted::Quote(words, _) if wanted.concerns(text.id) => words.as_str(),
         _ => "",
     });
-    let quoted = find(&text.text, &quotes.collect::<Vec<_>>(), CANDIDATES);
+    let quoted = find(&text.text, &quotes.collect::<Vec<_>>(), CANDIDATES, &check)?;
     let passage = |place| Passage {
         revision,
         representation: text.id,
@@ -179,11 +192,14 @@ fn passages(revision: SourceRevision, text: &SourceText, wanted: &[Wanted]) -> V
     };
     let wanted = wanted.iter().zip(quoted);
     wanted
-        .map(|(wanted, quoted)| match wanted {
-            Wanted::Place(id, selectors) if *id == text.id => {
-                text.place(selectors).map(passage).into_iter().collect()
-            }
-            _ => quoted.into_iter().map(passage).collect(),
+        .map(|(wanted, quoted)| {
+            check()?;
+            Ok(match wanted {
+                Wanted::Place(id, selectors) if *id == text.id => {
+                    text.place(selectors).map(passage).into_iter().collect()
+                }
+                _ => quoted.into_iter().map(passage).collect(),
+            })
         })
         .collect()
 }

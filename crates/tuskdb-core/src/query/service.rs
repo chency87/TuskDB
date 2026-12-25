@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use tuskdb_blob::traits::BlobStore;
+use tuskdb_common::clock::Clock;
 use tuskdb_common::model::Deadline;
 use tuskdb_contracts::v1::{
     EntryQuery, ErrorKind, HistoryRequest, HistoryResponse, LookupQuoteRequest,
@@ -21,24 +22,27 @@ use crate::guard::Permit;
 pub(super) const ROWS: usize = 100;
 
 /// Answers reads. It keeps no state between calls and changes nothing.
-pub struct Service<M, B> {
+pub struct Service<M, B, C> {
     pub(super) store: Arc<M>,
     pub(super) blobs: Arc<B>,
+    pub(super) clock: C,
     pub(super) limits: QueryLimits,
 }
 
-impl<M: Metadata, B: BlobStore> Service<M, B> {
+impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
     /// Build the service.
     ///
     /// # Arguments
     ///
     /// * `store` - Metadata provider.
     /// * `blobs` - Blob provider that verifies digests.
+    /// * `clock` - The clock both providers use.
     /// * `limits` - How much one read may take.
-    pub fn new(store: Arc<M>, blobs: Arc<B>, limits: QueryLimits) -> Self {
+    pub fn new(store: Arc<M>, blobs: Arc<B>, clock: C, limits: QueryLimits) -> Self {
         Self {
             store,
             blobs,
+            clock,
             limits,
         }
     }

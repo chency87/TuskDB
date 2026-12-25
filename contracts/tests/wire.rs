@@ -258,3 +258,25 @@ fn update_catalog_and_streaming_are_explicit() {
         }
     }
 }
+
+#[test]
+fn a_new_key_is_sent_but_never_formatted_for_a_log() {
+    let key = "tusk_secret";
+    let tenant = ManageTenantResponse {
+        admin_key: Some(key.to_owned()),
+        ..Default::default()
+    };
+    let credential = ChangeCatalogResponse {
+        issued_credential: Some(key.to_owned()),
+        ..Default::default()
+    };
+    let shown = format!("{tenant:?} {credential:#?}");
+    assert!(!shown.contains(key), "{shown}");
+    assert_eq!(shown.matches("REDACTED").count(), 2);
+    for sent in [
+        serde_json::to_string(&tenant),
+        serde_json::to_string(&credential),
+    ] {
+        assert!(sent.expect("JSON").contains(key));
+    }
+}

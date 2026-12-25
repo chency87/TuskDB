@@ -1767,6 +1767,7 @@ async fn a_named_text_is_read_however_many_there_are() {
     let queries = query::Service::new(
         world.store.clone(),
         world.blobs.clone(),
+        world.clock,
         QueryLimits::default(),
     );
     let read = async |request: Value| {
@@ -1822,4 +1823,94 @@ async fn uploaded_files_are_looked_up_together() {
     assert_eq!(captured.expect("capture").files.len(), 40);
     // Each lookup takes a second.
     assert!(world.clock.now() - start < Duration::from_secs(10));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_upload_needs_a_current_grant() {
+    let world = world().await;
+    let session = world.session(EDITOR, 60).await;
+    let body = b"late bytes";
+    let start = PutBlobStart {
+        session,
+        sha256: format!("sha256:{}", hex(&Sha256::digest(body))),
+        size: body.len() as u64,
+    };
+    // Admitted while the grant was there.
+    let permit = world.permit(EDITOR, commit::upload_guard(), start).await;
+    let read = access(EDITOR, &[(Permission::Read, Target::Tenant)]);
+    let editor = PrincipalId(Uuid::from_u128(EDITOR));
+    world.seed(vec![RowChange::Access(editor, read)]).await;
+    let stream = tuskdb_blob::traits::bytes(body.to_vec());
+    let stored = world.service.put_blob(permit, stream, world.deadline());
+    assert_eq!(kind(stored.await), ErrorKind::PermissionDenied);
+    let key = BlobKey {
+        tenant: TENANT,
+        sha256: Sha256::digest(body).into(),
+    };
+    assert_eq!(world.blobs.head(&key, world.deadline()).await, Ok(None));
+}
+
+/// The copy found no outcome before its uploads were looked up. The first request then
+/// commits, and its author loses the grant.
+#[tokio::test(start_paused = true)]
+async fn a_racing_copy_is_authorized_again() {
+    for capture in [false, true] {
+        let world = world().await;
+        let mut next = catalog(2);
+        let page = next.kinds.get_mut(&name("Page")).expect("kind");
+        page.interfaces = [name("Source")].into();
+        next.settings = [(name("capture.source_kind"), "Page".into())].into();
+        world.seed(vec![RowChange::Catalog(Arc::new(next))]).await;
+        let upload = world.named(b"text").await;
+        let send = async || {
+            if capture {
+                let request = json!({"idempotency_key": "same", "files": [{"origin": "a.txt",
+                    "media_type": "text/plain", "upload": upload}]});
+                let request: CaptureRequest = serde_json::from_value(request).expect("request");
+                let permit = world.permit(EDITOR, commit::capture_guard(limits()), request);
+                let done = world.service.capture(permit.await, world.deadline());
+                done.await.map(|_| ())
+            } else {
+                let request = json!({"base": {"seq": 2}, "idempotency_key": "same",
+                    "updates": [{"put": {"slug": "p", "kind": "Page", "upload": upload}}]});
+                world.commit(EDITOR, request).await.map(|_| ())
+            }
+        };
+        world.blobs.slow.store(true, Ordering::Relaxed);
+        let first = async {
+            // The copy waits for the size of its upload.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            world.blobs.slow.store(false, Ordering::Relaxed);
+            send().await.expect("the first request");
+            let editor = PrincipalId(Uuid::from_u128(EDITOR));
+            let revoked = RowChange::Access(editor, access(EDITOR, &[]));
+            world.seed(vec![revoked]).await;
+        };
+        let (copy, ()) = tokio::join!(send(), first);
+        assert_eq!(kind(copy), ErrorKind::PermissionDenied);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_for_quotes_ends_at_the_deadline() {
+    let world = world().await;
+    let text = "We target four hundred watt hours per kilogram. ".repeat(20_000);
+    let source = world.report("report", "default", &text).await;
+    let note = page(&json!({"slug": "note"}), "x");
+    world.now(EDITOR, note).await.expect("page");
+    // Each quote begins like every sentence, so finding out takes a pass over the text.
+    let words = "We target four hundred watt hours per kilogram. We";
+    let updates: Value = (0..1000)
+        .map(|n| quote("note", source, 1, &format!("{words} {n}")))
+        .collect();
+    let request = json!({"base": {"seq": world.head().await}, "idempotency_key": "quotes",
+        "updates": updates});
+    let request: CommitRequest = serde_json::from_value(request).expect("request");
+    let permit = world.permit(EDITOR, commit::guard(limits()), request).await;
+    let start = std::time::Instant::now();
+    let deadline = Deadline(world.clock.now() + Duration::from_millis(500));
+    let late = world.service.commit(permit, deadline).await;
+    assert_eq!(kind(late), ErrorKind::DeadlineExceeded);
+    let taken = start.elapsed();
+    assert!(taken < Duration::from_secs(3), "{taken:?}");
 }

@@ -22,6 +22,11 @@ fn main() -> Result<(), Box<dyn Error>> {
         .build_transport(false)
         .compile_well_known_types(true)
         .extern_path(".google.protobuf", "::pbjson_types")
+        // These answers carry a new API key. The crate formats them without it.
+        .skip_debug([
+            "tuskdb.v1.ManageTenantResponse",
+            "tuskdb.v1.ChangeCatalogResponse",
+        ])
         .compile_fds(compiler.file_descriptor_set())?;
 
     // Clients ignore fields and enum values they do not know, and the server refuses

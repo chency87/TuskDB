@@ -57,7 +57,7 @@ where
             snapshot: &snapshot,
             caller,
         };
-        let library = Library::new(&*self.store, &*self.blobs, self.limits.bytes);
+        let library = Library::new(&*self.store, &*self.blobs, &self.clock, self.limits.bytes);
         let library = &library;
         let mut searches = Vec::with_capacity(asks.len());
         for (revision, (indexes, wanted)) in asks {

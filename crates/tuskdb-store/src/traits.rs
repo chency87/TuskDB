@@ -202,7 +202,10 @@ pub trait CommitTx: Send + Sized {
     /// Read a principal's access under the lock, to recheck authorization. A tenant that
     /// is not active has none.
     fn access(&mut self, principal: PrincipalId) -> impl Operation<Option<Access>>;
-    /// Read a tenant from the operator's list.
+    /// Read this transaction's own tenant from the operator's list. The state can change as
+    /// soon as it was read, because the list is under the operator's lock.
+    fn listed(&mut self) -> impl Operation<Option<Tenant>>;
+    /// Read a tenant from the operator's list, in a transaction of the operator.
     fn tenant(&mut self, id: TenantId) -> impl Operation<Option<Tenant>>;
     /// Find a tenant in the operator's list by its name. One that is being deleted has none.
     fn tenant_named(&mut self, name: &Name) -> impl Operation<Option<TenantId>>;

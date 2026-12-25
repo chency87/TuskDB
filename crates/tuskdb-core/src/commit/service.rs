@@ -209,6 +209,8 @@ where
         let plan = &prepared.plan;
         let mut tx = self.store.begin(caller.tenant, d).await?;
         let head = tx.lock_head().await?;
+        let access = tx.access(caller.principal.id).await?;
+        authorize(caller, access.as_ref(), &plan.needs)?;
         if let Some(outcome) = tx.prior_outcome(&plan.key).await? {
             return replay(plan, &outcome).map(Some);
         }
@@ -217,8 +219,6 @@ where
         {
             return Err(moved());
         }
-        let access = tx.access(caller.principal.id).await?;
-        authorize(caller, access.as_ref(), &plan.needs)?;
         let rights = Rights::new(caller, access.as_ref());
         if tx.catalog_version().await? != catalog.version {
             return Ok(None);

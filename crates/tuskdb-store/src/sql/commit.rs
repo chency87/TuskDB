@@ -430,6 +430,17 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         self.read(move |db| access(db, principal)).await
     }
 
+    async fn listed(&mut self) -> Result<Option<Tenant>> {
+        self.read(move |db| {
+            get(
+                db,
+                "SELECT payload FROM tenants WHERE tenant_id = ?2 AND managed_id = ?1",
+                &[&TenantId::OPERATOR.0.to_string()],
+            )
+        })
+        .await
+    }
+
     async fn tenant(&mut self, id: TenantId) -> Result<Option<Tenant>> {
         self.read(move |db| {
             get(

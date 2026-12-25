@@ -4,6 +4,7 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
+use crate::clock::Timeout;
 use crate::text::{normalize, walk};
 
 /// Version of these rules together with those of [crate::text]. A change to either needs
@@ -19,20 +20,40 @@ pub const CANDIDATES: usize = 5;
 /// The text is normalized once for all quotes. A place covers whole characters of the
 /// original, so it can begin before the quote where one character stands for several.
 ///
+/// # Arguments
+///
+/// * `text` - The extracted text.
+/// * `quotes` - What to look for.
+/// * `limit` - The most places to report for one quote.
+/// * `check` - Called before each pass over the text, to stop work nobody waits for.
+///
+/// # Errors
+///
+/// Returns the Timeout of `check`.
+///
 /// # Examples
 ///
 /// ```
 /// use tuskdb_common::anchoring::find;
 ///
 /// let text = "We target 450\nWh/kg cells.";
-/// assert_eq!(find(text, &["450 Wh/kg", "500 Wh/kg"], 2), [vec![10..19], vec![]]);
+/// let found = find(text, &["450 Wh/kg", "500 Wh/kg"], 2, || Ok(()));
+/// assert_eq!(found, Ok(vec![vec![10..19], vec![]]));
 /// ```
-pub fn find(text: &str, quotes: &[&str], limit: usize) -> Vec<Vec<Range<usize>>> {
+pub fn find(
+    text: &str,
+    quotes: &[&str],
+    limit: usize,
+    check: impl Fn() -> Result<(), Timeout>,
+) -> Result<Vec<Vec<Range<usize>>>, Timeout> {
+    check()?;
     let normal = normalize(text);
-    let found: Vec<_> = quotes
-        .iter()
-        .map(|quote| places(&normal, normalize(quote).trim(), limit))
-        .collect();
+    let mut found = Vec::with_capacity(quotes.len());
+    for quote in quotes {
+        check()?;
+        found.push(places(&normal, normalize(quote).trim(), limit));
+    }
+    check()?;
     let bounds = found.iter().flatten();
     let mut starts: BTreeMap<_, _> = bounds.clone().map(|place| (place.start, 0)).collect();
     let mut ends: BTreeMap<_, _> = bounds.map(|place| (place.end, 0)).collect();
@@ -54,7 +75,7 @@ pub fn find(text: &str, quotes: &[&str], limit: usize) -> Vec<Vec<Range<usize>>>
         places.dedup();
         places
     };
-    found.into_iter().map(original).collect()
+    Ok(found.into_iter().map(original).collect())
 }
 
 fn places(text: &str, quote: &str, limit: usize) -> Vec<Range<usize>> {
@@ -78,8 +99,12 @@ fn places(text: &str, quote: &str, limit: usize) -> Vec<Range<usize>> {
 mod tests {
     use super::*;
 
+    fn all(text: &str, quotes: &[&str], limit: usize) -> Vec<Vec<Range<usize>>> {
+        find(text, quotes, limit, || Ok(())).expect("no deadline")
+    }
+
     fn passages<'a>(text: &'a str, quote: &str) -> Vec<&'a str> {
-        let places = find(text, &[quote], 10).remove(0);
+        let places = all(text, &[quote], 10).remove(0);
         places.into_iter().map(|place| &text[place]).collect()
     }
 
@@ -106,11 +131,26 @@ mod tests {
     #[test]
     fn every_place_counts_up_to_the_limit() {
         assert_eq!(
-            find("aaaa", &["aa", "aaaa", "b"], 9),
+            all("aaaa", &["aa", "aaaa", "b"], 9),
             [vec![0..2, 1..3, 2..4], vec![0..4], vec![]]
         );
-        assert_eq!(find("aaaa", &["a"], 2), [vec![0..1, 1..2]]);
+        assert_eq!(all("aaaa", &["a"], 2), [vec![0..1, 1..2]]);
         // Three normalized dots come from one character, which is one place.
-        assert_eq!(find("so\u{2026}", &["."], 9), [vec![2..5]]);
+        assert_eq!(all("so\u{2026}", &["."], 9), [vec![2..5]]);
+    }
+
+    #[test]
+    fn a_search_stops_between_quotes() {
+        let checks = std::cell::Cell::new(0);
+        let check = || {
+            checks.set(checks.get() + 1);
+            if checks.get() > 3 {
+                Err(Timeout)
+            } else {
+                Ok(())
+            }
+        };
+        assert_eq!(find("text", &["t"; 1000], 1, check), Err(Timeout));
+        assert_eq!(checks.get(), 4);
     }
 }

@@ -1,6 +1,7 @@
 //! Entries by name.
 
 use tuskdb_blob::traits::BlobStore;
+use tuskdb_common::clock::Clock;
 use tuskdb_common::model::Deadline;
 use tuskdb_contracts::v1::{ErrorKind, Member, ResolveRequest, ResolveResponse};
 use tuskdb_store::model::{Entry, EntryRef, Row, VersionedRow};
@@ -25,7 +26,7 @@ pub(super) fn member(row: &VersionedRow) -> Result<(Member, &Entry), Failure> {
     Ok((member, entry))
 }
 
-impl<M: Metadata, B: BlobStore> Service<M, B> {
+impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
     pub(super) async fn name(
         &self,
         permit: Permit<ResolveRequest>,

@@ -544,7 +544,7 @@ POST /v1/commit
 
 - `tuskdb-server operator-key`, run on the server itself, prints a new operator key. The first run also creates the reserved tenant and its account. It needs no key, because whoever can run it can already read the database file or its password. It is also the way back in after the key is lost or the account was closed. For a tenant, `issue_admin_key` is.
 - An operator key may call `manage_tenant` and `truncate_history`, which name the tenant they act on. Any other key gets `permission_denied` for them, a tenant's administrator included.
-- A key belongs to one tenant, so an operator key reads no page, source or history of another tenant. Creating a tenant returns the key of its first administrator, once. If that answer is lost, or a tenant has lost all its keys, `issue_admin_key` opens another administrator account in it and returns its key, once. That is a commit in the tenant’s own history, so its members can see it.
+- A key belongs to one tenant, so an operator key reads no page, source or history of another tenant. Creating a tenant returns the key of its first administrator, once. If that answer is lost, or a tenant has lost all its keys, `issue_admin_key` opens another administrator account in it and returns its key, once. If TuskDB stopped halfway through a creation, a retry finishes it, unless the tenant was deleted meanwhile: then the retry gets `invalid_update` and the tenant stays as it is. Opening an account is a commit in the tenant’s own history, so its members can see it.
 
 The admin API manages tenants and what lives in their control plane. Changes to a tenant’s schemas and settings are commits in that tenant’s history, so they are ordered with the writes they govern and appear in the feed.
 

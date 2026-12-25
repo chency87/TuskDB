@@ -1,15 +1,18 @@
 //! The control plane from an empty database, with real API keys.
 
+use std::cell::Cell;
 use std::num::NonZeroU32;
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
+use futures_util::FutureExt;
 use prost::Message;
 use serde_json::{Value, json};
 use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{Deadline, Seq, TenantId};
+use tuskdb_common::model::{Deadline, Name, Seq, TenantId};
 use tuskdb_contracts::v1::{
     CaptureRequest, CaptureResponse, ChangeCatalogRequest, ChangeCatalogResponse, CommitResponse,
     ErrorKind, GetSettingRequest, ManageTenantRequest, ManageTenantResponse, SubscribeResponse,
@@ -23,7 +26,7 @@ use tuskdb_security::auth::{ApiKeys, Credential, Secret};
 use tuskdb_sim::{SimClock, blobs, metadata};
 use tuskdb_store::feed::OutboxReader;
 use tuskdb_store::model::RowChange;
-use tuskdb_store::traits::{CommitTx, MetadataStore};
+use tuskdb_store::traits::{CommitTx, MetadataStore, SnapshotStore};
 use uuid::Uuid;
 
 const DAY: Duration = Duration::from_secs(24 * 3_600);
@@ -49,7 +52,13 @@ fn next_id() -> Uuid {
     Uuid::from_u128(number().into())
 }
 
+thread_local! {
+    /// Stop the process where it makes the next key. Each test has a thread of its own.
+    static CRASH: Cell<bool> = const { Cell::new(false) };
+}
+
 fn next_secret() -> Secret {
+    assert!(!CRASH.take(), "the process died");
     let mut secret = [7; 32];
     secret[..8].copy_from_slice(&number().to_be_bytes());
     secret.into()
@@ -686,4 +695,45 @@ async fn the_operator_reopens_a_tenant_that_lost_its_keys() {
     late["idempotency_key"] = "late".into();
     let refused = world.manage(&operator, late).await;
     assert_eq!(kind(refused), ErrorKind::InvalidUpdate);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_interrupted_creation_is_finished_unless_the_tenant_was_deleted() {
+    let world = world().await;
+    let operator = world.operator().await;
+    for deleted in [false, true] {
+        let mut request = create("acme");
+        request["idempotency_key"] = format!("create-{deleted}").into();
+        CRASH.set(true);
+        let died = AssertUnwindSafe(world.manage(&operator, request.clone()));
+        assert!(died.catch_unwind().await.is_err());
+        let mut tx = world
+            .store
+            .begin(TenantId::OPERATOR, world.deadline())
+            .await
+            .expect("begin");
+        tx.lock_head().await.expect("operator head");
+        let acme = Name::new("acme").expect("name");
+        let id = tx.tenant_named(&acme).await.expect("lookup");
+        let id = id.expect("the tenant is listed");
+        drop(tx);
+        let delete = json!({ "delete": id.0 });
+        if deleted {
+            world.manage(&operator, delete).await.expect("delete");
+            let late = world.manage(&operator, request).await;
+            assert_eq!(kind(late), ErrorKind::InvalidUpdate);
+            let head = world.store.applied_head(id, world.deadline()).await;
+            assert_eq!(head, Ok(None));
+        } else {
+            let made = world.manage(&operator, request.clone()).await;
+            let made = made.expect("retry");
+            assert_eq!(made.tenant_id, id.0.to_string());
+            let admin = made.admin_key.expect("first key");
+            world.change(&admin, page()).await.expect("kind");
+            world.manage(&operator, delete).await.expect("delete");
+            // A creation that was finished keeps its answer.
+            let again = world.manage(&operator, request).await.expect("retry");
+            assert_eq!((again.state.as_str(), again.admin_key), ("active", None));
+        }
+    }
 }

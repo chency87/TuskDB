@@ -72,8 +72,9 @@ fn direct(entry: EntryId) -> Resolved {
     }
 }
 
+// One budget covers a whole check, which takes a minute on the slowest driver.
 fn deadline(clock: &impl Clock) -> Deadline {
-    Deadline(clock.now() + Duration::from_secs(60))
+    Deadline(clock.now() + Duration::from_secs(300))
 }
 
 fn name(value: &str) -> Name {

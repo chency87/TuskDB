@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 
 use prost::Message;
 use tuskdb_blob::traits::BlobStore;
+use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Deadline, EntryId, RepresentationId};
 use tuskdb_contracts::v1::{
     self, BlockRange, ErrorKind, ReadOptions, ReadRequest, ReadResponse, TextLayout,
@@ -88,7 +89,7 @@ impl Ask {
     }
 }
 
-impl<M: Metadata, B: BlobStore> Service<M, B> {
+impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
     pub(super) async fn open(
         &self,
         permit: Permit<ReadRequest>,
@@ -117,7 +118,7 @@ impl<M: Metadata, B: BlobStore> Service<M, B> {
             blocks: blocks.collect(),
             ..ReadResponse::default()
         };
-        let library = Library::new(&*self.store, &*self.blobs, self.limits.bytes);
+        let library = Library::new(&*self.store, &*self.blobs, &self.clock, self.limits.bytes);
         if let Some(key) = found.body.filter(|_| ask.wants(Part::Body)) {
             response.body = Some(library.whole(&key, d).await?.into());
         }
@@ -194,7 +195,7 @@ impl<M: Metadata, B: BlobStore> Service<M, B> {
     async fn texts(
         &self,
         read: Read<'_>,
-        library: &Library<'_, M, B>,
+        library: &Library<'_, M, B, C>,
         (ask, used): (&Ask, &Revision),
         d: Deadline,
     ) -> Result<Vec<v1::Representation>, Failure> {

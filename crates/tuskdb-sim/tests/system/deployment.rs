@@ -99,7 +99,7 @@ pub struct Deployment<M> {
     pub blobs: Arc<Blobs>,
     commits: commit::Service<M, Blobs, SystemClock, Ids>,
     control: control::Service<M, SystemClock, Ids, fn() -> Secret>,
-    queries: query::Service<M, Blobs>,
+    queries: query::Service<M, Blobs, SystemClock>,
     gate: Gate<ApiKeys<Arc<M>, SystemClock>, SystemClock>,
     /// Every operation, and every kind of change, that has succeeded.
     used: Mutex<BTreeSet<String>>,
@@ -121,7 +121,12 @@ impl<M: Metadata> Deployment<M> {
                 CommitLimits::default(),
             ),
             control: control::Service::new(store.clone(), SystemClock, next_id, next_secret),
-            queries: query::Service::new(store.clone(), blobs.clone(), QueryLimits::default()),
+            queries: query::Service::new(
+                store.clone(),
+                blobs.clone(),
+                SystemClock,
+                QueryLimits::default(),
+            ),
             gate: Gate::new(
                 ApiKeys::new(store.clone(), SystemClock),
                 RateLimit::new(SystemClock, rate),

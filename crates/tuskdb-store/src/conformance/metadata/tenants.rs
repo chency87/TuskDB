@@ -242,7 +242,7 @@ pub(super) async fn lifecycle(store: &impl Provider, d: Deadline) {
 
         let mut tx = store.begin(TenantId::OPERATOR, d).await.expect("begin");
         tx.lock_head().await.expect("operator head");
-        assert_eq!(tx.tenant(MANAGED).await, Ok(Some(tenant)));
+        assert_eq!(tx.tenant(MANAGED).await, Ok(Some(tenant.clone())));
         // Another tenant can take the name of one that is being deleted.
         let named = (state != TenantState::Deleting).then_some(MANAGED);
         assert_eq!(tx.tenant_named(&name("managed")).await, Ok(named));
@@ -258,6 +258,7 @@ pub(super) async fn lifecycle(store: &impl Provider, d: Deadline) {
         let mut tx = store.begin(MANAGED, d).await.expect("begin");
         assert_eq!(tx.lock_head().await, Ok(Seq(2)));
         assert_eq!(tx.access(AUTHOR).await, Ok(open.then(access)));
+        assert_eq!(tx.listed().await, Ok(Some(tenant)));
         assert_eq!(tx.label_used(&name("public")).await, Ok(true));
         assert_eq!(tx.label_used(&name("restricted")).await, Ok(false));
     }

@@ -3,6 +3,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tuskdb_blob::traits::BlobStore;
+use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Deadline, Name};
 use tuskdb_common::query::{EntryQuery, Field, Selection};
 use tuskdb_contracts::v1::{self, AvailableField, Child, ErrorKind, Member, QueryResponse, child};
@@ -41,7 +42,7 @@ fn resume<K>(
     })
 }
 
-impl<M: Metadata, B: BlobStore> Service<M, B> {
+impl<M: Metadata, B: BlobStore, C: Clock> Service<M, B, C> {
     pub(super) async fn select(
         &self,
         permit: Permit<v1::EntryQuery>,

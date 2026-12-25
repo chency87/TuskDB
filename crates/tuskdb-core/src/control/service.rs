@@ -359,7 +359,8 @@ where
     }
 
     /// Open an administrator account in a tenant, in a commit of that tenant. For a new
-    /// tenant it is the first one. Returns None if this request already did it.
+    /// tenant it is the first one. Returns None if this request already did it. A tenant can
+    /// have been deleted since the request was recorded, and then gets no account.
     async fn add_administrator(
         &self,
         tenant: TenantId,
@@ -373,6 +374,10 @@ where
             let head = tx.lock_head().await?;
             if origin.replay(&mut tx).await?.is_some() {
                 return Ok(None);
+            }
+            let known = tx.listed().await?.ok_or(ErrorKind::Internal)?;
+            if known.state == TenantState::Deleting {
+                return Err(ErrorKind::InvalidUpdate.into());
             }
             if tx.catalog_version().await? != catalog.version {
                 continue;
