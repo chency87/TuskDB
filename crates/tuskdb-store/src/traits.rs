@@ -14,11 +14,10 @@ use tuskdb_common::model::{
 use tuskdb_common::query::EntryQuery;
 use tuskdb_security::policy::{Access, Denied};
 
-use crate::feed::ChangeEvent;
 use crate::model::{
-    AnchorInput, AnchorScope, Catalog, CatalogVersion, Citation, CommitRecord, ComparisonKey,
-    CountedValue, Described, EntryRef, FieldName, IdempotencyKey, Listing, Page, PageRequest,
-    Relation, Representation, RepresentationKey, Resolved, Revision, RowChange, RowKey, SessionRow,
+    AnchorInput, AnchorScope, Catalog, Citation, CommitRecord, ComparisonKey, CountedValue,
+    Described, EntryRef, FieldName, IdempotencyKey, Listing, Page, PageRequest, Relation,
+    Representation, RepresentationKey, Resolved, Revision, RowChange, RowKey, SessionRow,
     StoredOutcome, Tenant, Texts, VersionedRow,
 };
 
@@ -34,9 +33,6 @@ pub enum StoreError {
     /// A row or transaction invariant failed.
     #[error("metadata constraint violation")]
     Constraint,
-    /// Retry under the lock and compare principal and request hash.
-    #[error("idempotency key already recorded")]
-    DuplicateRequest,
     /// Missing, expired or closed session.
     #[error("session expired")]
     SessionExpired,
@@ -156,15 +152,17 @@ pub trait MetadataStore: Send + Sync + 'static {
     fn finish_delete(&self, key: BlobKey, d: Deadline) -> impl Operation<()>;
 }
 
-/// A single commit or a single unchanged result. An invalid sequence or incomplete
-/// transaction must fail without publication. Drop the transaction on any error.
+/// One write of a tenant, from its lock to its end. It ends with [CommitTx::publish] or
+/// [CommitTx::save_outcome], which take it. Dropping it changes nothing.
+///
+/// Whoever holds it decides from what it reads here, and nothing it read can change before
+/// the end. So the store does not repeat the decisions. It checks what no caller looks up:
+/// that a commit follows the last one, that its rows fit together, and what its keys refuse.
 pub trait CommitTx: Send + Sized {
     /// Serialize this tenant until commit or drop, returning the last published sequence.
     fn lock_head(&mut self) -> impl Operation<Seq>;
     /// Check both outcome namespaces again under serialization.
     fn prior_outcome(&mut self, key: &IdempotencyKey) -> impl Operation<Option<StoredOutcome>>;
-    /// Stage an unchanged result without history or an event.
-    fn record_noop(&mut self, outcome: &StoredOutcome) -> impl Operation<()>;
     /// Hold the live lease against refresh and close until the transaction finishes.
     fn lock_session(&mut self, caller: &Caller, id: SessionId) -> impl Operation<SessionRow>;
     /// Return the latest conflicting sequence per key after base. Only the own commits
@@ -217,20 +215,19 @@ pub trait CommitTx: Send + Sized {
     fn tenant_named(&mut self, name: &Name) -> impl Operation<Option<TenantId>>;
     /// Return whether an entry, live or deleted, has this current label.
     fn label_used(&mut self, label: &Name) -> impl Operation<bool>;
-    /// Read the locked catalog version.
-    fn catalog_version(&mut self) -> impl Operation<CatalogVersion>;
-    /// Reserve eligible addresses against collection until publication or drop.
-    fn reserve_blobs(&mut self, keys: &[BlobKey]) -> impl Operation<()>;
-    /// Stage a unique retry outcome and its immutable commit record.
-    fn put_commit(&mut self, record: &CommitRecord) -> impl Operation<()>;
-    /// Apply a collapsed batch to the private transaction. Reject duplicate final keys.
-    fn write(&mut self, seq: Seq, changes: &[RowChange]) -> impl Operation<()>;
-    /// Stage exactly one matching event for this commit.
-    fn append_outbox(&mut self, event: &ChangeEvent) -> impl Operation<()>;
-    /// Advance by exactly one sequence after staging the event.
-    fn advance_head(&mut self, seq: Seq) -> impl Operation<()>;
-    /// Publish all changes atomically or fail. A lost acknowledgement is retried by key.
-    fn commit(self) -> impl Operation<()>;
+    /// Read the current definitions.
+    fn catalog(&mut self) -> impl Operation<Arc<Catalog>>;
+    /// Write a commit with its rows and its one event, all or nothing. A lost
+    /// acknowledgement is retried by key. MissingBlob means that a row names bytes that were
+    /// never uploaded, or whose deletion has started.
+    fn publish(
+        self,
+        record: CommitRecord,
+        changes: Vec<RowChange>,
+        event: Arc<[u8]>,
+    ) -> impl Operation<()>;
+    /// Keep the answer to a request that changed nothing, without history or an event.
+    fn save_outcome(self, outcome: StoredOutcome) -> impl Operation<()>;
 }
 
 /// Current control-plane reads, independent of the data snapshot.

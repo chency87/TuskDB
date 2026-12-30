@@ -9,7 +9,7 @@ use sha2::{Digest, Sha256};
 use tuskdb_common::clock::{Clock, Timeout};
 use tuskdb_common::model::{BlobKey, Deadline, TenantId};
 
-use crate::traits::{BlobError, BlobPrefix, BlobStore, PutOutcome, bytes};
+use crate::traits::{BlobError, BlobStore, PutOutcome, bytes};
 
 const BODY: &[u8] = b"a\0\xffz";
 const LEN: u64 = BODY.len() as u64;
@@ -77,8 +77,6 @@ pub async fn blob_store(
     d: Deadline,
 ) {
     assert_ne!(tenant, other);
-    let caps = store.capabilities();
-    assert_eq!(caps.validate(), Ok(()));
     let key = address(tenant, BODY);
     let other_key = address(other, BODY);
     let expired = Deadline(clock.now());
@@ -101,17 +99,15 @@ pub async fn blob_store(
         store.put_if_absent(&key, bytes(BODY), LEN, d).await,
         Ok(PutOutcome::Present)
     );
-    if caps.range_get {
-        assert_eq!(
-            read(store, &key, Some(1..3), d).await.as_deref(),
-            Ok(&BODY[1..3])
-        );
-        assert_eq!(read(store, &key, Some(LEN..LEN), d).await, Ok(Vec::new()));
-        assert_eq!(
-            read(store, &key, Some(0..LEN + 1), d).await,
-            Err(BlobError::Range)
-        );
-    }
+    assert_eq!(
+        read(store, &key, Some(1..3), d).await.as_deref(),
+        Ok(&BODY[1..3])
+    );
+    assert_eq!(read(store, &key, Some(LEN..LEN), d).await, Ok(Vec::new()));
+    assert_eq!(
+        read(store, &key, Some(0..LEN + 1), d).await,
+        Err(BlobError::Range)
+    );
     assert_eq!(
         store.put_if_absent(&other_key, bytes(BODY), LEN, d).await,
         Ok(PutOutcome::Created)
@@ -122,14 +118,11 @@ pub async fn blob_store(
         Ok(PutOutcome::Created)
     );
     assert_eq!(read(store, &empty, None, d).await, Ok(Vec::new()));
-    let prefix = BlobPrefix {
-        tenant,
-        digest: key.sha256[..2].to_vec(),
-    };
-    assert_eq!(
-        store.list(&prefix, d).try_collect::<Vec<_>>().await,
-        Ok(vec![key])
-    );
+    let mut listed: Vec<_> = store.list(tenant, d).try_collect().await.expect("listing");
+    listed.sort_by_key(|listed| listed.sha256);
+    let mut stored = vec![key, empty];
+    stored.sort_by_key(|stored| stored.sha256);
+    assert_eq!(listed, stored);
     assert_eq!(
         store.delete(&key, expired).await,
         Err(BlobError::Timeout(Timeout))

@@ -16,8 +16,10 @@ use crate::model::{
 };
 use crate::traits::{CommitTx, Read, StoreError};
 
-use super::tenants::{commit, commit_blobs, member};
-use super::{AUTHOR, PAGE, Provider, SOURCE, deadline, evidence, name, put, record, setup, source};
+use super::tenants::{commit, member};
+use super::{
+    AUTHOR, PAGE, Provider, SOURCE, deadline, end, evidence, name, put, record, setup, source,
+};
 
 const ANCHORING: TenantId = TenantId(Uuid::from_u128(34));
 // More than one page of an erasure.
@@ -122,8 +124,7 @@ async fn missing(
 async fn refused(store: &impl Provider, n: u64, change: RowChange, d: Deadline) {
     let mut tx = store.begin(ANCHORING, d).await.expect("begin");
     assert_eq!(tx.lock_head().await, Ok(Seq(n - 1)));
-    tx.put_commit(&record(n)).await.expect("stage history");
-    let result = tx.write(Seq(n), std::slice::from_ref(&change)).await;
+    let result = end(tx, record(n), std::slice::from_ref(&change)).await;
     assert_eq!(result, Err(StoreError::Constraint), "{change:?}");
 }
 
@@ -150,7 +151,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
         .chain(anchors);
     let changes = changes.collect::<Vec<_>>();
     commit(store, ANCHORING, 1, &setup(), d).await;
-    commit_blobs(store, ANCHORING, 2, (&changes, &blobs), d).await;
+    commit(store, ANCHORING, 2, &changes, d).await;
 
     // A later revision alone leaves nothing to compare. Its text does.
     let revision = put(Row::Revision(Revision {
@@ -162,7 +163,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
         captured: SystemTime::UNIX_EPOCH,
         captured_by: AUTHOR,
     }));
-    commit_blobs(store, ANCHORING, 3, (&[revision], &[RAW]), d).await;
+    commit(store, ANCHORING, 3, &[revision], d).await;
     assert!(missing(store, 3, &All, "1", d).await.is_empty());
     let text = put(Row::Representation(Representation {
         id: RepresentationId(Uuid::from_u128(2)),
@@ -176,7 +177,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
         layout: None,
         extracted: Default::default(),
     }));
-    commit_blobs(store, ANCHORING, 4, (&[text], &[TEXT]), d).await;
+    commit(store, ANCHORING, 4, &[text], d).await;
     let all = ids.collect::<Vec<_>>();
     let made = |id| Text(RepresentationId(Uuid::from_u128(id)));
     let one = |id| One(AnchorId(Uuid::from_u128(id)));

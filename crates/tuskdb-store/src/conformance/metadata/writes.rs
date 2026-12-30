@@ -5,7 +5,7 @@ use std::time::Duration;
 use futures_util::FutureExt;
 use tuskdb_common::clock::{Clock, Timeout};
 use tuskdb_common::model::{
-    BlobKey, BlockId, ConflictKey, CredentialId, Deadline, PrincipalId, Seq, SessionId,
+    BlobKey, BlockId, CommitRef, ConflictKey, CredentialId, Deadline, PrincipalId, Seq, SessionId,
 };
 use uuid::Uuid;
 
@@ -14,7 +14,7 @@ use crate::traits::{CommitTx, StoreError};
 
 use super::{
     AUTHOR, CREDENTIAL, HOUR, OTHER, PAGE, Provider, SOURCE, TENANT, caller, catalog, deadline,
-    event, locked, name, noop, page, put, record, source, version,
+    end, locked, name, noop, page, put, record, source, version,
 };
 
 pub(super) async fn competing_writers(store: &impl Provider, clock: &impl Clock) {
@@ -25,13 +25,12 @@ pub(super) async fn competing_writers(store: &impl Provider, clock: &impl Clock)
     );
     let mut winner = store.begin(OTHER, d).await.expect("second tenant");
     assert_eq!(winner.lock_head().await, Ok(Seq(0)));
-    winner.record_noop(&noop()).await.expect("unchanged write");
     let mut retry = store.begin(OTHER, d).await.expect("competing retry");
     {
         // Poll once to establish contention without assuming task scheduling or sleeping.
         let mut waiting = pin!(retry.lock_head());
         assert!(waiting.as_mut().now_or_never().is_none());
-        winner.commit().await.expect("winner publishes");
+        winner.save_outcome(noop()).await.expect("winner publishes");
         assert_eq!(waiting.await, Ok(Seq(0)));
     }
     assert_eq!(retry.prior_outcome(&noop().key).await, Ok(Some(noop())));
@@ -49,7 +48,7 @@ pub(super) async fn retry_and_conflicts(store: &impl Provider, d: Deadline) {
         tx.prior_outcome(&result.key).await,
         Ok(Some(result.clone()))
     );
-    assert_eq!(tx.catalog_version().await, Ok(CatalogVersion(1)));
+    assert_eq!(tx.catalog().await, Ok(Arc::new(catalog())));
     assert_eq!(tx.name_owner(&name("report")).await, Ok(None));
     assert_eq!(tx.name_owner(&name("revised")).await, Ok(Some(SOURCE)));
     assert_eq!(
@@ -84,18 +83,12 @@ pub(super) async fn retry_and_conflicts(store: &impl Provider, d: Deadline) {
 
     let mut unchanged = noop();
     unchanged.key = result.key;
-    assert_eq!(
-        tx.record_noop(&unchanged).await,
-        Err(StoreError::DuplicateRequest)
-    );
-    drop(tx);
-    let mut tx = locked(store, 4, d).await;
+    let repeated = tx.save_outcome(unchanged).await;
+    assert_eq!(repeated, Err(StoreError::Constraint));
     let mut duplicate = record(5);
     duplicate.outcome.key = noop().key;
-    assert_eq!(
-        tx.put_commit(&duplicate).await,
-        Err(StoreError::DuplicateRequest)
-    );
+    let repeated = end(locked(store, 4, d).await, duplicate, &[]).await;
+    assert_eq!(repeated, Err(StoreError::Constraint));
 }
 
 pub(super) async fn leases(store: &impl Provider, id: SessionId, clock: &impl Clock) {
@@ -136,46 +129,45 @@ pub(super) async fn leases(store: &impl Provider, id: SessionId, clock: &impl Cl
 }
 
 pub(super) async fn constraints(store: &impl Provider, d: Deadline) {
-    let mut gap = locked(store, 4, d).await;
+    let refused = async |record, changes: &[RowChange]| {
+        let tx = locked(store, 4, d).await;
+        end(tx, record, changes).await.expect_err("refused")
+    };
     let mut skipped = record(6);
     skipped.base = Seq(4);
-    assert_eq!(gap.put_commit(&skipped).await, Err(StoreError::Constraint));
+    assert_eq!(refused(skipped, &[]).await, StoreError::Constraint);
+    let mut ahead = record(5);
+    ahead.base = Seq(5);
+    assert_eq!(refused(ahead, &[]).await, StoreError::Constraint);
+    let mut reused = record(5);
+    reused.outcome.commit = record(4)
+        .outcome
+        .commit
+        .map(|at| CommitRef { seq: Seq(5), ..at });
+    assert_eq!(refused(reused, &[]).await, StoreError::Constraint);
     // Own commits exist only within a session.
     let mut unowned = record(5);
     unowned.base = Seq(2);
     unowned.seen_own = vec![Seq(4)];
-    assert_eq!(gap.put_commit(&unowned).await, Err(StoreError::Constraint));
-    drop(gap);
+    assert_eq!(refused(unowned, &[]).await, StoreError::Constraint);
 
-    let mut tx = locked(store, 4, d).await;
-    tx.put_commit(&record(5)).await.expect("stage new record");
-    tx.write(Seq(5), &[put(Row::Alias(name("draft"), PAGE))])
-        .await
-        .expect("stage alias");
-    assert_eq!(
-        tx.append_outbox(&event(6)).await,
-        Err(StoreError::Constraint)
-    );
-    drop(tx);
-
-    let mut incomplete = locked(store, 4, d).await;
-    incomplete
-        .put_commit(&record(5))
-        .await
-        .expect("stage record only");
-    assert_eq!(incomplete.commit().await, Err(StoreError::Constraint));
-
-    // A body that no reservation protects from collection cannot be referenced (I1).
-    let mut unreserved = locked(store, 4, d).await;
-    unreserved
-        .put_commit(&record(5))
-        .await
-        .expect("stage record");
-    assert_eq!(
-        unreserved.write(Seq(5), &[put(Row::Entry(page(4)))]).await,
-        Err(StoreError::MissingBlob)
-    );
-    drop(unreserved);
+    // A body cannot be referenced unless its upload was recorded, in this tenant (I1).
+    let body = page(4).body.expect("body");
+    for missing in [
+        BlobKey {
+            sha256: [77; 32],
+            ..body
+        },
+        BlobKey {
+            tenant: OTHER,
+            ..body
+        },
+    ] {
+        let mut page = page(4);
+        page.body = Some(missing);
+        let error = refused(record(5), &[put(Row::Entry(page))]).await;
+        assert_eq!(error, StoreError::MissingBlob);
+    }
 
     let mut foreign = locked(store, 4, d).await;
     let mut stranger = caller();
@@ -214,11 +206,7 @@ pub(super) async fn constraints(store: &impl Provider, d: Deadline) {
         ],
     ];
     for batch in batches {
-        let mut tx = locked(store, 4, d).await;
-        tx.put_commit(&record(5))
-            .await
-            .expect("key available after rollback");
-        assert_eq!(tx.write(Seq(5), &batch).await, Err(StoreError::Constraint));
+        assert_eq!(refused(record(5), &batch).await, StoreError::Constraint);
     }
     assert_eq!(store.catalog(TENANT, d).await, Ok(Arc::new(catalog())));
     assert_eq!(
@@ -245,9 +233,8 @@ pub(super) async fn collection(store: &impl Provider, clock: &impl Clock) {
         store.finish_delete(key, d).await,
         Err(StoreError::Constraint)
     );
-    let mut tx = locked(store, 4, d).await;
-    tx.reserve_blobs(&[key]).await.expect("pin pending upload");
-    // A collector may wait or skip locked rows. Neither may claim a reserved object.
+    let tx = locked(store, 4, d).await;
+    // A collector waits for a commit, which may be about to name the object.
     let pending = store.claim_blob(key, HOUR, d).now_or_never();
     assert!(pending.is_none() || pending == Some(Ok(false)));
     drop(tx);
@@ -255,9 +242,11 @@ pub(super) async fn collection(store: &impl Provider, clock: &impl Clock) {
     assert_eq!(store.claim_blob(key, Duration::ZERO, d).await, Ok(true));
     assert_eq!(store.claim_blob(key, HOUR, d).await, Ok(true));
     assert_eq!(store.claim_blob(key, HOUR, d).await, Ok(false));
-    let mut tx = locked(store, 4, d).await;
-    assert_eq!(tx.reserve_blobs(&[key]).await, Err(StoreError::MissingBlob));
-    drop(tx);
+    let mut claimed = page(4);
+    claimed.body = Some(key);
+    let tx = locked(store, 4, d).await;
+    let late = end(tx, record(5), &[put(Row::Entry(claimed))]).await;
+    assert_eq!(late, Err(StoreError::MissingBlob));
     store
         .finish_delete(key, d)
         .await
@@ -294,21 +283,11 @@ pub(super) async fn erase_versions(store: &impl Provider, clock: &impl Clock) {
     for (n, changes) in [(1, changes), (2, swap), (3, vec![RowChange::Erase(PAGE)])] {
         let mut tx = store.begin(OTHER, d).await.expect("begin");
         assert_eq!(tx.lock_head().await, Ok(Seq(n - 1)));
-        if n < 3 {
-            tx.reserve_blobs(&[body])
-                .await
-                .expect("reserve shared body");
-        } else {
+        if n == 3 {
             assert_eq!(tx.name_owner(&name("northwind")).await, Ok(Some(SOURCE)));
             assert_eq!(tx.name_owner(&name("report")).await, Ok(Some(PAGE)));
         }
-        tx.put_commit(&record(n)).await.expect("stage history");
-        tx.write(Seq(n), &changes).await.expect("write");
-        let mut envelope = event(n);
-        envelope.tenant = OTHER;
-        tx.append_outbox(&envelope).await.expect("outbox");
-        tx.advance_head(Seq(n)).await.expect("advance");
-        tx.commit().await.expect("publish");
+        end(tx, record(n), &changes).await.expect("publish");
         assert_eq!(store.claim_blob(body, HOUR, d).await, Ok(n == 3));
     }
     let mut tx = store

@@ -12,7 +12,7 @@ use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tuskdb_blob::object::ObjectBlobs;
-use tuskdb_blob::stages::{Layer, Verified, VerifyDigest};
+use tuskdb_blob::stages::Verified;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Deadline, SessionId};
 use tuskdb_contracts::v1::{ErrorKind, PutBlobStart};
@@ -109,7 +109,7 @@ impl<M: Metadata> Deployment<M> {
         let store = Arc::new(store);
         let location = format!("file://{}/blobs", files.display());
         let blobs = ObjectBlobs::open(&location, [], SystemClock).expect("blob directory");
-        let blobs = Arc::new(VerifyDigest.layer(blobs));
+        let blobs = Arc::new(Verified(blobs));
         let rate = NonZeroU32::new(100_000).expect("positive rate");
         Self {
             commits: commit::Service::new(

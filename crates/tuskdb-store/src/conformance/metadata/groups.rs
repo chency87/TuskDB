@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::traits::{Read, StoreError};
 
-use super::tenants::{commit, commit_blobs, first, member};
+use super::tenants::{commit, first, member};
 use super::{Provider, SOURCE, deadline, evidence, name, put, setup, source, uses};
 
 const GROUPED: TenantId = TenantId(Uuid::from_u128(39));
@@ -144,10 +144,10 @@ async fn seed(store: &impl Provider, clock: &impl Clock) {
         d,
     )
     .await;
-    commit_blobs(store, GROUPED, 3, (&rows, &blobs), d).await;
+    commit(store, GROUPED, 3, &rows, d).await;
     commit(store, GROUPED, 4, &links.map(put), d).await;
     let newer = [put(Row::Revision(newer))];
-    commit_blobs(store, GROUPED, 5, (&newer, &blobs[..1]), d).await;
+    commit(store, GROUPED, 5, &newer, d).await;
     commit(store, GROUPED, 6, &[put(Row::Comparison(compared))], d).await;
 }
 

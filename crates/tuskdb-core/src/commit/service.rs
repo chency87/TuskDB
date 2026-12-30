@@ -27,7 +27,7 @@ use super::upload::Stored;
 use crate::Metadata;
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::history::{ATTEMPTS, Entered, enter, next, same, stage};
+use crate::history::{Entered, enter, next, publish, same};
 use crate::quotes::{Passage, SourceRevision};
 use crate::snapshot::{Token, position};
 use crate::wire::commit;
@@ -156,13 +156,7 @@ where
             return Ok(replay(&plan, &outcome));
         }
         let prepared = self.prepare(&caller, plan, d).await?;
-        for _ in 0..ATTEMPTS {
-            let catalog = self.store.catalog(tenant, d).await?;
-            if let Some(response) = self.publish(&caller, &prepared, &catalog, d).await? {
-                return Ok(response);
-            }
-        }
-        Err(ErrorKind::Overloaded.into())
+        self.publish(&caller, &prepared, d).await
     }
 
     /// Read the caller's current access.
@@ -223,15 +217,14 @@ where
         })
     }
 
-    /// Decide and write under the head lock. Returns None if the catalog moved after it
-    /// was loaded. Every early return drops the transaction, which rolls it back.
+    /// Decide and write under the head lock. Every early return drops the transaction, which
+    /// rolls it back.
     async fn publish(
         &self,
         caller: &Caller,
         prepared: &Prepared,
-        catalog: &Catalog,
         d: Deadline,
-    ) -> Result<Option<CommitResponse>, Failure> {
+    ) -> Result<CommitResponse, Failure> {
         let plan = &prepared.plan;
         let request = (&plan.key, &plan.hash);
         let may = |caller: &Caller, access: Option<&Access>| authorize(caller, access, &plan.needs);
@@ -242,7 +235,7 @@ where
             prior,
         } = enter(&*self.store, caller, request, may, d).await?;
         if let Some(outcome) = prior {
-            return Ok(Some(replay(plan, &outcome)));
+            return Ok(replay(plan, &outcome));
         }
         if let Some(id) = prepared.session
             && tx.lock_session(caller, id).await?.base != prepared.base
@@ -250,10 +243,8 @@ where
             return Err(moved());
         }
         let rights = Rights::new(caller, access.as_ref());
-        if tx.catalog_version().await? != catalog.version {
-            return Ok(None);
-        }
-        let mut draft = Draft::new(catalog, &rights);
+        let catalog = tx.catalog().await?;
+        let mut draft = Draft::new(&catalog, &rights);
         let targets = self.load(&mut tx, prepared, &mut draft).await?;
         // Text that was there already is not a change, so it makes no commit.
         if targets
@@ -267,9 +258,9 @@ where
                 base: prepared.base,
                 results: results(plan, &targets),
             };
-            tx.record_noop(&outcome).await?;
-            tx.commit().await?;
-            return Ok(Some(respond(plan, &outcome, Vec::new())));
+            let response = respond(plan, &outcome, Vec::new());
+            tx.save_outcome(outcome).await?;
+            return Ok(response);
         }
         let mut citations = Vec::new();
         for entry in draft.replaced() {
@@ -277,18 +268,10 @@ where
         }
         let written = draft.finish(citations)?;
         let at = next(head, (self.ids)())?;
-        let record = self.record(caller, prepared, catalog, results(plan, &targets), at);
-        tx.reserve_blobs(&written.blobs).await?;
-        stage(
-            &mut tx,
-            caller.tenant,
-            &record,
-            &written.changes,
-            written.events,
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(Some(respond(plan, &record.outcome, written.warnings)))
+        let record = self.record(caller, prepared, &catalog, results(plan, &targets), at);
+        let response = respond(plan, &record.outcome, written.warnings);
+        publish(tx, caller.tenant, record, written.changes, written.events).await?;
+        Ok(response)
     }
 
     /// Find and authorize everything the commit names, apply the updates, then check

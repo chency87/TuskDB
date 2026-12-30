@@ -14,7 +14,7 @@ use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{BlobKey, Deadline, TenantId};
 use url::Url;
 
-use crate::traits::{BlobCaps, BlobError, BlobPrefix, BlobStore, ByteStream, PutOutcome};
+use crate::traits::{BlobError, BlobStore, ByteStream, PutOutcome};
 
 /// Bodies up to this size are sent whole, larger ones in parts of it. S3 accepts at most
 /// 10,000 parts, so the largest object is 80 GB.
@@ -203,16 +203,6 @@ fn failure(error: Error) -> BlobError {
 }
 
 impl<C: Clock> BlobStore for ObjectBlobs<C> {
-    fn capabilities(&self) -> BlobCaps {
-        BlobCaps {
-            exact_bytes: true,
-            atomic_put: true,
-            read_after_write: true,
-            range_get: true,
-            max_object_bytes: None,
-        }
-    }
-
     async fn put_if_absent(
         &self,
         key: &BlobKey,
@@ -282,25 +272,17 @@ impl<C: Clock> BlobStore for ObjectBlobs<C> {
 
     fn list(
         &self,
-        prefix: &BlobPrefix,
+        tenant: TenantId,
         d: Deadline,
     ) -> impl Stream<Item = Result<BlobKey, BlobError>> + Send {
-        let tenant = prefix.tenant;
-        // The first two bytes are directories. Any further ones narrow the names.
-        let directories = prefix
-            .digest
-            .iter()
-            .take(2)
-            .map(|byte| format!("{byte:02x}"));
-        let path = directories.fold(self.tenant(tenant), |path, part| path.join(part));
+        let path = self.tenant(tenant);
         let found = timed(self.clock.clone(), self.store.list(Some(&path)), d);
         found.filter_map(move |found| {
             let key = found.map(|found| {
                 let mut sha256 = [0; 32];
                 // A name that is no digest is an unfinished local upload.
                 hex::decode_to_slice(found.location.filename()?, &mut sha256).ok()?;
-                let key = BlobKey { tenant, sha256 };
-                sha256.starts_with(&prefix.digest).then_some(key)
+                Some(BlobKey { tenant, sha256 })
             });
             std::future::ready(key.transpose())
         })

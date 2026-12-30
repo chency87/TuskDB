@@ -338,20 +338,20 @@ async fn locked(store: &impl Provider, head: u64, d: Deadline) -> impl CommitTx 
     tx
 }
 
-async fn stage(tx: &mut impl CommitTx, record: &CommitRecord, changes: &[RowChange]) {
+/// Publish with the payload that [event] has at that position.
+async fn end(
+    tx: impl CommitTx,
+    record: CommitRecord,
+    changes: &[RowChange],
+) -> Result<(), StoreError> {
     let at = record.outcome.commit.expect("fixture creates a commit");
-    tx.put_commit(record).await.expect("stage history");
-    tx.write(at.seq, changes).await.expect("stage all rows");
-    tx.append_outbox(&event(at.seq.0))
-        .await
-        .expect("stage envelope");
-    tx.advance_head(at.seq).await.expect("advance exactly once");
+    let payload = event(at.seq.0).payload;
+    tx.publish(record, changes.to_vec(), payload).await
 }
 
 async fn publish(store: &impl Provider, n: u64, changes: &[RowChange], d: Deadline) {
-    let mut tx = locked(store, n - 1, d).await;
-    stage(&mut tx, &record(n), changes).await;
-    tx.commit().await.expect("publish complete transaction");
+    let tx = locked(store, n - 1, d).await;
+    end(tx, record(n), changes).await.expect("publish");
 }
 
 /// Add an active tenant to the operator's list, so that its principals have access.
@@ -367,16 +367,8 @@ pub async fn register(store: &impl Provider, tenant: TenantId, d: Deadline) {
     let next = tx.lock_head().await.expect("operator head").0 + 1;
     let mut record = record(next);
     record.catalog = CatalogVersion(0);
-    tx.put_commit(&record).await.expect("stage history");
     let changes = [RowChange::Tenant(tenant, active)];
-    tx.write(Seq(next), &changes).await.expect("stage tenant");
-    let event = ChangeEvent {
-        tenant: TenantId::OPERATOR,
-        ..event(next)
-    };
-    tx.append_outbox(&event).await.expect("stage envelope");
-    tx.advance_head(Seq(next)).await.expect("advance");
-    tx.commit().await.expect("publish tenant");
+    end(tx, record, &changes).await.expect("publish tenant");
 }
 
 /// Populate a fresh store with history, a session overlay, a no-op, a cursor and a
@@ -398,12 +390,7 @@ pub async fn seed(store: &impl Provider, clock: &impl Clock) -> SessionId {
         put(Row::Alias(name("latest"), SOURCE)),
         put(Row::Relation(uses())),
     ];
-    let mut tx = locked(store, 1, d).await;
-    tx.reserve_blobs(&[BODY])
-        .await
-        .expect("reserve pending body");
-    stage(&mut tx, &record(2), &initial).await;
-    tx.commit().await.expect("publish initial entries");
+    publish(store, 2, &initial, d).await;
 
     let lease = store
         .open_session(&caller(), Duration::from_secs(3600), d)
@@ -425,20 +412,17 @@ pub async fn seed(store: &impl Provider, clock: &impl Clock) -> SessionId {
         tx.lock_session(&caller(), lease.id).await,
         Ok(lease.clone())
     );
-    tx.reserve_blobs(&[BODY]).await.expect("reuse shared body");
     let own = CommitRecord {
         session: Some(lease.id),
         base: lease.base,
         ..record(4)
     };
-    stage(&mut tx, &own, &[put(Row::Entry(page(4)))]).await;
-    tx.commit().await.expect("publish map-only edit");
+    let edit = [put(Row::Entry(page(4)))];
+    end(tx, own, &edit).await.expect("publish map-only edit");
 
-    let mut tx = locked(store, 4, d).await;
-    tx.record_noop(&noop())
-        .await
-        .expect("stage unchanged outcome");
-    tx.commit().await.expect("save unchanged outcome");
+    let tx = locked(store, 4, d).await;
+    let saved = tx.save_outcome(noop()).await;
+    saved.expect("save unchanged outcome");
     let consumer = ConsumerName(name("index"));
     assert_eq!(
         store.acknowledge(TENANT, AUTHOR, &consumer, at(3), d).await,
@@ -486,16 +470,21 @@ pub async fn verify_reopened(store: &impl Provider, clock: &impl Clock, session:
     reads::outbox(store, d).await;
 }
 
-/// Stage a complete commit after [seed] and drop it before publication. The provider
-/// must then still satisfy [verify_reopened], including after closing and reopening.
+/// Start a commit after [seed] and drop it before publication, once unfinished and once with
+/// a row that is refused after others were written. The provider must then still satisfy
+/// [verify_reopened], including after closing and reopening.
 ///
 /// # Panics
-/// Panics on a failed staging step or if the dropped commit became visible.
+/// Panics if either commit became visible.
 pub async fn abandon(store: &impl Provider, clock: &impl Clock) {
     let d = deadline(clock);
-    let mut tx = locked(store, 4, d).await;
-    stage(&mut tx, &record(5), &[put(Row::Entry(source("abandoned")))]).await;
-    drop(tx);
+    drop(locked(store, 4, d).await);
+    let changes = [
+        put(Row::Entry(source("abandoned"))),
+        put(Row::Alias(name("northwind"), SOURCE)),
+    ];
+    let refused = end(locked(store, 4, d).await, record(5), &changes).await;
+    assert_eq!(refused, Err(StoreError::Constraint));
     assert_eq!(store.applied_head(TENANT, d).await, Ok(Some(at(4))));
 }
 
@@ -506,11 +495,10 @@ pub async fn abandon(store: &impl Provider, clock: &impl Clock) {
 /// Returns the provider's failure to publish.
 ///
 /// # Panics
-/// Panics on a failed staging step.
+/// Panics if the lock cannot be taken.
 pub async fn publish_next(store: &impl Provider, clock: &impl Clock) -> Result<(), StoreError> {
-    let mut tx = locked(store, 4, deadline(clock)).await;
-    stage(&mut tx, &record(5), &[put(Row::Entry(former()))]).await;
-    tx.commit().await
+    let tx = locked(store, 4, deadline(clock)).await;
+    end(tx, record(5), &[put(Row::Entry(former()))]).await
 }
 
 /// Extend [seed] with an entry published at commit 5 and merged into the page at

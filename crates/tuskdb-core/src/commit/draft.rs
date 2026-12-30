@@ -84,8 +84,6 @@ pub(super) struct Written {
     pub changes: Vec<RowChange>,
     pub events: Vec<Event>,
     pub warnings: Vec<String>,
-    /// Blobs the new rows reference, whether or not this commit brought them.
-    pub blobs: Vec<BlobKey>,
 }
 
 impl<'a> Draft<'a> {
@@ -302,7 +300,6 @@ impl<'a> Draft<'a> {
         for change in &self.changes {
             let entry = &change.after;
             check_schema(self.catalog, &mut checkers, entry, &mut written.warnings)?;
-            written.blobs.extend(entry.body);
             let event = entry_event(change.before.as_ref(), entry);
             written.events.push(event);
         }
@@ -320,8 +317,6 @@ impl<'a> Draft<'a> {
         let mut rows = Vec::with_capacity(self.changes.len());
         for (made, revision) in &self.texts {
             written.events.push(text_event(made, revision));
-            written.blobs.push(made.text);
-            written.blobs.extend(made.layout);
             rows.push(Row::Representation(made.clone()));
         }
         for (anchor, entry, block) in &self.anchors {

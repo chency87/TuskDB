@@ -14,7 +14,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use tuskdb_blob::traits::{BlobCaps, BlobError, BlobPrefix, BlobStore, ByteStream, PutOutcome};
+use tuskdb_blob::traits::{BlobError, BlobStore, ByteStream, PutOutcome};
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
     AnchorId, BlobKey, Caller, CommitId, CommitRef, CredentialId, Deadline, EntryId, GrantId,
@@ -34,7 +34,6 @@ use tuskdb_security::auth::{ApiKeys, Credential, issue};
 use tuskdb_security::policy::{Account, Fingerprint, Grant, IssuedCredential, Target};
 use tuskdb_sim::{SimClock, blobs, metadata};
 use tuskdb_store::conformance::metadata::register;
-use tuskdb_store::feed::ChangeEvent;
 use tuskdb_store::model::{
     Catalog, CatalogVersion, CitationState, CommitRecord, Entry, IdempotencyKey, KindDefinition,
     RelationDefinition, Representation, RepresentationKey, Revision, Row, RowChange, RowKey,
@@ -169,9 +168,6 @@ struct Broken<B> {
 }
 
 impl<B: BlobStore> BlobStore for Broken<B> {
-    fn capabilities(&self) -> BlobCaps {
-        self.inner.capabilities()
-    }
     async fn put_if_absent(
         &self,
         key: &BlobKey,
@@ -203,10 +199,10 @@ impl<B: BlobStore> BlobStore for Broken<B> {
     }
     fn list(
         &self,
-        prefix: &BlobPrefix,
+        tenant: TenantId,
         d: Deadline,
     ) -> impl Stream<Item = Result<BlobKey, BlobError>> + Send {
-        self.inner.list(prefix, d)
+        self.inner.list(tenant, d)
     }
 }
 
@@ -384,7 +380,7 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
             session: None,
             base: head,
             seen_own: vec![],
-            catalog: tx.catalog_version().await.expect("catalog version"),
+            catalog: tx.catalog().await.expect("catalog").version,
             created: self.clock.wall_time(),
             message: None,
             outcome: StoredOutcome {
@@ -398,26 +394,8 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
                 results: vec![],
             },
         };
-        let event = ChangeEvent {
-            tenant: TENANT,
-            at,
-            payload: [].into(),
-        };
-        let blobs = changes.iter().flat_map(|change| match change {
-            RowChange::Put(row) => match &**row {
-                Row::Revision(revision) => vec![revision.blob],
-                Row::Representation(made) => vec![made.text],
-                _ => vec![],
-            },
-            _ => vec![],
-        });
-        let blobs: Vec<_> = blobs.collect();
-        tx.reserve_blobs(&blobs).await.expect("stored blobs");
-        tx.put_commit(&record).await.expect("record");
-        tx.write(at.seq, &changes).await.expect("rows");
-        tx.append_outbox(&event).await.expect("event");
-        tx.advance_head(at.seq).await.expect("head");
-        tx.commit().await.expect("publish");
+        let published = tx.publish(record, changes, [].into()).await;
+        published.expect("publish");
     }
 
     async fn permit<R: Request + DeserializeOwned>(

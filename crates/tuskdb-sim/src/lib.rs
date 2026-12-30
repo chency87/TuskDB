@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use tuskdb_blob::object::{InvalidLocation, ObjectBlobs};
-use tuskdb_blob::stages::{Layer, Verified, VerifyDigest};
+use tuskdb_blob::stages::Verified;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Deadline, SessionId};
 use tuskdb_store::sqlite::SqliteStore;
@@ -78,5 +78,5 @@ pub fn blobs(
     clock: SimClock,
 ) -> Result<Verified<ObjectBlobs<SimClock>>, InvalidLocation> {
     let location = format!("file://{}/blobs", root.display());
-    Ok(VerifyDigest.layer(ObjectBlobs::open(&location, [], clock)?))
+    Ok(Verified(ObjectBlobs::open(&location, [], clock)?))
 }

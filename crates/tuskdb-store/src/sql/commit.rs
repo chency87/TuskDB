@@ -1,16 +1,15 @@
 //! The tenant's head lock serializes validation and publication. Validation reads run
-//! in the write transaction that holds the lock. Staged rows stay in memory until
-//! commit, so a dropped transaction only rolls back the lock.
+//! in the write transaction that holds the lock, and nothing is written before the last step.
 
 mod batch;
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlobKey, Caller, ConflictKey, CredentialId, Deadline, EntryId, Name, PrincipalId, RelationType,
+    Caller, ConflictKey, CredentialId, Deadline, EntryId, Name, PrincipalId, RelationType,
     RepresentationId, Seq, SessionId, TenantId,
 };
 use tuskdb_security::policy::Access;
@@ -25,20 +24,9 @@ use crate::traits::{CommitTx, StoreError};
 use self::batch::Batch;
 use super::versions::{CITATION, REVISION};
 use super::{
-    BlobState, Driver, Lease, Pool, Result, Sql, access, blob, broken, check_live, decode, get,
+    Catalogs, Driver, Lease, Pool, Result, Sql, access, blob, broken, check_live, decode, get,
     head, json, lease, prior, publish, row_key, typed, with_writer,
 };
-
-enum Stage {
-    Started,
-    Locked(Seq),
-    Recorded(CommitRecord),
-    Written(CommitRecord, Batch),
-    Appended(CommitRecord, Batch, ChangeEvent),
-    Ready(CommitRecord, Batch, ChangeEvent),
-    Noop(StoredOutcome),
-    Failed,
-}
 
 /// A change of a commit. What another table keeps for good is only named.
 #[derive(Serialize, Deserialize)]
@@ -57,12 +45,21 @@ pub struct Transaction<C, D: Driver> {
     deadline: Deadline,
     writer: Option<Lease<D>>,
     session: Option<SessionRow>,
-    reserved: HashSet<BlobKey>,
-    stage: Stage,
+    catalogs: Arc<Catalogs>,
+    /// The last commit, once this transaction holds the lock.
+    head: Option<Seq>,
+    /// Rows that were read under the lock, which publication needs again.
+    known: HashMap<RowKey, VersionedRow>,
 }
 
 impl<C: Clock, D: Driver> Transaction<C, D> {
-    pub(super) fn new(clock: C, tenant: TenantId, pool: Arc<Pool<D>>, deadline: Deadline) -> Self {
+    pub(super) fn new(
+        clock: C,
+        tenant: TenantId,
+        pool: Arc<Pool<D>>,
+        catalogs: Arc<Catalogs>,
+        deadline: Deadline,
+    ) -> Self {
         Self {
             clock,
             tenant,
@@ -70,53 +67,58 @@ impl<C: Clock, D: Driver> Transaction<C, D> {
             deadline,
             writer: None,
             session: None,
-            reserved: HashSet::new(),
-            stage: Stage::Started,
+            catalogs,
+            head: None,
+            known: HashMap::new(),
         }
     }
 
     fn locked(&self) -> Result<Seq> {
         self.clock.check(self.deadline)?;
-        match self.stage {
-            Stage::Locked(seq) => Ok(seq),
-            _ => Err(broken()),
-        }
-    }
-
-    async fn read<T: Send + 'static>(
-        &mut self,
-        read: impl FnOnce(&dyn Sql) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        self.locked()?;
-        self.validate(read).await
+        self.head.ok_or_else(|| broken())
     }
 
     // After a timeout the connection is gone, its transaction rolls back and every
     // later step fails.
-    async fn validate<T: Send + 'static>(
+    async fn read<T: Send + 'static>(
         &mut self,
-        work: impl FnOnce(&dyn Sql) -> Result<T> + Send + 'static,
+        read: impl FnOnce(&dyn Sql) -> Result<T> + Send + 'static,
     ) -> Result<T> {
+        self.clock.check(self.deadline)?;
         let writer = self.writer.take().ok_or_else(|| broken())?;
         let (writer, result) =
-            with_writer(&self.clock, self.deadline, self.tenant, writer, work).await?;
+            with_writer(&self.clock, self.deadline, self.tenant, writer, read).await?;
         self.writer = Some(writer);
         result
     }
-}
 
-fn ensure_fresh(db: &dyn Sql, key: &IdempotencyKey) -> Result<()> {
-    if db
-        .one(
-            "SELECT request_key FROM outcomes
-             WHERE tenant_id = ?1 AND requester = ?2 AND request_key = ?3",
-            &[&key.requester.0.to_string(), key.name.as_str()],
-        )?
-        .is_some()
-    {
-        return Err(StoreError::DuplicateRequest);
+    /// Write everything and end the transaction, with the outcome that answers retries. A
+    /// commit has it in its own record, so only its position is stored then.
+    async fn end(
+        self,
+        key: IdempotencyKey,
+        write: impl FnOnce(&dyn Sql) -> Result<(String, String)> + Send + 'static,
+    ) -> Result<()> {
+        let writer = self.writer.ok_or_else(|| broken())?;
+        let (clock, session) = (self.clock.clone(), self.session);
+        publish(&self.clock, self.deadline, self.tenant, writer, move |db| {
+            if let Some(row) = session {
+                check_live(&row, clock.wall_time())?;
+            }
+            let (seq, payload) = write(db)?;
+            db.execute(
+                "INSERT INTO outcomes (tenant_id, requester, request_key, seq, payload)
+                 VALUES (?1, ?2, ?3, CAST(NULLIF(?4, '') AS BIGINT), ?5)",
+                &[
+                    &key.requester.0.to_string(),
+                    key.name.as_str(),
+                    &seq,
+                    &payload,
+                ],
+            )
+        })
+        .await
     }
-    Ok(())
 }
 
 fn current(db: &dyn Sql, key: &RowKey) -> Result<Option<VersionedRow>> {
@@ -218,16 +220,6 @@ fn image(db: &dyn Sql, version: CatalogVersion) -> Result<Arc<Catalog>> {
     .ok_or_else(|| broken())
 }
 
-fn revision(db: &dyn Sql) -> Result<CatalogVersion> {
-    Ok(get(
-        db,
-        "SELECT CAST(revision AS TEXT) FROM catalogs c WHERE tenant_id = ?1
-         ORDER BY c.revision DESC LIMIT 1",
-        &[],
-    )?
-    .unwrap_or_default())
-}
-
 /// Newest sequence after `base` that the caller's snapshot did not contain. At most
 /// `seen_own.len()` rows can be skipped, so the scan is bounded by the snapshot size.
 fn unseen(db: &dyn Sql, sql: &str, params: [&str; 2], seen_own: &[Seq]) -> Result<Option<Seq>> {
@@ -277,7 +269,7 @@ fn latest(db: &dyn Sql, key: &ConflictKey, base: Seq, seen_own: &[Seq]) -> Resul
 
 impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
     async fn lock_head(&mut self) -> Result<Seq> {
-        if !matches!(self.stage, Stage::Started) {
+        if self.head.is_some() {
             return Err(broken());
         }
         self.writer = Some(
@@ -285,24 +277,14 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
                 .lock(&self.clock, self.deadline, self.tenant)
                 .await?,
         );
-        let seq = self.validate(head).await?.map_or(Seq(0), |at| at.seq);
-        self.stage = Stage::Locked(seq);
+        let seq = self.read(head).await?.map_or(Seq(0), |at| at.seq);
+        self.head = Some(seq);
         Ok(seq)
     }
 
     async fn prior_outcome(&mut self, key: &IdempotencyKey) -> Result<Option<StoredOutcome>> {
         let key = key.clone();
         self.read(move |db| prior(db, &key)).await
-    }
-
-    async fn record_noop(&mut self, outcome: &StoredOutcome) -> Result<()> {
-        if outcome.commit.is_some() {
-            return Err(broken());
-        }
-        let key = outcome.key.clone();
-        self.read(move |db| ensure_fresh(db, &key)).await?;
-        self.stage = Stage::Noop(outcome.clone());
-        Ok(())
     }
 
     async fn lock_session(&mut self, caller: &Caller, id: SessionId) -> Result<SessionRow> {
@@ -344,12 +326,18 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
 
     async fn current(&mut self, keys: &[RowKey]) -> Result<Vec<VersionedRow>> {
         let keys = keys.to_vec();
-        self.read(move |db| {
-            keys.iter()
-                .filter_map(|key| current(db, key).transpose())
-                .collect()
-        })
-        .await
+        let rows: Vec<_> = self
+            .read(move |db| {
+                keys.iter()
+                    .filter_map(|key| current(db, key).transpose())
+                    .collect::<Result<_>>()
+            })
+            .await?;
+        let known = rows
+            .iter()
+            .map(|version| (version.row.key(), version.clone()));
+        self.known.extend(known);
+        Ok(rows)
     }
 
     async fn citations(&mut self, entry: EntryId) -> Result<Vec<Citation>> {
@@ -491,34 +479,17 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         .await
     }
 
-    async fn catalog_version(&mut self) -> Result<CatalogVersion> {
-        self.read(revision).await
+    async fn catalog(&mut self) -> Result<Arc<Catalog>> {
+        let (catalogs, tenant) = (self.catalogs.clone(), self.tenant);
+        self.read(move |db| catalogs.current(db, tenant)).await
     }
 
-    async fn reserve_blobs(&mut self, keys: &[BlobKey]) -> Result<()> {
-        let tenant = self.tenant;
-        let addresses = keys.to_vec();
-        self.read(move |db| {
-            for key in addresses {
-                if key.tenant != tenant
-                    || !blob(db, key)?.is_some_and(|record| {
-                        matches!(
-                            record.state,
-                            BlobState::Pending(_) | BlobState::Referenced(_)
-                        )
-                    })
-                {
-                    return Err(StoreError::MissingBlob);
-                }
-            }
-            Ok(())
-        })
-        .await?;
-        self.reserved.extend(keys);
-        Ok(())
-    }
-
-    async fn put_commit(&mut self, record: &CommitRecord) -> Result<()> {
+    async fn publish(
+        mut self,
+        record: CommitRecord,
+        changes: Vec<RowChange>,
+        event: Arc<[u8]>,
+    ) -> Result<()> {
         let head = self.locked()?;
         let at = record.outcome.commit.ok_or_else(|| broken())?;
         if head.0.checked_add(1) != Some(at.seq.0)
@@ -534,104 +505,27 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         {
             return Err(broken());
         }
-        let catalog = record.catalog;
-        let key = record.outcome.key.clone();
-        self.read(move |db| {
-            if catalog != revision(db)?
-                || db
-                    .one(
-                        "SELECT commit_id FROM commits WHERE tenant_id = ?1 AND commit_id = ?2",
-                        &[&at.id.0.to_string()],
-                    )?
-                    .is_some()
-            {
-                return Err(broken());
-            }
-            ensure_fresh(db, &key)
-        })
-        .await?;
-        self.stage = Stage::Recorded(record.clone());
-        Ok(())
-    }
-
-    async fn write(&mut self, seq: Seq, changes: &[RowChange]) -> Result<()> {
-        let Stage::Recorded(record) = std::mem::replace(&mut self.stage, Stage::Failed) else {
-            return Err(broken());
+        let known = std::mem::take(&mut self.known);
+        let event = ChangeEvent {
+            tenant: self.tenant,
+            at,
+            payload: event,
         };
-        if record.outcome.commit.map(|at| at.seq) != Some(seq) {
-            return Err(broken());
-        }
-        let changes = changes.to_vec();
-        let reserved = std::mem::take(&mut self.reserved);
-        self.stage = self
-            .validate(move |db| {
-                let batch = Batch::prepare(db, &record, changes, &reserved)?;
-                Ok(Stage::Written(record, batch))
-            })
-            .await?;
-        Ok(())
-    }
-
-    async fn append_outbox(&mut self, event: &ChangeEvent) -> Result<()> {
-        self.clock.check(self.deadline)?;
-        let Stage::Written(record, batch) = std::mem::replace(&mut self.stage, Stage::Failed)
-        else {
-            return Err(broken());
-        };
-        if event.tenant != self.tenant || Some(event.at) != record.outcome.commit {
-            return Err(broken());
-        }
-        self.stage = Stage::Appended(record, batch, event.clone());
-        Ok(())
-    }
-
-    async fn advance_head(&mut self, seq: Seq) -> Result<()> {
-        self.clock.check(self.deadline)?;
-        let Stage::Appended(record, batch, event) =
-            std::mem::replace(&mut self.stage, Stage::Failed)
-        else {
-            return Err(broken());
-        };
-        if event.at.seq != seq {
-            return Err(broken());
-        }
-        self.stage = Stage::Ready(record, batch, event);
-        Ok(())
-    }
-
-    async fn commit(self) -> Result<()> {
-        let writer = self.writer.ok_or_else(|| broken())?;
-        let clock = self.clock.clone();
-        publish(&self.clock, self.deadline, self.tenant, writer, move |db| {
-            if let Some(row) = self.session {
-                check_live(&row, clock.wall_time())?;
-            }
-            let (key, seq, payload) = match self.stage {
-                Stage::Noop(outcome) => {
-                    let payload = json(&outcome)?;
-                    (outcome.key, String::new(), payload)
-                }
-                Stage::Ready(record, batch, event) => {
-                    batch.publish(db, &record, &event)?;
-                    (
-                        record.outcome.key,
-                        event.at.seq.0.to_string(),
-                        String::new(),
-                    )
-                }
-                _ => return Err(broken()),
-            };
-            db.execute(
-                "INSERT INTO outcomes (tenant_id, requester, request_key, seq, payload)
-                 VALUES (?1, ?2, ?3, CAST(NULLIF(?4, '') AS BIGINT), ?5)",
-                &[
-                    &key.requester.0.to_string(),
-                    key.name.as_str(),
-                    &seq,
-                    &payload,
-                ],
-            )
+        self.end(record.outcome.key.clone(), move |db| {
+            Batch::prepare(db, &event, record.catalog, changes, known)?
+                .publish(db, &record, &event)?;
+            Ok((at.seq.0.to_string(), String::new()))
         })
         .await
+    }
+
+    async fn save_outcome(self, outcome: StoredOutcome) -> Result<()> {
+        self.locked()?;
+        if outcome.commit.is_some() {
+            return Err(broken());
+        }
+        let payload = json(&outcome)?;
+        self.end(outcome.key, move |_| Ok((String::new(), payload)))
+            .await
     }
 }

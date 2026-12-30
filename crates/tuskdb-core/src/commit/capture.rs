@@ -30,7 +30,7 @@ use crate::Metadata;
 use crate::control::{SOURCE_KIND, holds_revisions};
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::history::{ATTEMPTS, Entered, digest, enter, key, next, same, stage};
+use crate::history::{Entered, digest, enter, key, next, publish, same};
 use crate::quotes::SourceRevision;
 use crate::wire::{address, commit, invalid, name, upload};
 use crate::work::{self, PARALLEL, blocking};
@@ -132,14 +132,7 @@ where
                 return respond(&outcome);
             }
             let stored = self.store_files(tenant, &plan.files, d).await?;
-            for _ in 0..ATTEMPTS {
-                let catalog = self.store.catalog(tenant, d).await?;
-                let answer = self.record_files(&caller, (&plan, &stored), &catalog, d);
-                if let Some(response) = answer.await? {
-                    return Ok(response);
-                }
-            }
-            Err(ErrorKind::Overloaded.into())
+            self.record_files(&caller, (&plan, &stored), d).await
         }
     }
 
@@ -195,14 +188,13 @@ where
     }
 
     /// Compare each file with its latest revision under the head lock and record what is
-    /// new. Returns None if the catalog moved after it was loaded.
+    /// new.
     async fn record_files(
         &self,
         caller: &Caller,
         (plan, stored): (&Plan, &[Stored]),
-        catalog: &Catalog,
         d: Deadline,
-    ) -> Result<Option<CaptureResponse>, Failure> {
+    ) -> Result<CaptureResponse, Failure> {
         let request = (&plan.key, &plan.hash);
         let Entered {
             mut tx,
@@ -211,13 +203,11 @@ where
             prior,
         } = enter(&*self.store, caller, request, may_write, d).await?;
         if let Some(outcome) = prior {
-            return respond(&outcome).map(Some);
+            return respond(&outcome);
         }
-        if tx.catalog_version().await? != catalog.version {
-            return Ok(None);
-        }
+        let catalog = tx.catalog().await?;
         let rights = Rights::new(caller, access.as_ref());
-        let mut draft = Draft::new(catalog, &rights);
+        let mut draft = Draft::new(&catalog, &rights);
         let known = known_sources(&mut tx, &draft, &plan.files).await?;
         let mut captured = Vec::with_capacity(stored.len());
         let mut rows = Vec::new();
@@ -240,7 +230,7 @@ where
                 ),
                 None => {
                     let source = EntryId((self.ids)());
-                    create_source(&mut draft, source, plan.label.clone(), catalog)?;
+                    create_source(&mut draft, source, plan.label.clone(), &catalog)?;
                     rows.push(Row::Source(Source {
                         entry: source,
                         origin: file.origin.clone(),
@@ -272,14 +262,13 @@ where
             results: captured.iter().map(result).collect(),
         };
         if !changed {
-            tx.record_noop(&outcome).await?;
-            tx.commit().await?;
-            return respond(&outcome).map(Some);
+            let response = respond(&outcome)?;
+            tx.save_outcome(outcome).await?;
+            return Ok(response);
         }
         let mut written = draft.finish(Vec::new())?;
         for row in rows {
             if let Row::Revision(revision) = &row {
-                written.blobs.push(revision.blob);
                 written.events.push(revised(revision));
             }
             written.changes.push(RowChange::Put(Arc::new(row)));
@@ -295,17 +284,9 @@ where
             message: None,
             outcome,
         };
-        tx.reserve_blobs(&written.blobs).await?;
-        stage(
-            &mut tx,
-            caller.tenant,
-            &record,
-            &written.changes,
-            written.events,
-        )
-        .await?;
-        tx.commit().await?;
-        respond(&record.outcome).map(Some)
+        let response = respond(&record.outcome)?;
+        publish(tx, caller.tenant, record, written.changes, written.events).await?;
+        Ok(response)
     }
 }
 

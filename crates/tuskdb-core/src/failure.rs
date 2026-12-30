@@ -126,7 +126,7 @@ impl From<StoreError> for Failure {
             StoreError::MissingBlob => ErrorKind::BlobMissing,
             StoreError::InvalidQuery | StoreError::UnsupportedQuery => ErrorKind::InvalidQuery,
             // The rules of the service should have refused the request first.
-            StoreError::Constraint | StoreError::DuplicateRequest => ErrorKind::Internal,
+            StoreError::Constraint => ErrorKind::Internal,
         }
         .into()
     }
@@ -140,9 +140,7 @@ impl From<BlobError> for Failure {
             BlobError::TooLarge => ErrorKind::TooLarge,
             BlobError::Timeout(_) => ErrorKind::DeadlineExceeded,
             BlobError::Unavailable => ErrorKind::Overloaded,
-            BlobError::Incompatible | BlobError::Range | BlobError::Length | BlobError::Digest => {
-                ErrorKind::Internal
-            }
+            BlobError::Range | BlobError::Length | BlobError::Digest => ErrorKind::Internal,
         }
         .into()
     }

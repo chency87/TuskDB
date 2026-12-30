@@ -15,9 +15,9 @@ use crate::model::{
 use crate::traits::{CommitTx, Read, StoreError};
 
 use super::source as entry;
-use super::tenants::{commit_blobs, member};
+use super::tenants::{commit, member};
 use super::{
-    AUTHOR, FORMER, HOUR, PAGE, Provider, SOURCE, deadline, former, name, put, record, setup,
+    AUTHOR, FORMER, HOUR, PAGE, Provider, SOURCE, deadline, end, former, name, put, record, setup,
 };
 
 const CAPTURING: TenantId = TenantId(Uuid::from_u128(33));
@@ -83,22 +83,14 @@ async fn locked(store: &impl Provider, head: u64, d: Deadline) -> impl CommitTx 
     tx
 }
 
-async fn commit(
-    store: &impl Provider,
-    n: u64,
-    changes: &[RowChange],
-    blobs: &[BlobKey],
-    d: Deadline,
-) {
-    commit_blobs(store, CAPTURING, n, (changes, blobs), d).await;
+async fn publish(store: &impl Provider, n: u64, changes: &[RowChange], d: Deadline) {
+    commit(store, CAPTURING, n, changes, d).await;
 }
 
-/// Try a commit whose blobs are all reserved.
+/// Try a commit whose blobs are all held.
 async fn refused(store: &impl Provider, n: u64, changes: &[RowChange], d: Deadline) {
-    let mut tx = locked(store, n - 1, d).await;
-    tx.reserve_blobs(&BLOBS).await.expect("reserve blobs");
-    tx.put_commit(&record(n)).await.expect("stage history");
-    let result = tx.write(Seq(n), changes).await;
+    let tx = locked(store, n - 1, d).await;
+    let result = end(tx, record(n), changes).await;
     assert_eq!(result, Err(StoreError::Constraint), "{changes:?}");
 }
 
@@ -192,18 +184,10 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
             .await;
         held.expect("record upload");
     }
-    commit(store, 1, &setup(), &[], d).await;
+    publish(store, 1, &setup(), d).await;
     let report = put(Row::Entry(entry("report")));
     let capture = [report.clone(), origin(SOURCE, "a.pdf"), captured(SOURCE, 1)];
 
-    // Rows that name a blob must reserve it.
-    let mut tx = locked(store, 1, d).await;
-    tx.put_commit(&record(2)).await.expect("stage history");
-    assert_eq!(
-        tx.write(Seq(2), &capture).await,
-        Err(StoreError::MissingBlob)
-    );
-    drop(tx);
     for incomplete in [
         vec![origin(SOURCE, "a.pdf")],
         vec![report.clone(), captured(SOURCE, 1)],
@@ -213,7 +197,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
     ] {
         refused(store, 2, &incomplete, d).await;
     }
-    commit(store, 2, &capture, &[RAW], d).await;
+    publish(store, 2, &capture, d).await;
 
     let mut tx = locked(store, 2, d).await;
     let found = tx.current(&[RowKey::Source(at("a.pdf"))]).await;
@@ -237,7 +221,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
         refused(store, 3, &repeated, d).await;
     }
 
-    commit(store, 3, &[inserted(&text())], &[TEXT, LAYOUT], d).await;
+    publish(store, 3, &[inserted(&text())], d).await;
     let mut tx = locked(store, 3, d).await;
     let key = RowKey::Representation(text().key);
     let found = tx.current(&[key]).await.expect("representation by key");
@@ -255,7 +239,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
 
     // A second source with the same bytes shares the representation.
     let share = [other, origin(FORMER, "b.pdf"), captured(FORMER, 1)];
-    commit(store, 4, &share, &[RAW], d).await;
+    publish(store, 4, &share, d).await;
     let shared = RowKey::Representation(text().key);
     let rows = |origin, source| [RowKey::Source(at(origin)), RowKey::Revision(source, 1)];
     let [a, b] = [rows("a.pdf", SOURCE), rows("b.pdf", FORMER)];
@@ -280,7 +264,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
         assert_eq!(readable(store, base, revision, d).await, Ok(expected));
     }
 
-    commit(store, 5, &[RowChange::Erase(SOURCE)], &[], d).await;
+    publish(store, 5, &[RowChange::Erase(SOURCE)], d).await;
     let left = [b[0].clone(), b[1].clone(), shared];
     for base in [4, 5] {
         assert_eq!(exported(store, base, d).await, left);
@@ -298,7 +282,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
     drop(tx);
     refused(store, 6, &[captured(SOURCE, 2)], d).await;
 
-    commit(store, 6, &[RowChange::Erase(FORMER)], &[], d).await;
+    publish(store, 6, &[RowChange::Erase(FORMER)], d).await;
     assert!(exported(store, 4, d).await.is_empty());
     let mut tx = locked(store, 6, d).await;
     let key = RowKey::Representation(text().key);
@@ -334,7 +318,7 @@ async fn uploaded_again(store: &impl Provider, clock: &impl Clock, d: Deadline) 
         origin(PAGE, "c.pdf"),
         captured(PAGE, 1),
     ];
-    commit(store, 7, &changes, &[RAW], d).await;
+    publish(store, 7, &changes, d).await;
     assert!(!claim(store, RAW, d).await);
 
     // Once deletion has started the bytes may be gone, so the upload has to wait.

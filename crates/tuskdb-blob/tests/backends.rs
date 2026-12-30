@@ -9,8 +9,8 @@ use futures_util::{StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
 use tuskdb_blob::conformance::{blob_store, verify_digest};
 use tuskdb_blob::object::ObjectBlobs;
-use tuskdb_blob::stages::{Layer, VerifyDigest};
-use tuskdb_blob::traits::{BlobError, BlobPrefix, BlobStore, PutOutcome};
+use tuskdb_blob::stages::Verified;
+use tuskdb_blob::traits::{BlobError, BlobStore, PutOutcome};
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{BlobKey, Deadline, TenantId};
 use uuid::Uuid;
@@ -47,7 +47,7 @@ async fn check(store: impl BlobStore, tenants: [TenantId; 3]) {
     let body = tuskdb_blob::traits::bytes("test");
     let put = store.put_if_absent(&damaged, body, 4, d).await;
     assert_eq!(put, Ok(PutOutcome::Created));
-    let store = VerifyDigest.layer(store);
+    let store = Verified(store);
     verify_digest(&store, first, d).await;
     for (range, expected) in [
         (None, Err(BlobError::Digest)),
@@ -92,11 +92,7 @@ async fn check(store: impl BlobStore, tenants: [TenantId; 3]) {
         Ok(digest)
     });
     assert_eq!(read.await.expect("bytes").finalize()[..], key.sha256);
-    let all = BlobPrefix {
-        tenant: large,
-        digest: vec![],
-    };
-    let listed: Vec<_> = store.list(&all, d).try_collect().await.expect("listing");
+    let listed: Vec<_> = store.list(large, d).try_collect().await.expect("listing");
     assert_eq!(listed, [key]);
     store.delete(&key, d).await.expect("delete");
 }

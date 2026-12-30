@@ -17,41 +17,6 @@ pub fn bytes(body: impl Into<Bytes>) -> ByteStream {
     Box::pin(stream::iter([Ok(body.into())]))
 }
 
-/// Address prefix within exactly one tenant. An empty digest prefix selects the whole tenant.
-#[derive(Clone, Debug)]
-pub struct BlobPrefix {
-    /// Tenant storage boundary.
-    pub tenant: TenantId,
-    /// Leading bytes of the binary digest.
-    pub digest: Vec<u8>,
-}
-
-/// Guarantees advertised by one backend.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlobCaps {
-    /// Successful uploads preserve every byte.
-    pub exact_bytes: bool,
-    /// Partial writes are never readable.
-    pub atomic_put: bool,
-    /// An acknowledged key is immediately readable.
-    pub read_after_write: bool,
-    /// Direct half-open range reads are available.
-    pub range_get: bool,
-    /// Maximum object size, if bounded.
-    pub max_object_bytes: Option<u64>,
-}
-
-impl BlobCaps {
-    /// Reject a backend missing any mandatory guarantee before accepting traffic.
-    pub fn validate(self) -> Result<(), BlobError> {
-        if self.atomic_put && self.exact_bytes && self.read_after_write {
-            Ok(())
-        } else {
-            Err(BlobError::Incompatible)
-        }
-    }
-}
-
 /// Outcome of an atomic create.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PutOutcome {
@@ -64,14 +29,11 @@ pub enum PutOutcome {
 /// Backend-independent storage failures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 pub enum BlobError {
-    /// A backend lacks a required guarantee.
-    #[error("incompatible blob backend")]
-    Incompatible,
     /// The key has no object.
     #[error("blob not found")]
     Missing,
-    /// A requested interval is invalid or unsupported.
-    #[error("invalid or unsupported byte range")]
+    /// A requested interval is invalid.
+    #[error("invalid byte range")]
     Range,
     /// Declared length disagrees with streamed bytes.
     #[error("incorrect object length")]
@@ -90,11 +52,10 @@ pub enum BlobError {
     Timeout(#[from] Timeout),
 }
 
-/// Every stream must respect the original deadline, including waits between chunks.
+/// An upload is stored whole or not at all, keeps every byte, and can be read as soon as it is
+/// acknowledged. Every stream must respect the original deadline, including waits between
+/// chunks.
 pub trait BlobStore: Send + Sync + 'static {
-    /// Report guarantees and direct operations for startup validation.
-    fn capabilities(&self) -> BlobCaps;
-
     /// Consume through EOF before publishing exactly len bytes. Reject any stream
     /// error or length mismatch. A retry must never replace an existing object.
     fn put_if_absent(
@@ -106,7 +67,7 @@ pub trait BlobStore: Send + Sync + 'static {
     ) -> impl Future<Output = Result<PutOutcome, BlobError>> + Send;
 
     /// Open a complete object or a half-open byte interval. Fail on missing keys
-    /// and out-of-bounds or unsupported ranges.
+    /// and out-of-bounds ranges.
     fn get(
         &self,
         key: &BlobKey,
@@ -128,10 +89,10 @@ pub trait BlobStore: Send + Sync + 'static {
         d: Deadline,
     ) -> impl Future<Output = Result<(), BlobError>> + Send;
 
-    /// Stream only matching keys. Surface listing failures through the stream.
+    /// Stream the keys of a tenant. Surface listing failures through the stream.
     fn list(
         &self,
-        prefix: &BlobPrefix,
+        tenant: TenantId,
         d: Deadline,
     ) -> impl Stream<Item = Result<BlobKey, BlobError>> + Send;
 }

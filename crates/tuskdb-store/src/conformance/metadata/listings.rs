@@ -10,7 +10,7 @@ use crate::model::{
 };
 use crate::traits::Read;
 
-use super::tenants::{commit, commit_blobs, member};
+use super::tenants::{commit, member};
 use super::{
     FORMER, PAGE, Provider, SOURCE, deadline, evidence, former, name, put, setup, source, uses,
 };
@@ -77,12 +77,12 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
     commit(store, LISTED, 2, &open, d).await;
     commit(store, LISTED, 3, &[put(Row::Entry(hidden))], d).await;
     let sources = [Vec::from(first), Vec::from(second)].concat();
-    commit_blobs(store, LISTED, 4, (&sources, &blobs), d).await;
+    commit(store, LISTED, 4, &sources, d).await;
     let edges = relations.iter().cloned().map(Row::Relation);
     let edges = edges.chain(citations.iter().cloned().map(Row::Citation));
     let edges: Vec<_> = edges.map(put).collect();
     commit(store, LISTED, 5, &edges, d).await;
-    commit_blobs(store, LISTED, 6, (&[put(Row::Revision(newer))], &a), d).await;
+    commit(store, LISTED, 6, &[put(Row::Revision(newer))], d).await;
     let cut = [RowChange::Delete(RowKey::Relation(relations[1].id))];
     commit(store, LISTED, 7, &cut, d).await;
     let unseen = [put(Row::Relation(link(5, HIDDEN, PAGE)))];

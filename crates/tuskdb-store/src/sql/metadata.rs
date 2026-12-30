@@ -58,6 +58,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
             self.clock.clone(),
             tenant,
             self.pool.clone(),
+            self.catalogs.clone(),
             d,
         ))
     }

@@ -1,5 +1,5 @@
-//! At most one live relation of a type joins the same ends. A commit can find it, and the
-//! store refuses a second one even if the commit did not look.
+//! At most one live relation of a type joins the same ends. A commit finds it here before it
+//! adds one. The store refuses two in one commit.
 
 use std::collections::BTreeSet;
 
@@ -11,7 +11,7 @@ use crate::model::{Relation, Row, RowChange, RowKey};
 use crate::traits::{CommitTx, Read, StoreError};
 
 use super::tenants::{commit, first, member};
-use super::{FORMER, PAGE, Provider, SOURCE, former, name, put, record, setup, source, uses};
+use super::{FORMER, PAGE, Provider, SOURCE, end, former, name, put, record, setup, source, uses};
 
 const LINKED: TenantId = TenantId(Uuid::from_u128(32));
 const WALKED: TenantId = TenantId(Uuid::from_u128(45));
@@ -36,12 +36,8 @@ async fn between(
 async fn refused(store: &impl Provider, head: u64, changes: &[RowChange], d: Deadline) {
     let mut tx = store.begin(LINKED, d).await.expect("begin");
     assert_eq!(tx.lock_head().await, Ok(Seq(head)));
-    let next = head + 1;
-    tx.put_commit(&record(next)).await.expect("stage history");
-    assert_eq!(
-        tx.write(Seq(next), changes).await,
-        Err(StoreError::Constraint)
-    );
+    let refused = end(tx, record(head + 1), changes).await;
+    assert_eq!(refused, Err(StoreError::Constraint));
 }
 
 pub(super) async fn check(store: &impl Provider, d: Deadline) {
@@ -69,7 +65,6 @@ pub(super) async fn check(store: &impl Provider, d: Deadline) {
         id: RelationId(Uuid::from_u128(11)),
         ..uses()
     };
-    refused(store, 3, &[save(&second)], d).await;
     let elsewhere = |id| Relation {
         id: RelationId(Uuid::from_u128(id)),
         to: FORMER,

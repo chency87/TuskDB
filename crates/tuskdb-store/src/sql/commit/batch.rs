@@ -9,8 +9,8 @@ use tuskdb_common::model::{
 
 use crate::feed::ChangeEvent;
 use crate::model::{
-    Anchor, CommitRecord, ComparisonKey, Relation, Representation, Revision, Row, RowChange,
-    RowKey, TenantState, VersionedRow, binding, conflicts, touches,
+    Anchor, CatalogVersion, CommitRecord, ComparisonKey, Relation, Representation, Revision, Row,
+    RowChange, RowKey, TenantState, VersionedRow, binding, conflicts, touches,
 };
 use crate::traits::StoreError;
 
@@ -18,7 +18,7 @@ use super::super::versions::{REPRESENTATION, REVISION};
 use super::super::{save_blob, save_version, scrub_version};
 use super::{
     Result, Sql, StoredChange, blob, broken, current, decode, is_erased, json, latest_revision,
-    owner, relation_between, representation, row_key,
+    representation, row_key,
 };
 
 /// Rows scrubbed at a time, so an erasure holds few of a source's versions in memory.
@@ -37,11 +37,12 @@ pub(super) struct Batch {
 impl Batch {
     pub(super) fn prepare(
         db: &dyn Sql,
-        record: &CommitRecord,
+        event: &ChangeEvent,
+        catalog: CatalogVersion,
         changes: Vec<RowChange>,
-        reserved: &HashSet<BlobKey>,
+        mut known: HashMap<RowKey, VersionedRow>,
     ) -> Result<Self> {
-        let at = record.outcome.commit.ok_or_else(|| broken())?;
+        let at = event.at;
         let mut batch = Self {
             changes,
             names: HashMap::new(),
@@ -63,7 +64,7 @@ impl Batch {
                 RowChange::Put(row) => row.key(),
                 RowChange::Delete(key) => key.clone(),
                 RowChange::Catalog(next) => {
-                    if catalog_changed || record.catalog.0.checked_add(1) != Some(next.version.0) {
+                    if catalog_changed || catalog.0.checked_add(1) != Some(next.version.0) {
                         return Err(broken());
                     }
                     catalog_changed = true;
@@ -121,7 +122,10 @@ impl Batch {
             if !seen.insert(key.clone()) {
                 return Err(broken());
             }
-            let old = current(db, &key)?;
+            let old = match known.remove(&key) {
+                Some(version) => Some(version),
+                None => current(db, &key)?,
+            };
             if key.append_only() && (old.is_some() || matches!(change, RowChange::Delete(_))) {
                 return Err(broken());
             }
@@ -154,27 +158,25 @@ impl Batch {
                 continue;
             };
             if let Some((name, id)) = binding(row) {
-                let taken = match batch.names.get(name) {
-                    Some(bound) => bound.is_some(),
-                    None => owner(db, name)?.is_some(),
-                };
-                if taken {
+                // The key of the live names refuses one that another entry has.
+                if batch
+                    .names
+                    .insert(name.clone(), Some(id))
+                    .flatten()
+                    .is_some()
+                {
                     return Err(broken());
                 }
-                batch.names.insert(name.clone(), Some(id));
             }
             conflicts(row, &mut batch.conflicts);
             touches(row, &mut batch.touched);
-            if row.blobs().any(|key| !reserved.contains(&key)) {
+            if row.blobs().any(|key| key.tenant != event.tenant) {
                 return Err(StoreError::MissingBlob);
             }
-            if let Row::Relation(Relation { kind, from, to, .. }) = row.as_ref() {
-                // A relation this batch deletes or moves no longer joins these ends.
-                let taken = relation_between(db, kind, *from, *to)?
-                    .is_some_and(|live| !seen.contains(&RowKey::Relation(live.id)));
-                if taken || !joined.insert((kind, *from, *to)) {
-                    return Err(broken());
-                }
+            if let Row::Relation(Relation { kind, from, to, .. }) = row.as_ref()
+                && !joined.insert((kind, *from, *to))
+            {
+                return Err(broken());
             }
             let source = match row.as_ref() {
                 Row::Entry(entry) => {

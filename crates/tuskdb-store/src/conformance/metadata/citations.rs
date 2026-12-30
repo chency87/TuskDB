@@ -9,7 +9,7 @@ use uuid::Uuid;
 use crate::model::{Citation, CitationState, Entry, Row, RowChange};
 use crate::traits::{CommitTx, Read};
 
-use super::tenants::{commit, commit_blobs, first, member};
+use super::tenants::{commit, first, member};
 use super::{FORMER, PAGE, Provider, SOURCE, deadline, evidence, former, name, put, setup, source};
 
 const CITING: TenantId = TenantId(Uuid::from_u128(31));
@@ -110,7 +110,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
         held.expect("record upload");
     }
     let changes = [entries, first.into(), second.into()].concat();
-    commit_blobs(store, CITING, 2, (&changes, &blobs), d).await;
+    commit(store, CITING, 2, &changes, d).await;
 
     let (report_id, memo_id) = (SOURCE.0.to_string(), FORMER.0.to_string());
     let from_report = (System::CitedSourceId, report_id.as_str());

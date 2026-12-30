@@ -16,7 +16,7 @@ use crate::model::{
 };
 use crate::traits::CommitTx;
 
-use super::tenants::{commit, commit_blobs};
+use super::tenants::commit;
 use super::{FORMER, PAGE, Provider, SOURCE, deadline, evidence, former, page, put, setup, uses};
 
 const LONG: TenantId = TenantId(Uuid::from_u128(35));
@@ -96,7 +96,7 @@ pub(super) async fn check(store: &impl Provider, clock: &impl Clock) {
         put(Row::Citation(citation.clone())),
     ];
     changes.extend(rows);
-    commit_blobs(store, LONG, 2, (&changes, &blobs), d).await;
+    commit(store, LONG, 2, &changes, d).await;
 
     let mut tx = store.begin(LONG, d).await.expect("begin");
     assert_eq!(tx.lock_head().await, Ok(Seq(2)));

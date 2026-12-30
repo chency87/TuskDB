@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{BlobKey, Caller, ConflictKey, Deadline, Name, Seq, Snapshot, TenantId};
+use tuskdb_common::model::{Caller, ConflictKey, Deadline, Name, Seq, Snapshot, TenantId};
 use tuskdb_common::query::{EntryQuery, Selection};
 use uuid::Uuid;
 
@@ -17,8 +17,8 @@ use crate::model::{
 use crate::traits::{CommitTx, Read, StoreError};
 
 use super::{
-    AUTHOR, CREDENTIAL, PAGE, Provider, SOURCE, access, at, caller, catalog, direct, name, page,
-    put, record, register, setup,
+    AUTHOR, CREDENTIAL, PAGE, Provider, SOURCE, access, at, caller, catalog, direct, end, name,
+    page, put, record, register, setup,
 };
 
 const LEFT: TenantId = TenantId(Uuid::from_u128(21));
@@ -55,6 +55,7 @@ pub(super) fn event(tenant: TenantId, n: u64) -> ChangeEvent {
     }
 }
 
+/// Publish the next commit of a tenant, which the first one adds to the operator's list.
 pub(super) async fn commit(
     store: &impl Provider,
     tenant: TenantId,
@@ -62,32 +63,16 @@ pub(super) async fn commit(
     changes: &[RowChange],
     d: Deadline,
 ) {
-    commit_blobs(store, tenant, n, (changes, &[]), d).await;
-}
-
-/// Commit rows that name `blobs`, which must be held.
-pub(super) async fn commit_blobs(
-    store: &impl Provider,
-    tenant: TenantId,
-    n: u64,
-    (changes, blobs): (&[RowChange], &[BlobKey]),
-    d: Deadline,
-) {
     if n == 1 {
         register(store, tenant, d).await;
     }
     let mut tx = store.begin(tenant, d).await.expect("begin");
     assert_eq!(tx.lock_head().await, Ok(Seq(n - 1)));
-    tx.reserve_blobs(blobs).await.expect("reserve blobs");
     let mut record = record(n);
     record.outcome = outcome(tenant, n);
-    tx.put_commit(&record).await.expect("stage history");
-    tx.write(Seq(n), changes).await.expect("stage rows");
-    tx.append_outbox(&event(tenant, n))
-        .await
-        .expect("stage event");
-    tx.advance_head(Seq(n)).await.expect("advance");
-    tx.commit().await.expect("publish");
+    let payload = event(tenant, n).payload;
+    let published = tx.publish(record, changes.to_vec(), payload).await;
+    published.expect("publish");
 }
 
 pub(super) fn first<K>() -> PageRequest<K> {
@@ -232,14 +217,9 @@ pub(super) async fn lifecycle(store: &impl Provider, d: Deadline) {
         let mut tx = store.begin(TenantId::OPERATOR, d).await.expect("begin");
         let next = tx.lock_head().await.expect("operator head").0 + 1;
         let mut record = record(next);
-        record.catalog = tx.catalog_version().await.expect("catalog");
-        tx.put_commit(&record).await.expect("stage history");
+        record.catalog = tx.catalog().await.expect("catalog").version;
         let change = RowChange::Tenant(MANAGED, tenant.clone());
-        tx.write(Seq(next), &[change]).await.expect("stage tenant");
-        let event = event(TenantId::OPERATOR, next);
-        tx.append_outbox(&event).await.expect("stage event");
-        tx.advance_head(Seq(next)).await.expect("advance");
-        tx.commit().await.expect("publish");
+        end(tx, record, &[change]).await.expect("publish");
 
         let mut tx = store.begin(TenantId::OPERATOR, d).await.expect("begin");
         tx.lock_head().await.expect("operator head");
@@ -329,12 +309,11 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
         assert_eq!(tx.lock_head().await, Ok(Seq(n - 1)));
         tx.lock_session(&caller, session.id).await.expect("session");
         let mut record = record(n);
-        record.catalog = tx.catalog_version().await.expect("catalog version");
+        record.catalog = tx.catalog().await.expect("catalog").version;
         assert_eq!(record.catalog, CatalogVersion(n - 1));
         record.session = Some(session.id);
         record.base = session.base;
         record.seen_own = (2..n).map(Seq).collect();
-        tx.put_commit(&record).await.expect("stage history");
         let mut changes = vec![
             RowChange::Catalog(Arc::new(next)),
             put(Row::Entry(marked(COUNTED))),
@@ -342,11 +321,7 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
         if n <= 8 {
             changes.push(put(Row::Entry(early.clone())));
         }
-        tx.write(Seq(n), &changes).await.expect("stage rows");
-        let event = event(COUNTED, n);
-        tx.append_outbox(&event).await.expect("stage event");
-        tx.advance_head(Seq(n)).await.expect("advance");
-        tx.commit().await.expect("publish");
+        end(tx, record, &changes).await.expect("publish");
     }
     let latest = store.catalog(COUNTED, d).await.expect("catalog");
     assert_eq!(latest.version, CatalogVersion(12));

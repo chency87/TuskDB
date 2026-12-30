@@ -127,7 +127,6 @@ pub trait MetadataStore: Send + Sync + 'static {
 pub trait CommitTx: Send {
     async fn lock_head(&mut self) -> Result<Seq, StoreError>;          // held until commit or drop
     async fn prior_outcome(&mut self, key: &IdempotencyKey) -> Result<Option<StoredOutcome>, StoreError>;
-    async fn record_noop(&mut self, outcome: &StoredOutcome) -> Result<(), StoreError>;
     async fn lock_session(&mut self, caller: &Caller, s: SessionId) -> Result<SessionRow, StoreError>;
     async fn changed_after(&mut self, keys: &[ConflictKey], base: Seq, seen_own: &[Seq])
         -> Result<Vec<(ConflictKey, Seq)>, StoreError>;   // the write-conflict check; seen_own: own commits in the writer's snapshot
@@ -142,16 +141,16 @@ pub trait CommitTx: Send {
     async fn record_of(&mut self, seq: Seq) -> Result<CommitRecord, StoreError>;       // answers a retried catalog change
     async fn access(&mut self, principal: PrincipalId, credential: Option<CredentialId>)
         -> Result<Option<Access>, StoreError>;  // current grants and that credential, rechecked under the lock
-    async fn catalog_version(&mut self) -> Result<CatalogVersion, StoreError>;
-    async fn write(&mut self, seq: Seq, changes: &[RowChange]) -> Result<(), StoreError>;
-    async fn put_commit(&mut self, c: &CommitRecord) -> Result<(), StoreError>;  // base_seq, seen own commits, catalog version, message, time
-    async fn append_outbox(&mut self, e: &ChangeEvent) -> Result<(), StoreError>;
-    async fn advance_head(&mut self, seq: Seq) -> Result<(), StoreError>;
-    async fn commit(self) -> Result<(), StoreError>;                    // durable when Ok
+    async fn catalog(&mut self) -> Result<Arc<Catalog>, StoreError>;   // the current one; its image is usually in memory
+    // either one ends the transaction, and is durable when Ok
+    async fn publish(self, c: CommitRecord, changes: Vec<RowChange>, event: Arc<[u8]>) -> Result<(), StoreError>;
+    async fn save_outcome(self, outcome: StoredOutcome) -> Result<(), StoreError>;  // a request that changed nothing
 }
 ```
 
-`StoredOutcome` contains the requester, canonical request hash, optional commit reference, the base the request was checked against and ordered result IDs and flags. Both lookups check `hist.commits` and `hist.write_noops`. The transaction lookup runs after taking the head lock. Record committed results through `put_commit`.
+`StoredOutcome` contains the requester, canonical request hash, optional commit reference, the base the request was checked against and ordered result IDs and flags. Both lookups check `hist.commits` and `hist.write_noops`. The transaction lookup runs after taking the head lock.
+
+A rule is checked once. Whoever holds a `CommitTx` decides from what it reads there, and nothing it read can change before the end, so the store does not read it again. `publish` checks what no caller looks up: that the commit follows the last one, that its rows fit together (an anchor and its text, a revision and its source, a blob and its record), and what the database’s keys refuse, such as a second owner of a name.
 
 A tenant’s commits run one at a time, one `CommitTx` per commit. Group commit, several commits sharing one head lock and one flush, is deferred: the expected load is far below a tenant’s ceiling. If measurements ever show a tenant near it, group commit can be added inside the PostgreSQL driver, below this trait, without changing the pipeline.
 
@@ -159,12 +158,12 @@ A tenant’s commits run one at a time, one `CommitTx` per commit. Group commit,
 
 ```rust
 pub trait BlobStore: Send + Sync + 'static {
-    fn capabilities(&self) -> BlobCaps;                       // exact bytes, atomic put, read-after-write; range reads, size limit
+    // an upload is stored whole or not at all, and can be read as soon as it is acknowledged
     async fn put_if_absent(&self, key: &BlobKey, body: ByteStream, len: u64, d: Deadline) -> Result<PutOutcome, BlobError>;
     async fn get(&self, key: &BlobKey, range: Option<Range<u64>>, d: Deadline) -> Result<ByteStream, BlobError>;
     async fn head(&self, key: &BlobKey, d: Deadline) -> Result<Option<u64>, BlobError>;
     async fn delete(&self, key: &BlobKey, d: Deadline) -> Result<(), BlobError>;
-    fn list(&self, prefix: &BlobPrefix, d: Deadline) -> impl Stream<Item = Result<BlobKey, BlobError>> + Send;
+    fn list(&self, tenant: TenantId, d: Deadline) -> impl Stream<Item = Result<BlobKey, BlobError>> + Send;
 }
 // later, only where a deployment turns per-blob keys on; no code yet
 pub trait KeyManager: Send + Sync + 'static {
@@ -254,11 +253,11 @@ The following table lists transaction boundaries and the owning modules. The sam
 
 | Transaction | Opened by | Takes the head lock | Holds | Never inside it |
 | --- | --- | --- | --- | --- |
-| Commit | commit.pipeline, after its pre-transaction stages | Yes, from `lock_head` to `commit` | Write-conflict check, preconditions, handlers, commit row, outbox row, head advance | Blob I/O, block slicing and hashing, quote matching and calls to other units. Always recheck current authorization under the lock. Repeat schema validation if the catalog moved |
+| Commit | commit.pipeline, after its pre-transaction stages | Yes, from `lock_head` to `publish` | Write-conflict check, preconditions, handlers, commit row, outbox row, head advance | Blob I/O, block slicing and hashing, quote matching and calls to other units. Always recheck current authorization under the lock |
 | Capture | commit.capture, after the blob is stored | Yes | The same commit steps for every file of the call (up to 1,000) | Hashing or uploading bytes |
 | Anchor statuses | commit.anchors, on CommitAnchorStatus | Yes | At most one commit by process:re-anchor per call, with statuses and candidates for one new representation and their anchor.status\_changed and upstream\_changed events; a representation with more anchors than commit.max\_updates is sent as several calls | Storage I/O and matching: the worker did both before the call |
 | Blob record | The module serving put\_blob | Yes, briefly | One blob record in state pending, or its held-until time extended | Uploading bytes |
-| Catalog change | The control plane | Yes | Control-table rows, the commit row, catalog.changed, and for a definition the new catalog version | External validation and RPCs. Check authorization and the catalog version under the lock |
+| Catalog change | The control plane | Yes | Control-table rows, the commit row, catalog.changed, and for a definition the new catalog version | External validation and RPCs. Check authorization and read the catalog under the lock |
 | Source erasure or entry redaction | commit.admin | Yes | Recheck admin rights and apply the changes, history and events in one commit | Physical deletion, key destruction and external calls |
 | Session open, refresh and close | commit.sessions | Yes, briefly | One session row; an open also deletes up to ten expired ones | — |
 | Cursor ack | feed.cursors through `CursorStore` | Yes, briefly | Verify history ID and advance one cursor atomically | — |
@@ -275,14 +274,14 @@ Every transaction in the table borrows one pooled connection for its duration an
 
 1. The guard has authenticated the caller, admitted the tenant and checked the credential’s permissions, the commit’s limits and its update types (components, section 2). Check tenant scope. Look up the key under the requesting principal before staging. Compare the canonical request hash, including the operation and block map. A match returns the authorized outcome, even after session expiry. A mismatch returns `idempotency_mismatch`. A miss continues to step 2.
 2. For a session, validate its owner and lifetime and capture its base. Otherwise resolve the explicit base to a commit in this tenant’s history. Authorize the requested operations against the caller’s current access. Defer checks on staged identities to their resolved rows.
-3. Load the current catalog. Properties are validated with common.schema in step 8, on their final values, because a patch applies to the version that is live under the lock.
+3. Nothing before the lock needs the catalog. It is read in step 6, under the lock, so it cannot move under a commit. Properties are validated with common.schema in step 8, on their final values, because a patch applies to the version that is live under the lock.
 4. Store inline bodies as blobs. For representation updates check UTF-8 text, layout and configuration fields before taking the lock. For a `put` with a nonempty map, read the immutable body, validate its UTF-8 byte ranges and IDs with `common.blocks`, then hash the normalized slices. An omitted map becomes empty. For later block edits, splice the current bytes, adjust the map, store the new blob and remember the version used. Resolve quotes and re-check citation proposals against representation blobs with `common.anchoring`.
-5. Collect the keys of every blob the updates name (bodies, representation texts and layouts), for the check in step 7.
-6. `begin`, `lock_head`, check again that the caller still holds the requested permissions, then repeat step 1’s lookup inside the transaction before any conflict check. A racing retry now sees the winner, but only if its caller may still have the answer. For new work with a session, lock its row and verify ownership, expiry and the base used for staging. Reject a concurrent refresh with `precondition_failed`. Recheck current grants, labels, erasure and proposal bindings. If the catalog moved, revalidate schemas and authorization against the locked version or restart staging outside the lock. Resolve key IDs and symmetric endpoint order before step 7.
-7. First every entry the commit names has to be visible, and then writable where it changes. Any other answer before that would show that a hidden entry exists. Then `changed_after` for the conflict keys of every update (the write-conflict check), with the base and the own commits of the request’s snapshot token (none for a bare session or explicit base), including a check for a body or map replacement since the base on a citation target, then the writer’s preconditions, then the blob records of step 5: check eligibility and reserve each pending or referenced record against collection. Mark only blobs used by the final changes as referenced in step 10. This uses the blob states the data design already defines, so collection can never delete a blob a commit is about to reference (I1).
+5. Find the blob of every upload the updates name (bodies, representation texts and layouts).
+6. `begin`, `lock_head`, check again that the caller still holds the requested permissions, then repeat step 1’s lookup inside the transaction before any conflict check. A racing retry now sees the winner, but only if its caller may still have the answer. For new work with a session, lock its row and verify ownership, expiry and the base used for staging. Reject a concurrent refresh with `precondition_failed`. Recheck current grants, labels, erasure and proposal bindings. Read the catalog. Resolve key IDs and symmetric endpoint order before step 7.
+7. First every entry the commit names has to be visible, and then writable where it changes. Any other answer before that would show that a hidden entry exists. Then `changed_after` for the conflict keys of every update (the write-conflict check), with the base and the own commits of the request’s snapshot token (none for a bare session or explicit base), including a check for a body or map replacement since the base on a citation target, then the writer’s preconditions. Step 10 marks each blob of the final changes as referenced, and refuses one without a pending or referenced record. Collection claims a blob under the same lock, so it can never delete one that a commit is about to reference (I1).
 8. Run the handlers in `commit.updates`. Stage each body and map as a pair. Resolve references in request order and collapse repeated changes to one row into a single final version. Validate final properties against the active schema. Resolve citations and block embeddings against the resulting map, including same-commit puts. For an unchanged entry, use its stored map and hashes. For each surviving edge of a body or map replacement, compare its cited hash to the mapped hash. An absent ID means dropped, a mismatch means stale and a match means current. Emit only the final transition per edge. An `uncite` finds its edge even when the ID is absent. For later block edits, check the version used in step 4. If a different block changed, restart from step 4 against the new version, up to three times before returning overloaded.
 9. Assemble the commit’s ChangeEvent from the events the handlers returned (entry.\*, citation.stale, citation.dropped, citation.current, representation.ready and the rest). Nothing is scheduled: the re-anchoring worker joins revisions and representations by input blob on source.revised, representation.ready or anchor.created.
-10. `put_commit` with requester, result IDs, base and catalog version, then `write` the final changes, `append_outbox`, `advance_head` and `commit`. For an unchanged capture or a commit of identical representations only, skip the history and outbox writes, call `record_noop` and commit only that result.
+10. `publish` the record, with requester, result IDs, base and catalog version, the final changes and the event, in one step. The new row of `hist.commits` is the new head. For an unchanged capture or a commit of identical representations only, `save_outcome` stores just that result.
 
 A failure before database commit rolls the transaction back. Staged blobs remain subject to collection. A timeout or connection loss during commit leaves the outcome unknown. Retry the same request and key to learn the result. When the failure is a write conflict or a precondition, the 409 says what conflicted and the writer keeps its draft. Later, with rejected submissions, commit.rejections also saves the updates in a separate short transaction and the 409 names them. A rejected submission is never a commit: it has no seq, never moves the head and never enters the feed, so invariants I2 and I3 are untouched.
 
@@ -365,7 +364,6 @@ File adapters can reject unsupported writes before dispatch. Within services, a 
 | `BlobError`, any other, a full disk or wrong credentials included | The blob store | overloaded, or deadline\_exceeded for a timeout; the cause is in the log |
 | `StoreError::Unavailable` | The metadata store | overloaded, with a short retry-after |
 | `StoreError::Timeout`, `Deadline` passed | The metadata store, runtime-service | not\_yet\_applied on searches that waited for `min_commit`; deadline\_exceeded otherwise |
-| `StoreError::DuplicateRequest` | The metadata store, for a key that already has an outcome | internal: the pipeline looks the key up under the same lock, so it cannot happen |
 | `StoreError::Constraint`, any other | The metadata store | internal (500); a constraint the domain did not foresee is a bug |
 | `AuthError::Broken`, `FeedError::Broken` | The metadata store, for a stored row that cannot be read | internal (500), never overloaded: trying again does not help |
 | A panic in a blocking task | The metadata store, the core | internal (500), for the same reason |
@@ -435,15 +433,13 @@ The components document names what may be extended (backends) and the patterns t
 
 **Pattern 1: one enum for everything the core dispatches on.** The API converts wire messages into domain values before dispatch: each update type is a case of the `Update` enum. The pipeline matches on it to name the conflict keys, the permission each entry needs, and the row changes and events. A match without a catch-all makes the compiler list every place that a new type has to be handled. Preconditions work the same way.
 
-**Pattern 2: stages that wrap a backend and are themselves one.** Cross-cutting behavior (hashing; later encryption, chunking and metrics) is written once as a stage implementing the same trait as the backend, as section 6.3 of the components document describes. TuskDB defines its own `Layer` with tower’s shape for its traits, and uses tower itself for the request middleware in runtime-service (authentication, admission, deadline, tracing).
+**Pattern 2: stages that wrap a backend and are themselves one.** Cross-cutting behavior (hashing; later encryption, chunking and metrics) is written once as a stage implementing the same trait as the backend, as section 6.3 of the components document describes. The composition root nests them in one expression. For HTTP the server uses tower’s middleware (deadline, tracing).
 
 ```rust
-pub trait Layer<S> { type Wrapped; fn layer(&self, inner: S) -> Self::Wrapped; }
-
-let blobs = VerifyDigest.layer(backend);                      // opened from blob.location
+let blobs = Verified(backend);                                // opened from blob.location
 ```
 
-**Pattern 3: capabilities declared, checked at start-up.** Backends with optional capabilities expose them through `capabilities()`, as `BlobStore` does. Required capabilities missing means the unit refuses to start; optional ones can switch stages on or off.
+**Pattern 3: what a backend must guarantee is part of its trait.** The conformance suite checks it. A backend declares nothing about itself until two of them differ in something that a caller has to know.
 
 **Pattern 4: one conformance suite per trait.** Each trait crate exports a generic suite, fault cases included, and every implementation’s tests call it. The tests of the services run on real backends that passed these suites.
 
@@ -460,7 +456,7 @@ pub async fn conformance<S: BlobStore>(make: impl Fn() -> S) { /* put/get, dedup
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cfg = DeploymentConfig::load()?;
-    let blobs = VerifyDigest.layer(ObjectBlobs::open(&cfg.blob.location, cfg.blob.options, clock)?);
+    let blobs = Verified(ObjectBlobs::open(&cfg.blob.location, cfg.blob.options, clock)?);
     // every root opens the one metadata store; the configured database selects the driver
     let store = SqlStore::connect(&cfg.database).await?;
     let commits = commit::Service::new(store, blobs, clock, ids, limits);

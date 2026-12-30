@@ -14,8 +14,8 @@ use crate::traits::{CommitTx, Read, StoreError};
 
 use super::{
     AUTHOR, BODY, CREDENTIAL, FORMER, HOUR, OTHER, PAGE, Provider, SOURCE, TENANT, access, at,
-    caller, catalog, deadline, direct, event, former, locked, name, page, publish, put, record,
-    snapshot, source, stage, uses, version,
+    caller, catalog, deadline, direct, event, former, locked, name, page, publish, put, snapshot,
+    source, uses, version,
 };
 
 pub(super) async fn snapshots(store: &impl Provider, session: SessionId, d: Deadline) {
@@ -394,10 +394,7 @@ pub(super) async fn merged(store: &impl Provider, session: SessionId, d: Deadlin
 async fn properties_preserve_citation_target(store: &impl Provider, d: Deadline) {
     let mut edited = page(4);
     edited.properties.insert("active".into(), false.into());
-    let mut tx = locked(store, 4, d).await;
-    tx.reserve_blobs(&[BODY]).await.expect("same body and map");
-    stage(&mut tx, &record(5), &[put(Row::Entry(edited))]).await;
-    tx.commit().await.expect("publish metadata change");
+    publish(store, 5, &[put(Row::Entry(edited))], d).await;
 
     let mut tx = locked(store, 5, d).await;
     let entry = ConflictKey::Entry(PAGE);

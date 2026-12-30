@@ -26,7 +26,7 @@ use uuid::Uuid;
 use super::change::{self, Context, Edit};
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::history::{ATTEMPTS, Entered, digest, enter, key, next, same, stage};
+use crate::history::{Entered, digest, enter, key, next, publish, same};
 use crate::wire::commit;
 
 /// The account that `operator-key` issues keys for.
@@ -118,54 +118,48 @@ where
             let origin = Origin::of(&caller, "change_catalog", key, &request)?;
             let change = request.change.ok_or(ErrorKind::UnsupportedUpdate)?;
             let subject = change::subject(&change);
-            for _ in 0..ATTEMPTS {
-                let catalog = self.store.catalog(caller.tenant, d).await?;
-                let entered = enter(&*self.store, &caller, origin.request(), authorize, d);
-                let Entered {
-                    mut tx,
-                    head,
-                    prior,
-                    ..
-                } = entered.await?;
-                if let Some(outcome) = prior {
-                    return replayed(&mut tx, &outcome, change::defines(&change)).await;
-                }
-                if tx.catalog_version().await? != catalog.version {
-                    continue;
-                }
-                let access = match subject.clone()? {
-                    Some((principal, credential)) => tx.access(principal, credential).await?,
-                    None => None,
-                };
-                let context = self.context(caller.tenant, &catalog, access);
-                let edit = change::apply(change.clone(), context)?;
-                if let Some(label) = &edit.unused
-                    && tx.label_used(label).await?
-                {
-                    let failure = Failure::from(ErrorKind::InvalidUpdate);
-                    return Err(failure.hint("an entry has this label"));
-                }
-                let response = ChangeCatalogResponse {
-                    catalog_version: edit.event.version,
-                    assigned_id: edit.assigned.map(|id| id.to_string()),
-                    issued_credential: edit.key.as_ref().map(reveal),
-                    commit: None,
-                };
-                let at = self
-                    .publish(
-                        tx,
-                        caller.tenant,
-                        (head, catalog.version),
-                        &origin,
-                        (edit, Vec::new()),
-                    )
-                    .await?;
-                return Ok(ChangeCatalogResponse {
-                    commit: Some(commit(at)),
-                    ..response
-                });
+            let entered = enter(&*self.store, &caller, origin.request(), authorize, d);
+            let Entered {
+                mut tx,
+                head,
+                prior,
+                ..
+            } = entered.await?;
+            if let Some(outcome) = prior {
+                return replayed(&mut tx, &outcome, change::defines(&change)).await;
             }
-            Err(ErrorKind::Overloaded.into())
+            let catalog = tx.catalog().await?;
+            let access = match subject? {
+                Some((principal, credential)) => tx.access(principal, credential).await?,
+                None => None,
+            };
+            let context = self.context(caller.tenant, &catalog, access);
+            let edit = change::apply(change, context)?;
+            if let Some(label) = &edit.unused
+                && tx.label_used(label).await?
+            {
+                let failure = Failure::from(ErrorKind::InvalidUpdate);
+                return Err(failure.hint("an entry has this label"));
+            }
+            let response = ChangeCatalogResponse {
+                catalog_version: edit.event.version,
+                assigned_id: edit.assigned.map(|id| id.to_string()),
+                issued_credential: edit.key.as_ref().map(reveal),
+                commit: None,
+            };
+            let at = self
+                .publish(
+                    tx,
+                    caller.tenant,
+                    (head, catalog.version),
+                    &origin,
+                    (edit, Vec::new()),
+                )
+                .await?;
+            Ok(ChangeCatalogResponse {
+                commit: Some(commit(at)),
+                ..response
+            })
         }
     }
 
@@ -267,32 +261,26 @@ where
                 key: key(OPERATOR, (self.ids)().to_string())?,
                 hash: [0; 32],
             };
-            for _ in 0..ATTEMPTS {
-                let catalog = self.store.catalog(TenantId::OPERATOR, d).await?;
-                let mut tx = self.store.begin(TenantId::OPERATOR, d).await?;
-                let head = tx.lock_head().await?;
-                if tx.catalog_version().await? != catalog.version {
-                    continue;
-                }
-                let access = tx.access(OPERATOR, None).await?;
-                let first = access.is_none();
-                let context = self.context(TenantId::OPERATOR, &catalog, access);
-                let mut edit = change::administrator(&context, OPERATOR, expires)?;
-                let key = edit.key.take().ok_or(ErrorKind::Internal)?;
-                let mut changes = Vec::new();
-                if first {
-                    let own = Tenant {
-                        name: Name::new("operator").map_err(|_| ErrorKind::Internal)?,
-                        state: TenantState::Active,
-                    };
-                    changes.push(RowChange::Tenant(TenantId::OPERATOR, own));
-                }
-                let position = (head, catalog.version);
-                self.publish(tx, TenantId::OPERATOR, position, &origin, (edit, changes))
-                    .await?;
-                return Ok(key);
+            let mut tx = self.store.begin(TenantId::OPERATOR, d).await?;
+            let head = tx.lock_head().await?;
+            let catalog = tx.catalog().await?;
+            let access = tx.access(OPERATOR, None).await?;
+            let first = access.is_none();
+            let context = self.context(TenantId::OPERATOR, &catalog, access);
+            let mut edit = change::administrator(&context, OPERATOR, expires)?;
+            let key = edit.key.take().ok_or(ErrorKind::Internal)?;
+            let mut changes = Vec::new();
+            if first {
+                let own = Tenant {
+                    name: Name::new("operator").map_err(|_| ErrorKind::Internal)?,
+                    state: TenantState::Active,
+                };
+                changes.push(RowChange::Tenant(TenantId::OPERATOR, own));
             }
-            Err(ErrorKind::Overloaded.into())
+            let position = (head, catalog.version);
+            self.publish(tx, TenantId::OPERATOR, position, &origin, (edit, changes))
+                .await?;
+            Ok(key)
         }
     }
 
@@ -343,7 +331,7 @@ where
                 (id, Tenant { state, ..known })
             }
         };
-        let catalog = tx.catalog_version().await?;
+        let catalog = tx.catalog().await?.version;
         let state = tenant.state;
         let changes = vec![RowChange::Tenant(id, tenant)];
         let content = (changes, Some(id.0), vec![]);
@@ -362,30 +350,24 @@ where
         expires: SystemTime,
         d: Deadline,
     ) -> Result<Option<Credential>, Failure> {
-        for _ in 0..ATTEMPTS {
-            let catalog = self.store.catalog(tenant, d).await?;
-            let mut tx = self.store.begin(tenant, d).await?;
-            let head = tx.lock_head().await?;
-            if same(tx.prior_outcome(&origin.key).await?, &origin.hash)?.is_some() {
-                return Ok(None);
-            }
-            let known = tx.listed().await?.ok_or(ErrorKind::Internal)?;
-            if known.state == TenantState::Deleting {
-                return Err(ErrorKind::InvalidUpdate.into());
-            }
-            if tx.catalog_version().await? != catalog.version {
-                continue;
-            }
-            let principal = PrincipalId((self.ids)());
-            let context = self.context(tenant, &catalog, None);
-            let mut edit = change::administrator(&context, principal, expires)?;
-            let key = edit.key.take();
-            let position = (head, catalog.version);
-            self.publish(tx, tenant, position, origin, (edit, Vec::new()))
-                .await?;
-            return Ok(key);
+        let mut tx = self.store.begin(tenant, d).await?;
+        let head = tx.lock_head().await?;
+        if same(tx.prior_outcome(&origin.key).await?, &origin.hash)?.is_some() {
+            return Ok(None);
         }
-        Err(ErrorKind::Overloaded.into())
+        let known = tx.listed().await?.ok_or(ErrorKind::Internal)?;
+        if known.state == TenantState::Deleting {
+            return Err(ErrorKind::InvalidUpdate.into());
+        }
+        let catalog = tx.catalog().await?;
+        let principal = PrincipalId((self.ids)());
+        let context = self.context(tenant, &catalog, None);
+        let mut edit = change::administrator(&context, principal, expires)?;
+        let key = edit.key.take();
+        let position = (head, catalog.version);
+        self.publish(tx, tenant, position, origin, (edit, Vec::new()))
+            .await?;
+        Ok(key)
     }
 
     fn context<'a>(
@@ -431,7 +413,7 @@ where
 
     async fn write(
         &self,
-        mut tx: M::Tx,
+        tx: M::Tx,
         tenant: TenantId,
         (head, catalog): (Seq, CatalogVersion),
         origin: &Origin,
@@ -462,8 +444,7 @@ where
                     .collect(),
             },
         };
-        stage(&mut tx, tenant, &record, &changes, events).await?;
-        tx.commit().await?;
+        publish(tx, tenant, record, changes, events).await?;
         Ok(at)
     }
 }

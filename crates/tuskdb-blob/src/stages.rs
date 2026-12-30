@@ -1,35 +1,16 @@
-//! Statically composed stages share the backend interface.
+//! What every backend needs, written once as a backend around another one.
 
 use std::ops::Range;
 
 use futures_util::{Stream, StreamExt, TryStreamExt, stream};
 use sha2::{Digest, Sha256};
-use tuskdb_common::model::{BlobKey, Deadline};
+use tuskdb_common::model::{BlobKey, Deadline, TenantId};
 
-use crate::traits::{BlobCaps, BlobError, BlobPrefix, BlobStore, ByteStream, PutOutcome};
-
-/// Wrap a backend without exposing its implementation to callers.
-pub trait Layer<S: BlobStore> {
-    /// The backend with this stage applied.
-    type Wrapped: BlobStore;
-    /// Build the stage around the supplied inner backend.
-    fn layer(&self, inner: S) -> Self::Wrapped;
-}
+use crate::traits::{BlobError, BlobStore, ByteStream, PutOutcome};
 
 /// Verify plaintext SHA-256 while forwarding chunks without buffering the object, on every
 /// upload and on every read of a whole object. A byte range cannot be verified.
-pub struct VerifyDigest;
-
-/// The digest verification stage installed by [VerifyDigest].
-pub struct Verified<S>(S);
-
-impl<S: BlobStore> Layer<S> for VerifyDigest {
-    type Wrapped = Verified<S>;
-
-    fn layer(&self, inner: S) -> Self::Wrapped {
-        Verified(inner)
-    }
-}
+pub struct Verified<S>(pub S);
 
 /// Forward a body and fail at its end, with [BlobError::Digest], if its hash is another one.
 fn checked(body: ByteStream, expected: [u8; 32]) -> ByteStream {
@@ -51,10 +32,6 @@ fn checked(body: ByteStream, expected: [u8; 32]) -> ByteStream {
 }
 
 impl<S: BlobStore> BlobStore for Verified<S> {
-    fn capabilities(&self) -> BlobCaps {
-        self.0.capabilities()
-    }
-
     async fn put_if_absent(
         &self,
         key: &BlobKey,
@@ -100,9 +77,9 @@ impl<S: BlobStore> BlobStore for Verified<S> {
 
     fn list(
         &self,
-        prefix: &BlobPrefix,
+        tenant: TenantId,
         d: Deadline,
     ) -> impl Stream<Item = Result<BlobKey, BlobError>> + Send {
-        self.0.list(prefix, d)
+        self.0.list(tenant, d)
     }
 }

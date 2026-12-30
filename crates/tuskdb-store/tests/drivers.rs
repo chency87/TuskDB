@@ -865,7 +865,6 @@ async fn postgres_writers_ignore_the_default_isolation_level() {
     };
     let mut holder = store.begin(tenant, d).await.expect("begin");
     assert_eq!(holder.lock_head().await, Ok(Seq(0)));
-    holder.record_noop(&outcome).await.expect("stage");
     let waiter = async {
         let mut tx = store.begin(tenant, d).await.expect("begin");
         assert_eq!(tx.lock_head().await, Ok(Seq(0)));
@@ -874,7 +873,7 @@ async fn postgres_writers_ignore_the_default_isolation_level() {
     let release = async {
         // The waiter is in line for the lock by then.
         tokio::time::sleep(Duration::from_millis(300)).await;
-        holder.commit().await
+        holder.save_outcome(outcome.clone()).await
     };
     let (seen, released) = tokio::join!(waiter, release);
     assert_eq!(released, Ok(()));
