@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore};
@@ -17,6 +17,9 @@ use uuid::Uuid;
 
 use super::driver::{Driver, Scoped, Sql};
 use super::{Result, StoreError, blocking};
+
+/// How long a statement may go on after an interrupt before the next one is sent.
+const RESEND: Duration = Duration::from_millis(50);
 
 pub(super) struct Pool<D: Driver> {
     source: D::Source,
@@ -137,9 +140,33 @@ impl<D: Driver> Pool<D> {
 #[derive(Default)]
 pub struct Stop {
     abandoned: AtomicBool,
-    // Present while statements run, until it is used. The lock is held during an interrupt,
-    // so the task cannot move on before the interrupt was sent.
-    interrupt: Mutex<Option<Box<dyn Fn() + Send>>>,
+    // Present while statements run. The lock is held during an interrupt, so the task cannot
+    // move on before the interrupt was sent.
+    interrupt: Mutex<Option<Interrupt>>,
+    ended: Condvar,
+}
+
+struct Interrupt {
+    send: Box<dyn Fn() + Send>,
+    sent: bool,
+}
+
+/// Ends the statements of a task, also when it panics.
+struct Running<'a>(&'a Stop);
+
+impl Running<'_> {
+    /// Allow no more interrupts. Returns whether one was sent.
+    fn end(&self) -> bool {
+        let interrupt = self.0.interrupt().take();
+        self.0.ended.notify_all();
+        interrupt.is_some_and(|interrupt| interrupt.sent)
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 impl Stop {
@@ -152,10 +179,40 @@ impl Stop {
         }
     }
 
-    fn interrupt(&self) -> std::sync::MutexGuard<'_, Option<Box<dyn Fn() + Send>>> {
+    fn interrupt(&self) -> std::sync::MutexGuard<'_, Option<Interrupt>> {
         self.interrupt
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Let `send` interrupt the statements that follow, until the result ends them.
+    fn start(&self, send: impl Fn() + Send + 'static) -> Running<'_> {
+        *self.interrupt() = Some(Interrupt {
+            send: Box::new(send),
+            sent: false,
+        });
+        Running(self)
+    }
+
+    fn send(&self) {
+        if let Some(interrupt) = self.interrupt().as_mut() {
+            interrupt.sent = true;
+            (interrupt.send)();
+        }
+    }
+
+    /// Interrupt until the statements end. A server ignores a request that arrives before
+    /// the statement starts, and one can get lost on the way.
+    fn send_until_ended(&self) {
+        let mut pause = RESEND;
+        let mut running = self.interrupt();
+        while let Some(interrupt) = running.as_mut() {
+            interrupt.sent = true;
+            (interrupt.send)();
+            let waited = self.ended.wait_timeout(running, pause);
+            (running, _) = waited.unwrap_or_else(PoisonError::into_inner);
+            pause *= 2;
+        }
     }
 }
 
@@ -172,17 +229,12 @@ impl Drop for Waiting {
         if self.stop.interrupt().is_none() {
             return;
         }
-        let stop = self.stop.clone();
-        let interrupt = move || {
-            if let Some(interrupt) = stop.interrupt().take() {
-                interrupt();
-            }
-        };
         // A remote interrupt must not block an asynchronous worker thread.
         if !self.remote {
-            interrupt();
+            self.stop.send();
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn_blocking(interrupt);
+            let stop = self.stop.clone();
+            runtime.spawn_blocking(move || stop.send_until_ended());
         }
     }
 }
@@ -272,9 +324,9 @@ impl<D: Driver> Lease<D> {
         let db = self.db.as_ref().ok_or(StoreError::Unavailable)?;
         let mut buffer = Uuid::encode_buffer();
         let tenant = tenant.0.hyphenated().encode_lower(&mut buffer);
-        *stop.interrupt() = Some(Box::new(db.interrupter()));
+        let running = stop.start(db.interrupter());
         let result = work(&Scoped { db, tenant, stop });
-        if stop.interrupt().take().is_some() {
+        if !running.end() {
             return result;
         }
         // A server can act on an interrupt after the statement it was meant for, so nothing
@@ -331,5 +383,55 @@ impl<D: Driver> Drop for Lease<D> {
         } else if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn_blocking(restore);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::mpsc::channel;
+    use std::thread;
+
+    use super::{Duration, Stop};
+
+    const LONG: Duration = Duration::from_secs(10);
+
+    #[test]
+    fn a_lost_interrupt_is_sent_again() {
+        let stop = Stop::default();
+        let (send, interrupts) = channel();
+        let running = stop.start(move || send.send(()).unwrap_or_default());
+
+        thread::scope(|scope| {
+            let sender = scope.spawn(|| stop.send_until_ended());
+            // The statement ends only with the third interrupt.
+            for _ in 0..3 {
+                interrupts.recv_timeout(LONG).expect("another interrupt");
+            }
+            assert!(running.end());
+            sender.join().expect("the sender stops with the statement");
+        });
+
+        assert!(stop.interrupt().is_none());
+    }
+
+    #[test]
+    fn statements_that_nobody_interrupted_keep_their_result() {
+        let stop = Stop::default();
+        assert!(!stop.start(|| ()).end());
+        // Too late for these statements.
+        stop.send_until_ended();
+        assert!(!stop.start(|| ()).end());
+    }
+
+    #[test]
+    fn a_panic_ends_the_statements() {
+        let stop = Stop::default();
+        let work = || {
+            let _running = stop.start(|| ());
+            panic!("work failed");
+        };
+        assert!(catch_unwind(AssertUnwindSafe(work)).is_err());
+        stop.send_until_ended();
     }
 }

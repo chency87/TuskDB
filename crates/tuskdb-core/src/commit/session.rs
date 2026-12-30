@@ -69,7 +69,7 @@ where
         }
     }
 
-    /// Close a session. Closing it again changes nothing.
+    /// Close a session. One that is already gone counts as closed.
     ///
     /// # Errors
     ///

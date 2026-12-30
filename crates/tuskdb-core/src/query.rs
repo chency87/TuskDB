@@ -99,6 +99,8 @@ pub fn guard() -> Guard<v1::EntryQuery> {
 macro_rules! read_request {
     ($($request:ty),+) => {$(
         impl Request for $request {
+            const MALFORMED: ErrorKind = ErrorKind::InvalidQuery;
+
             fn needs(&self) -> BTreeSet<Permission> {
                 [Permission::Read].into()
             }

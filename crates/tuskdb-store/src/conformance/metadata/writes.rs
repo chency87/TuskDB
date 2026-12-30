@@ -60,6 +60,8 @@ pub(super) async fn retry_and_conflicts(store: &impl Provider, d: Deadline) {
         tx.changes_of(Seq(4)).await,
         Ok(vec![put(Row::Entry(page(4)))])
     );
+    // Definitions, accounts and keys read back like rows do.
+    assert_eq!(tx.changes_of(Seq(1)).await, Ok(super::setup().to_vec()));
     let stored = tx.record_of(Seq(4)).await.expect("record");
     assert_eq!(stored.outcome, record(4).outcome);
     assert_eq!(stored.catalog, CatalogVersion(1));
@@ -120,6 +122,9 @@ pub(super) async fn leases(store: &impl Provider, id: SessionId, clock: &impl Cl
         store.refresh_session(&owner, id, d).await,
         Err(StoreError::SessionExpired)
     );
+
+    let unknown = SessionId(Uuid::from_u128(404));
+    assert_eq!(store.close_session(&owner, unknown, d).await, Ok(()));
 
     let ttl = Duration::from_millis(2);
     let short = store.open_session(&owner, ttl, d).await.expect("new lease");

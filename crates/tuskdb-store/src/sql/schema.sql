@@ -8,9 +8,11 @@ CREATE TABLE IF NOT EXISTS commits (
     PRIMARY KEY (tenant_id, seq), UNIQUE (tenant_id, commit_id)
 );
 CREATE INDEX IF NOT EXISTS session_commits ON commits (tenant_id, session_id, seq);
+-- What a request answered, for its retries. A commit has the answer in its own payload, and
+-- a request that changed nothing has it here.
 CREATE TABLE IF NOT EXISTS outcomes (
     tenant_id TEXT NOT NULL, requester TEXT NOT NULL, request_key TEXT NOT NULL,
-    payload TEXT NOT NULL,
+    seq BIGINT, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, requester, request_key)
 );
 CREATE TABLE IF NOT EXISTS outbox (
@@ -40,10 +42,14 @@ CREATE TABLE IF NOT EXISTS tenants (
     active TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, managed_id), UNIQUE (tenant_id, name)
 );
+-- Closing a session deletes it. Opening one deletes a few that expired, given here in
+-- milliseconds since 1970.
 CREATE TABLE IF NOT EXISTS sessions (
-    tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, payload TEXT NOT NULL,
+    tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, expires BIGINT NOT NULL,
+    payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, session_id)
 );
+CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions (tenant_id, expires);
 CREATE TABLE IF NOT EXISTS blobs (
     tenant_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, digest)
@@ -130,9 +136,9 @@ CREATE TABLE IF NOT EXISTS replacements (
     tenant_id TEXT NOT NULL, entry_id TEXT NOT NULL, seq BIGINT NOT NULL,
     PRIMARY KEY (tenant_id, entry_id, seq)
 );
+-- The payload is empty for a new version, which the versions table has under the same key.
 CREATE TABLE IF NOT EXISTS row_changes (
     tenant_id TEXT NOT NULL, seq BIGINT NOT NULL, ordinal BIGINT NOT NULL,
     row_key TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, seq, ordinal)
 );
-CREATE INDEX IF NOT EXISTS change_by_version ON row_changes (tenant_id, row_key, seq);

@@ -140,7 +140,7 @@ Stages before the transaction (authorization, schema validation, checking block 
 | Layer | Module | Responsibility | Pattern |
 | --- | --- | --- | --- |
 | API | `commit.api` | Decodes core API calls, runs the guard, encodes results and 409 conflicts | Anti-corruption layer |
-| Application | `commit.sessions` | Opens, refreshes, closes and expires sessions; keeps each session’s base, which moves only on refresh | Lease |
+| Application | `commit.sessions` | Opens, refreshes and closes sessions, and removes expired ones as others open; keeps each session’s base, which moves only on refresh | Lease |
 | Application | `commit.pipeline` | Checks replay before staging and again under the head lock. Stores unchanged results separately. Commits changes, result IDs and the outbox item atomically | Pipeline (chain of responsibility) |
 | Application | `commit.capture` | Checks up to 1,000 distinct origins in one transaction. Commits changed revisions together or records just the retry result for an unchanged batch | Command |
 | Application | `commit.admin` | Performs authorized source erasure, entry redaction and the history truncation commit through the commit pipeline. | Command |
@@ -316,7 +316,7 @@ One [adapter](../crates/tuskdb-blob/src/object.rs) over the Rust `object_store` 
 | `blob.location` | Backend | Status |
 | --- | --- | --- |
 | `file:///var/lib/tuskdb/blobs` | A local directory, flushed to disk before an upload is acknowledged | Built, the default |
-| `s3://bucket/prefix` | S3 or a compatible service, with the usual `aws_` options such as an endpoint | Built |
+| `s3://bucket/prefix` | S3 or a compatible service, with the usual `aws_` options such as an endpoint. An unknown option stops the start | Built |
 | `gs://…`, `az://…` | Google Cloud Storage, Azure Blob Storage | One Cargo feature each, when a deployment needs one |
 
 Supporting another store that the library knows takes a feature and a run of the conformance suite, and no TuskDB code. A store it does not know implements `BlobStore` itself.
@@ -368,7 +368,7 @@ A team that needs Word files runs its own extractor: it reads each new `.docx` r
 
 Behavior every implementation needs (tenant scoping, hashing, encryption, chunking, retries, metrics, caching) is written once as pipeline stages, so a backend implements only its own operations. Each stage implements the same trait as the backend and wraps the next one (the decorator pattern); the composition root assembles the chain from configuration and from the capabilities the backend declares. These pipelines are the only interception points. PostgreSQL hooks, by contrast, are global function pointers that each extension chains by hand, so their order depends on load order; here a chain’s stages and their order are declared.
 
-**Built today.** One stage exists: `VerifyDigest`, which checks length and SHA-256 before a blob is published. The composition root must install it, because the adapter trusts the hash it is given. The adapter over `object_store` itself puts the tenant in the key and skips bytes that are already there, and the library retries. The other stages below are built when something needs them.
+**Built today.** One stage exists: `VerifyDigest`, which checks SHA-256 before a blob is published and again whenever a whole blob is read. A damaged blob is an internal error at the end of the stream, and the log names it. A byte range cannot be checked. The check took 27 ms for 64 MiB and 0.2 ms for 256 KiB. The composition root must install it, because the adapter trusts the hash it is given. The adapter over `object_store` itself puts the tenant in the key and skips bytes that are already there, and the library retries. The other stages below are built when something needs them.
 
 ![A backend implements only its own operations; shared stages wrap every backend the same way](images/03-blob-pipeline.png)
 

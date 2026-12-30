@@ -2,6 +2,7 @@ use std::num::NonZeroU32;
 use std::time::{Duration, Instant, SystemTime};
 
 use secrecy::ExposeSecret;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tuskdb_common::clock::{Clock, Timeout};
 use tuskdb_common::model::{
@@ -10,7 +11,7 @@ use tuskdb_common::model::{
 };
 use tuskdb_contracts::v1::{CommitRequest, EntryQuery, ErrorKind, Update};
 use tuskdb_core::failure::Failure;
-use tuskdb_core::guard::{Entrant, Gate, RateLimit, Refusal};
+use tuskdb_core::guard::{Entrant, Gate, RateLimit, Refusal, Request, decode};
 use tuskdb_core::{commit, query};
 use tuskdb_security::auth::{AuthError, Authenticator, Credential};
 use uuid::Uuid;
@@ -239,5 +240,42 @@ async fn workers_do_not_use_up_a_tenants_rate() {
     );
     for _ in 0..=RATE.get() {
         assert!(gate.enter(&key("known"), deadline()).await.is_ok());
+    }
+}
+
+#[test]
+fn a_field_that_a_request_does_not_have_is_refused_by_name() {
+    fn refused<R: Request + DeserializeOwned>(body: &str) -> (ErrorKind, String) {
+        let failure = decode::<R>(body.as_bytes()).err().expect("refused");
+        let hint = failure.detail().hint.clone();
+        (failure.kind(), hint.expect("hint"))
+    }
+    let put = |field: &str| json!({"updates": [{"put": {"slug": "a", "kind": "Page", field: {"any": {"b": 1}}}}]});
+    // Property names are the caller's own.
+    let known = decode::<CommitRequest>(put("properties").to_string().as_bytes());
+    assert_eq!(known.expect("request").updates.len(), 1);
+    for (body, field) in [
+        (put("propertys").to_string(), "updates.0.put.propertys"),
+        (r#"{"updates":[{"putt":{}}]}"#.to_owned(), "updates.0.putt"),
+        (
+            r#"{"tenant":"acme","principal":"alice"}"#.to_owned(),
+            "tenant",
+        ),
+    ] {
+        let expected = (ErrorKind::InvalidUpdate, format!("unknown field {field:?}"));
+        assert_eq!(refused::<CommitRequest>(&body), expected);
+    }
+    let expected = "unknown field \"steps.0.filter.nmae\"".to_owned();
+    let filter = r#"{"steps":[{"filter":{"namespace":"property","nmae":"year"}}]}"#;
+    assert_eq!(
+        refused::<EntryQuery>(filter),
+        (ErrorKind::InvalidQuery, expected)
+    );
+    for body in ["", "{", "[]", "{} {}", r#"{"page_size":"many"}"#] {
+        assert_eq!(
+            refused::<EntryQuery>(body).0,
+            ErrorKind::InvalidQuery,
+            "{body}"
+        );
     }
 }

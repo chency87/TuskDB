@@ -22,6 +22,7 @@ futures-util.workspace = true
 prost.workspace = true # Encodes the events of a commit.
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
+serde_ignored = "0.1" # Names a request field that does not exist.
 uuid.workspace = true
 tokio = { workspace = true, features = ["rt"] } # Hashing runs on the blocking pool.
 base64 = "0.22" # Snapshot tokens.

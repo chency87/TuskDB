@@ -1,6 +1,6 @@
 //! Point lookups shared by transactions and ordinary reads.
 
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tuskdb_common::model::{
     BlobKey, Caller, CommitId, CommitRef, CredentialId, PrincipalId, Seq, SessionId, TenantId,
 };
@@ -97,12 +97,22 @@ pub(super) fn access(
     )
 }
 
+/// The part that a retry needs, of a whole commit too.
+#[derive(Deserialize)]
+struct Answered {
+    outcome: StoredOutcome,
+}
+
 pub(super) fn prior(db: &dyn Sql, key: &IdempotencyKey) -> Result<Option<StoredOutcome>> {
-    get(
+    let answered: Option<Answered> = get(
         db,
-        "SELECT payload FROM outcomes WHERE tenant_id = ?1 AND requester = ?2 AND request_key = ?3",
+        r#"SELECT CASE WHEN o.seq IS NULL THEN '{"outcome":' || o.payload || '}'
+                       ELSE c.payload END
+           FROM outcomes o LEFT JOIN commits c ON c.tenant_id = ?1 AND c.seq = o.seq
+           WHERE o.tenant_id = ?1 AND o.requester = ?2 AND o.request_key = ?3"#,
         &[&key.requester.0.to_string(), key.name.as_str()],
-    )
+    )?;
+    Ok(answered.map(|answered| answered.outcome))
 }
 
 pub(super) fn lease(db: &dyn Sql, caller: &Caller, id: SessionId) -> Result<SessionRow> {

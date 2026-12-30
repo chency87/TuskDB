@@ -104,8 +104,9 @@ pub trait MetadataStore: Send + Sync + 'static {
         id: CommitId,
         d: Deadline,
     ) -> impl Operation<Option<CommitRef>>;
-    /// Allocate a fresh lease at head. Reject zero or unrepresentable lifetimes, and a caller
-    /// whose tenant is not active or whose access was withdrawn.
+    /// Allocate a fresh lease at head, and remove a few expired ones of the tenant. Reject
+    /// zero or unrepresentable lifetimes, and a caller whose tenant is not active or whose
+    /// access was withdrawn.
     fn open_session(
         &self,
         caller: &Caller,
@@ -121,7 +122,7 @@ pub trait MetadataStore: Send + Sync + 'static {
         id: SessionId,
         d: Deadline,
     ) -> impl Operation<SessionRow>;
-    /// Close a lease idempotently for its owner.
+    /// Remove a lease for its owner. One that is not there counts as closed.
     fn close_session(&self, caller: &Caller, id: SessionId, d: Deadline) -> impl Operation<()>;
     /// Record uploads, or extend their holds, all or none. MissingBlob means that a
     /// deletion of one has started.

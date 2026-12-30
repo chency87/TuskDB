@@ -51,6 +51,7 @@ pub struct CommitRef {
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct BlobKey {
     pub tenant: TenantId,
+    #[serde(with = "crate::base64")]
     pub sha256: [u8; 32],
 }
 
@@ -151,6 +152,7 @@ pub struct BlockRange {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct MappedBlock {
     pub range: BlockRange,
+    #[serde(with = "crate::base64")]
     pub text_hash: [u8; 32],
 }
 

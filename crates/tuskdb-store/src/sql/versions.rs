@@ -1,7 +1,7 @@
 //! Encode the stable row order once at write time. SQL can then seek past a
 //! continuation key without reconstructing Rust values for preceding versions.
 
-use crate::model::{Row, RowChange, RowKey, VersionedRow};
+use crate::model::{Row, RowKey, VersionedRow};
 use serde_json::Value;
 use tuskdb_common::model::Seq;
 use tuskdb_common::query::Scalar;
@@ -226,11 +226,6 @@ pub(super) fn scrub_version(db: &dyn Sql, version: &VersionedRow) -> Result<()> 
         "UPDATE versions SET payload = ?2
          WHERE tenant_id = ?1 AND row_key = ?3 AND seq = CAST(?4 AS BIGINT)",
         &[&json(version)?, &key, &seq],
-    )?;
-    db.execute(
-        "UPDATE row_changes SET payload = ?2
-         WHERE tenant_id = ?1 AND row_key = ?3 AND seq = CAST(?4 AS BIGINT)",
-        &[&json(&RowChange::Put(version.row.clone()))?, &key, &seq],
     )?;
     db.execute(
         "DELETE FROM properties WHERE tenant_id = ?1 AND row_key = ?2 AND seq = CAST(?3 AS BIGINT)",

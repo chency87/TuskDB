@@ -2,7 +2,7 @@
 //! reservation cannot change underneath a transaction that holds it.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
@@ -31,10 +31,20 @@ fn admit(db: &dyn Sql, principal: PrincipalId, credential: CredentialId) -> Resu
         .ok_or(StoreError::Denied)
 }
 
-fn update_session(db: &dyn Sql, row: &SessionRow) -> Result<()> {
+fn millis(time: SystemTime) -> Result<i64> {
+    let since = time.duration_since(UNIX_EPOCH).map_err(|_| broken())?;
+    i64::try_from(since.as_millis()).map_err(|_| broken())
+}
+
+/// Every new session makes room for itself, so expired ones cannot pile up and need no job of
+/// their own. The limit bounds how long one call holds the tenant's lock.
+fn remove_expired_sessions(db: &dyn Sql, now: SystemTime) -> Result<()> {
+    // Both times are rounded down, so only a smaller one has surely passed.
     db.execute(
-        "UPDATE sessions SET payload = ?2 WHERE tenant_id = ?1 AND session_id = ?3",
-        &[&json(row)?, &row.id.0.to_string()],
+        "DELETE FROM sessions WHERE tenant_id = ?1 AND session_id IN (
+             SELECT session_id FROM sessions
+             WHERE tenant_id = ?1 AND expires < CAST(?2 AS BIGINT) ORDER BY expires LIMIT 10)",
+        &[&millis(now)?.to_string()],
     )
 }
 
@@ -106,18 +116,20 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
             {
                 return Err(broken());
             }
+            let now = clock.wall_time();
+            remove_expired_sessions(db, now)?;
             let row = SessionRow {
                 id,
                 tenant,
                 principal,
                 credential,
                 base: head(db)?.map_or(Seq(0), |at| at.seq),
-                expires: clock.wall_time().checked_add(ttl).ok_or_else(|| broken())?,
-                closed: false,
+                expires: now.checked_add(ttl).ok_or_else(|| broken())?,
             };
             db.execute(
-                "INSERT INTO sessions (tenant_id, session_id, payload) VALUES (?1, ?2, ?3)",
-                &[&key, &json(&row)?],
+                "INSERT INTO sessions (tenant_id, session_id, expires, payload)
+                 VALUES (?1, ?2, CAST(?3 AS BIGINT), ?4)",
+                &[&key, &millis(row.expires)?.to_string(), &json(&row)?],
             )?;
             Ok(row)
         })
@@ -148,7 +160,10 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
             let mut row = lease(db, &caller, id)?;
             row.base = head(db)?.map_or(Seq(0), |at| at.seq);
             check_live(&row, clock.wall_time())?;
-            update_session(db, &row)?;
+            db.execute(
+                "UPDATE sessions SET payload = ?2 WHERE tenant_id = ?1 AND session_id = ?3",
+                &[&json(&row)?, &id.0.to_string()],
+            )?;
             Ok(row)
         })
         .await
@@ -156,13 +171,13 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
 
     async fn close_session(&self, caller: &Caller, id: SessionId, d: Deadline) -> Result<()> {
         let caller = caller.clone();
-        self.write_db(caller.tenant, d, move |db| {
-            let mut row = lease(db, &caller, id)?;
-            if !row.closed {
-                row.closed = true;
-                update_session(db, &row)?;
-            }
-            Ok(())
+        self.write_db(caller.tenant, d, move |db| match lease(db, &caller, id) {
+            Ok(_) => db.execute(
+                "DELETE FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
+                &[&id.0.to_string()],
+            ),
+            Err(StoreError::SessionExpired) => Ok(()),
+            Err(error) => Err(error),
         })
         .await
     }

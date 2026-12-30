@@ -28,6 +28,9 @@ rustc-ice-*.txt
 # Local CodeGraph index
 /.codegraph/
 
+# Local Claude Code files and worktrees
+/.claude/
+
 
 # Local secrets and connection settings
 .env

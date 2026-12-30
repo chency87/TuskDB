@@ -21,7 +21,7 @@ use tuskdb_core::Metadata;
 use tuskdb_core::commit::{self, CommitLimits};
 use tuskdb_core::control::{self, catalog_guard, operator_guard};
 use tuskdb_core::failure::Failure;
-use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request};
+use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request, decode};
 use tuskdb_security::auth::{ApiKeys, Credential, Secret};
 use tuskdb_sim::{SimClock, blobs, metadata};
 use tuskdb_store::feed::OutboxReader;
@@ -91,11 +91,11 @@ fn kind<T>(result: Result<T, Failure>) -> ErrorKind {
 }
 
 /// A request with a key of its own.
-fn keyed<R: serde::de::DeserializeOwned>(mut request: Value) -> R {
+fn keyed<R: Request + serde::de::DeserializeOwned>(mut request: Value) -> R {
     if request.get("idempotency_key").is_none() {
         request["idempotency_key"] = next_id().to_string().into();
     }
-    serde_json::from_value(request).expect("request")
+    decode(request.to_string().as_bytes()).expect("request")
 }
 
 impl<M: Metadata> World<M> {

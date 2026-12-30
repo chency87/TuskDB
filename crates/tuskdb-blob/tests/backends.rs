@@ -39,8 +39,24 @@ async fn check(store: impl BlobStore, tenants: [TenantId; 3]) {
     let d = deadline();
     let [first, second, large] = tenants;
     blob_store(&store, [first, second], &SystemClock, d).await;
+    // The backend trusts the name it is given, so this stands for damage in storage.
+    let damaged = BlobKey {
+        tenant: first,
+        sha256: Sha256::digest("text").into(),
+    };
+    let body = tuskdb_blob::traits::bytes("test");
+    let put = store.put_if_absent(&damaged, body, 4, d).await;
+    assert_eq!(put, Ok(PutOutcome::Created));
     let store = VerifyDigest.layer(store);
     verify_digest(&store, first, d).await;
+    for (range, expected) in [
+        (None, Err(BlobError::Digest)),
+        (Some(1..3), Ok(vec![Bytes::from("es")])),
+    ] {
+        let read = store.get(&damaged, range, d).await.expect("object");
+        assert_eq!(read.try_collect::<Vec<_>>().await, expected);
+    }
+    store.delete(&damaged, d).await.expect("delete");
 
     let chunk = Bytes::from((0..=u8::MAX).cycle().take(1 << 20).collect::<Vec<_>>());
     let count = 17;
@@ -120,6 +136,20 @@ async fn s3_bucket_conforms() {
         [1, 2, 3].map(|n| TenantId(Uuid::from_u128(started * 4 + n))),
     )
     .await;
+}
+
+#[cfg(feature = "s3")]
+#[test]
+fn a_misspelled_setting_is_refused_by_name() {
+    let open = |name: &str| {
+        let options = [(name.to_owned(), "http://127.0.0.1:1".to_owned())];
+        ObjectBlobs::open("s3://blobs/tuskdb", options, SystemClock).map(|_| ())
+    };
+    for known in ["aws_endpoint", "AWS_ENDPOINT", "endpoint"] {
+        assert!(open(known).is_ok(), "{known}");
+    }
+    let refused = open("aws_endpiont").expect_err("unknown setting");
+    assert!(refused.to_string().contains("aws_endpiont"), "{refused}");
 }
 
 #[test]

@@ -3,7 +3,8 @@
 //!
 //! 1. The [Gate] authenticates the credential, then admits the tenant. It needs no request,
 //!    so it can refuse before a large body is read.
-//! 2. The [Guard] of the operation runs its filters over the decoded request: permission,
+//! 2. [decode] reads the JSON body and refuses a field that the request does not have.
+//! 3. The [Guard] of the operation runs its filters over the decoded request: permission,
 //!    limits, form. It returns a [Permit], and operations accept nothing else.
 //!
 //! Filters decide what a request alone can tell. Whether a caller may touch a particular
@@ -15,6 +16,7 @@ mod rate;
 use std::collections::BTreeSet;
 use std::time::Duration;
 
+use serde::de::DeserializeOwned;
 use thiserror::Error;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Caller, Deadline, Permission, PrincipalKind};
@@ -22,7 +24,7 @@ use tuskdb_contracts::v1::ErrorKind;
 use tuskdb_security::auth::{AuthError, Authenticator, Credential};
 use tuskdb_security::policy::listed;
 
-use crate::failure::RETRY_AFTER;
+use crate::failure::{Failure, RETRY_AFTER};
 
 pub use rate::RateLimit;
 
@@ -113,8 +115,41 @@ impl<A: Authenticator, C: Clock> Gate<A, C> {
 
 /// A decoded request that names the permissions it uses.
 pub trait Request {
+    /// What a caller is told about a body that is not such a request.
+    const MALFORMED: ErrorKind = ErrorKind::InvalidUpdate;
+
     /// Permissions the credential must list, whatever entries the request touches.
     fn needs(&self) -> BTreeSet<Permission>;
+}
+
+/// Read the JSON body of a request.
+///
+/// The wire types skip fields they do not know, so that clients can read the answers of a
+/// newer server. In a request such a field is a misspelling, or asks for something that this
+/// server cannot do, and the caller has to learn of it.
+///
+/// # Arguments
+///
+/// * `body` - The whole body.
+///
+/// # Errors
+///
+/// Returns the request's [Request::MALFORMED] kind. The hint names the first unknown field, or
+/// says why the body cannot be read.
+pub fn decode<R: Request + DeserializeOwned>(body: &[u8]) -> Result<R, Failure> {
+    let mut unknown = None;
+    let mut json = serde_json::Deserializer::from_slice(body);
+    let request = serde_ignored::deserialize(&mut json, |path| {
+        // The path shows each optional level as a question mark.
+        unknown.get_or_insert_with(|| path.to_string().replace(".?.", "."));
+    });
+    let request = request.and_then(|request| json.end().map(|()| request));
+    let malformed = |hint| Failure::from(R::MALFORMED).hint(hint);
+    let request = request.map_err(|error| malformed(error.to_string()))?;
+    match unknown {
+        Some(field) => Err(malformed(format!("unknown field {field:?}"))),
+        None => Ok(request),
+    }
 }
 
 /// One check of a decoded request. It reads no store.

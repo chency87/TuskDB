@@ -76,7 +76,7 @@ pub enum BlobError {
     /// Declared length disagrees with streamed bytes.
     #[error("incorrect object length")]
     Length,
-    /// The plaintext digest does not match its key.
+    /// The bytes of an upload, or of a stored object, do not match its key.
     #[error("blob digest mismatch")]
     Digest,
     /// The backend cannot store this object.

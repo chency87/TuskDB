@@ -151,7 +151,7 @@ selects the backend, from those that a Cargo feature compiled in:
 | `s3://bucket/prefix` | `s3` | `cargo test --locked -p tuskdb-blob --features s3 -- --ignored` |
 
 The S3 test needs `TUSKDB_TEST_S3_URL` and the usual `AWS_` variables, and any
-S3-compatible server. On a real bucket, set a lifecycle rule that aborts incomplete
+S3-compatible server. A misspelled S3 setting is refused. On a real bucket, set a lifecycle rule that aborts incomplete
 multipart uploads, which an interrupted upload can leave behind.
 
 Each request borrows one of `pool_size` connections. Reads run in one read
@@ -173,6 +173,11 @@ then fails with `Unavailable`:
   `CREATE DATABASE tuskdb TEMPLATE template0 ENCODING 'UTF8' LC_COLLATE 'C' LC_CTYPE 'C'`.
   Right after a large first import, grouped listings can be slow until PostgreSQL has
   collected statistics, which autovacuum does within about a minute.
+  The connection's `sslmode` decides about encryption. `prefer`, the default, encrypts if
+  the server can, without checking its certificate. `require` insists on encryption and on
+  a certificate for the host's name from an authority that the system trusts. To trust
+  another one, name a PEM file in `SSL_CERT_FILE`. It replaces the system's list, for S3 as
+  well, so it must hold every authority the process needs.
   The tests read `TUSKDB_TEST_POSTGRES_URL` from the environment or `.env` and fail
   without it.
 

@@ -14,6 +14,7 @@ serde = { workspace = true, features = ["derive"] }
 thiserror.workspace = true
 futures-util.workspace = true
 serde_json.workspace = true
+base64 = { version = "0.23", default-features = false, features = ["alloc"] } # Stored hashes.
 sha2 = "0.11" # Block and quote hashes.
 unicode-normalization = "0.1" # Compatibility forms of extracted text.
 # Kind schemas. Default features would fetch remote references.

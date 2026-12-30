@@ -35,7 +35,8 @@ fn alternatives_are_exclusive_and_caller_identity_is_out_of_band() {
     ] {
         assert!(serde_json::from_value::<CommitRequest>(input).is_err());
     }
-    // The request has no identity field: identity in a body is dropped, never used.
+    // The request has no identity field, so identity in a body is never used. The types skip
+    // it, and the server's decoder refuses it.
     for input in [json!({"tenant": "acme"}), json!({"principal": "alice"})] {
         assert_eq!(
             serde_json::from_value::<CommitRequest>(input).unwrap(),

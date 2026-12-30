@@ -81,7 +81,8 @@ fn name(value: &str) -> Name {
     Name::new(value).expect("valid fixture name")
 }
 
-fn caller() -> Caller {
+/// The author of the seeded history.
+pub fn caller() -> Caller {
     Caller {
         tenant: TENANT,
         credential: CREDENTIAL,

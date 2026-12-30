@@ -368,6 +368,35 @@ macro_rules! database_tests {
             }
 
             #[tokio::test]
+            async fn only_live_sessions_are_stored() {
+                let fixture = <$fixture>::new();
+                let store = open(&fixture, POOL).await;
+                let kept = metadata::seed(&store, &TestClock).await;
+                let (owner, d) = (metadata::caller(), deadline());
+                let session = async |ttl| {
+                    let opened = store.open_session(&owner, ttl, d).await;
+                    opened.expect("open session").id
+                };
+                for _ in 0..12 {
+                    // Removes nothing yet: each lasts longer than the loop.
+                    session(Duration::from_secs(1)).await;
+                }
+                assert_eq!(fixture.rows(&["sessions"]), 13);
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+
+                // Each call removes at most ten.
+                session(HOUR).await;
+                assert_eq!(fixture.rows(&["sessions"]), 4);
+                let last = session(HOUR).await;
+                assert_eq!(fixture.rows(&["sessions"]), 3);
+
+                store.close_session(&owner, last, d).await.expect("close");
+                assert_eq!(fixture.rows(&["sessions"]), 2);
+                assert_eq!(store.close_session(&owner, last, d).await, Ok(()));
+                assert!(store.session(&owner, kept, d).await.is_ok());
+            }
+
+            #[tokio::test]
             async fn requests_beyond_the_pool_size_wait_and_complete() {
                 let fixture = <$fixture>::new();
                 let store = open(&fixture, NonZeroUsize::new(2).expect("two")).await;
@@ -586,6 +615,153 @@ mod server {
 #[cfg(feature = "postgres")]
 database_tests!(postgres, PostgresStore, server::Database);
 
+/// A server that accepts encrypted connections only and passes them on to the test server.
+#[cfg(feature = "postgres")]
+mod encrypted {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use postgres::Config;
+    use postgres::config::{Host, SslMode};
+    use rcgen::{CertifiedKey, generate_simple_self_signed};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::crypto::aws_lc_rs;
+
+    // What a client asks for in the first bytes of a connection: encryption, or that a
+    // statement is cancelled.
+    const ENCRYPT: [u8; 8] = [0, 0, 0, 8, 4, 210, 22, 47];
+    const CANCEL: [u8; 8] = [0, 0, 0, 16, 4, 210, 22, 46];
+
+    /// Start the server and return its settings and its own certificate, as PEM. The first
+    /// request to cancel a statement and then every second one is lost, as PostgreSQL does
+    /// with one that comes before the statement starts.
+    pub async fn server(behind: &Config, mode: SslMode) -> (Config, String) {
+        let made = generate_simple_self_signed(["localhost".to_owned()]);
+        let CertifiedKey { cert, signing_key } = made.expect("certificate");
+        let tls = ServerConfig::builder_with_provider(aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.der().clone()], signing_key.into())
+            .expect("server settings");
+        let tls = TlsAcceptor::from(Arc::new(tls));
+        let [Host::Tcp(host)] = behind.get_hosts() else {
+            panic!("the test server has one host name");
+        };
+        let port = behind.get_ports().first().copied().unwrap_or(5432);
+        let behind_address = (host.clone(), port);
+        let listener = TcpListener::bind(("localhost", 0)).await.expect("listen");
+        let port = listener.local_addr().expect("address").port();
+        let lose = Arc::new(AtomicBool::new(true));
+        tokio::spawn(async move {
+            while let Ok((mut client, _)) = listener.accept().await {
+                let (tls, address) = (tls.clone(), behind_address.clone());
+                let lose = lose.clone();
+                tokio::spawn(async move {
+                    let mut asked = [0; 8];
+                    client.read_exact(&mut asked).await?;
+                    // Anyone who does not ask for encryption is hung up on.
+                    if asked != ENCRYPT {
+                        return Ok(());
+                    }
+                    client.write_all(b"S").await?;
+                    let mut client = tls.accept(client).await?;
+                    client.read_exact(&mut asked).await?;
+                    if asked == CANCEL && lose.fetch_xor(true, Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let mut server = TcpStream::connect(address).await?;
+                    server.write_all(&asked).await?;
+                    copy_bidirectional(&mut client, &mut server).await?;
+                    std::io::Result::Ok(())
+                });
+            }
+        });
+        let mut config = Config::new();
+        config.host("localhost").port(port).ssl_mode(mode);
+        config.user(behind.get_user().expect("user"));
+        config.password(behind.get_password().unwrap_or_default());
+        config.dbname(behind.get_dbname().expect("test database"));
+        (config, cert.pem())
+    }
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_encrypts_as_its_settings_say() {
+    use ::postgres::config::SslMode::{Disable, Prefer, Require};
+    use tuskdb_store::postgres::PostgresStore;
+
+    let fixture = server::Database::new();
+    let opens = async |config| {
+        let store = PostgresStore::open(config, TestClock, session_ids(), POOL, WRITER_WAIT);
+        store.await.is_ok()
+    };
+    // No authority vouches for the certificate of this server, which refuses plain text.
+    for (mode, expected) in [(Disable, false), (Prefer, true), (Require, false)] {
+        let (config, _) = encrypted::server(&fixture.location(), mode).await;
+        assert_eq!(opens(config).await, expected, "{mode:?}");
+    }
+    // The test server itself does not encrypt.
+    for (mode, expected) in [(Disable, true), (Prefer, true), (Require, false)] {
+        let mut config = fixture.location();
+        config.ssl_mode(mode);
+        assert_eq!(opens(config).await, expected, "{mode:?}");
+    }
+}
+
+/// The authorities come from the environment, so the half that needs one runs in a process of
+/// its own.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_checks_the_certificate_that_it_requires() {
+    use ::postgres::config::SslMode;
+    use tuskdb_store::postgres::PostgresStore;
+
+    const SERVER: &str = "TUSKDB_TEST_ENCRYPTED_SERVER";
+    if let Ok(settings) = std::env::var(SERVER) {
+        let open = async |host: &str| {
+            let config: ::postgres::Config =
+                format!("{settings} host={host}").parse().expect("settings");
+            PostgresStore::open(config, TestClock, session_ids(), POOL, WRITER_WAIT).await
+        };
+        let store = open("localhost").await.expect("trusted server");
+        let head = store.applied_head(TenantId(Uuid::from_u128(1)), deadline());
+        assert_eq!(head.await, Ok(None));
+        // The certificate names localhost only.
+        assert!(open("127.0.0.1").await.is_err());
+        return;
+    }
+    let fixture = server::Database::new();
+    let (config, certificate) = encrypted::server(&fixture.location(), SslMode::Require).await;
+    let directory = tempfile::tempdir().expect("directory");
+    let trusted = directory.path().join("authority.pem");
+    std::fs::write(&trusted, certificate).expect("certificate file");
+    let password = config.get_password().unwrap_or_default();
+    let settings = format!(
+        "port={} user={} password='{}' dbname={} sslmode=require",
+        config.get_ports()[0],
+        config.get_user().expect("user"),
+        std::str::from_utf8(password).expect("password"),
+        config.get_dbname().expect("test database"),
+    );
+    let mut child = tokio::process::Command::new(std::env::current_exe().expect("test binary"));
+    child.args([
+        "--exact",
+        "postgres_checks_the_certificate_that_it_requires",
+    ]);
+    child.env(SERVER, settings).env("SSL_CERT_FILE", trusted);
+    let done = child.output().await.expect("test process");
+    assert!(
+        done.status.success(),
+        "{}",
+        String::from_utf8_lossy(&done.stdout)
+    );
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn postgres_writers_of_different_tenants_do_not_wait() {
@@ -708,10 +884,25 @@ async fn postgres_writers_ignore_the_default_isolation_level() {
 #[cfg(feature = "postgres")]
 #[tokio::test]
 async fn postgres_stops_abandoned_statements() {
+    let fixture = server::Database::new();
+    stops_abandoned_statements(&fixture, fixture.location()).await;
+}
+
+/// A cancel request goes over a connection of its own, which must be encrypted as well. One
+/// that is lost is sent again.
+#[cfg(feature = "postgres")]
+#[tokio::test]
+async fn postgres_stops_abandoned_statements_over_encrypted_connections() {
+    let fixture = server::Database::new();
+    let mode = ::postgres::config::SslMode::Prefer;
+    let (location, _) = encrypted::server(&fixture.location(), mode).await;
+    stops_abandoned_statements(&fixture, location).await;
+}
+
+#[cfg(feature = "postgres")]
+async fn stops_abandoned_statements(fixture: &server::Database, location: ::postgres::Config) {
     use tuskdb_store::postgres::PostgresStore;
 
-    let fixture = server::Database::new();
-    let location = fixture.location();
     let one = NonZeroUsize::MIN;
     let store = PostgresStore::open(location, TestClock, session_ids(), one, WRITER_WAIT)
         .await

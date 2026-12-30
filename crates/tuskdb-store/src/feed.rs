@@ -17,6 +17,7 @@ pub struct ChangeEvent {
     /// Immutable position in tenant history.
     pub at: CommitRef,
     /// Ordered payload encoded by the application.
+    #[serde(with = "tuskdb_common::base64")]
     pub payload: Arc<[u8]>,
 }
 

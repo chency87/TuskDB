@@ -69,6 +69,7 @@ impl Paged for EntryQuery {
 #[derive(Serialize, Deserialize)]
 struct Cursor<K> {
     snapshot: Token,
+    #[serde(with = "tuskdb_common::base64")]
     request: [u8; 32],
     after: K,
 }

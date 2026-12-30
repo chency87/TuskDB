@@ -260,7 +260,7 @@ The following table lists transaction boundaries and the owning modules. The sam
 | Blob record | The module serving put\_blob | Yes, briefly | One blob record in state pending, or its held-until time extended | Uploading bytes |
 | Catalog change | The control plane | Yes | Control-table rows, the commit row, catalog.changed, and for a definition the new catalog version | External validation and RPCs. Check authorization and the catalog version under the lock |
 | Source erasure or entry redaction | commit.admin | Yes | Recheck admin rights and apply the changes, history and events in one commit | Physical deletion, key destruction and external calls |
-| Session open, refresh, close and expiry | commit.sessions | Yes, briefly | One session row | — |
+| Session open, refresh and close | commit.sessions | Yes, briefly | One session row; an open also deletes up to ten expired ones | — |
 | Cursor ack | feed.cursors through `CursorStore` | Yes, briefly | Verify history ID and advance one cursor atomically | — |
 | Snapshot read | query.snapshot through `SnapshotStore` | No | One statement or one page, in one read transaction | Writes |
 | Rejection record (later) | commit.rejections, after a commit was rolled back for a write conflict or a precondition | No | One rejection row; the records of the blobs it names, kept until it expires | History, the head row, the outbox |
@@ -335,7 +335,7 @@ TuskDB serves many agents and people at once, so this section settles how work i
 
 **Async model.** Each unit runs one multi-threaded Tokio runtime. CPU-heavy work never runs on it: hashing a large upload and searching a text for quotes use `spawn_blocking`, and no unit parses raw source files. A search answers at the request’s deadline and checks it before each quote, so its thread is free soon after. Every queue is bounded, so overload becomes a refusal at admission instead of memory growth.
 
-**Deadlines and cancellation.** The deadline arrives with the request, becomes a `Deadline` in runtime-service, and is passed to every trait method. A caller that gives up drops the request future. In both cases the metadata store interrupts the statement that is running, rolls its transaction back and returns the connection to the pool, or closes it on PostgreSQL (system architecture, Metadata database pool). A `COMMIT` that has started is never interrupted. A writer still waiting for the head lock keeps its connection until the lock comes or `metadata.writer_wait` ends. A commit whose response is lost after `commit` returned is still durable, and the client learns its outcome by retrying with the same idempotency key.
+**Deadlines and cancellation.** The deadline arrives with the request, becomes a `Deadline` in runtime-service, and is passed to every trait method. A caller that gives up drops the request future. In both cases the metadata store interrupts the statement that is running, rolls its transaction back and returns the connection to the pool, or closes it on PostgreSQL, where it repeats the interrupt until the statement ends (system architecture, Metadata database pool). A `COMMIT` that has started is never interrupted. A writer still waiting for the head lock keeps its connection until the lock comes or `metadata.writer_wait` ends. A commit whose response is lost after `commit` returned is still durable, and the client learns its outcome by retrying with the same idempotency key.
 
 **Backpressure, end to end.** A rate limit per tenant at every API; bounded request queues; HTTP/2 flow control on feed streams; feed consumers that read at their own pace. No component pushes work into another faster than the receiver asks for it.
 
@@ -360,6 +360,7 @@ File adapters can reject unsupported writes before dispatch. Within services, a 
 | `AuthError::{Expired, Revoked, Invalid}` | The guard | unauthenticated, without saying which |
 | `Refusal`, with the time to wait | The guard | rate\_limited |
 | `BlobError::{Digest, Length}` | The blob store, on an upload | invalid\_update |
+| `BlobError::Digest` | The blob store, on a read of a whole blob whose stored bytes are damaged | internal; the log names the tenant and the blob |
 | `BlobError::Missing` | The blob store, for a blob that a request or a row names | blob\_missing |
 | `BlobError`, any other, a full disk or wrong credentials included | The blob store | overloaded, or deadline\_exceeded for a timeout; the cause is in the log |
 | `StoreError::Unavailable` | The metadata store | overloaded, with a short retry-after |
@@ -379,6 +380,8 @@ File adapters can reject unsupported writes before dispatch. Within services, a 
 | `FileError::InvalidBinding` | Missing or mismatched read context on replacement | `invalid_update` |
 | `QueryError::TooLarge` | Step, layout and page size limits | `too_large` |
 | `FeedError::Truncated { oldest }` | feed.app | feed\_truncated |
+
+Decoding comes before the guard. A JSON request that is malformed or has an unknown field becomes invalid\_query for a read and invalid\_update for any other request.
 
 The guard raises unsupported\_update for an update case that the contract does not name, and the commit pipeline, as it decodes the request, for one that is not built yet.
 

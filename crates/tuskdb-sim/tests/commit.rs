@@ -10,6 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use futures_util::future::join_all;
 use futures_util::{Stream, TryStreamExt};
 use prost::Message;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tuskdb_blob::traits::{BlobCaps, BlobError, BlobPrefix, BlobStore, ByteStream, PutOutcome};
@@ -26,7 +27,7 @@ use tuskdb_contracts::v1::{
 use tuskdb_core::Metadata;
 use tuskdb_core::commit::{self, CommitLimits, Service};
 use tuskdb_core::failure::Failure;
-use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request};
+use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request, decode};
 use tuskdb_core::query::{self, QueryLimits};
 use tuskdb_security::auth::{ApiKeys, Credential, issue};
 use tuskdb_security::policy::{Account, Fingerprint, Grant, IssuedCredential, Target};
@@ -426,7 +427,7 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
     }
 
     async fn commit(&self, id: u128, request: Value) -> Result<CommitResponse, Failure> {
-        let request: CommitRequest = serde_json::from_value(request).expect("commit request");
+        let request: CommitRequest = decoded(request);
         let guard = commit::guard(limits());
         let permit = self.permit(id, guard, request).await;
         self.service.commit(permit, self.deadline()).await
@@ -445,8 +446,7 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
     }
 
     async fn session(&self, id: u128, seconds: i64) -> String {
-        let request: OpenSessionRequest =
-            serde_json::from_value(json!({"ttl": format!("{seconds}s")})).expect("request");
+        let request: OpenSessionRequest = decoded(json!({"ttl": format!("{seconds}s")}));
         let permit = self.permit(id, Guard::default(), request).await;
         let opened = self.service.open_session(permit, self.deadline()).await;
         opened.expect("session").session
@@ -504,6 +504,10 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
 
 fn kind<T>(result: Result<T, Failure>) -> ErrorKind {
     result.map(|_| ()).expect_err("refused").kind()
+}
+
+fn decoded<R: Request + DeserializeOwned>(request: Value) -> R {
+    decode(request.to_string().as_bytes()).expect("request")
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -1921,7 +1925,7 @@ async fn preconditions_come_before_the_rules_of_an_update() {
 }
 
 fn commit_request(request: &Value) -> CommitRequest {
-    serde_json::from_value(request.clone()).expect("commit request")
+    decoded(request.clone())
 }
 
 #[tokio::test(start_paused = true)]
@@ -2035,7 +2039,7 @@ async fn a_named_text_is_read_however_many_there_are() {
         QueryLimits::default(),
     );
     let read = async |request: Value| {
-        let request: ReadRequest = serde_json::from_value(request).expect("read request");
+        let request: ReadRequest = decoded(request);
         let permit = world.permit(EDITOR, Guard::default(), request).await;
         queries.read(permit, world.deadline()).await
     };
@@ -2079,7 +2083,7 @@ async fn uploaded_files_are_looked_up_together() {
     }
     world.blobs.slow.store(true, Ordering::Relaxed);
     let request = json!({"files": files, "idempotency_key": "many"});
-    let request: CaptureRequest = serde_json::from_value(request).expect("capture request");
+    let request: CaptureRequest = decoded(request);
     let guard = Guard::default().then(limits());
     let permit = world.permit(EDITOR, guard, request).await;
     let start = world.clock.now();
@@ -2129,7 +2133,7 @@ async fn a_racing_copy_is_authorized_again() {
             if capture {
                 let request = json!({"idempotency_key": "same", "files": [{"origin": "a.txt",
                     "media_type": "text/plain", "upload": upload}]});
-                let request: CaptureRequest = serde_json::from_value(request).expect("request");
+                let request: CaptureRequest = decoded(request);
                 let permit = world.permit(EDITOR, commit::capture_guard(limits()), request);
                 let done = world.service.capture(permit.await, world.deadline());
                 done.await.map(|_| ())
@@ -2166,7 +2170,7 @@ async fn a_search_for_quotes_ends_at_the_deadline() {
         .collect();
     let request = json!({"base": {"seq": world.head().await}, "idempotency_key": "quotes",
         "updates": updates});
-    let request: CommitRequest = serde_json::from_value(request).expect("request");
+    let request: CommitRequest = decoded(request);
     let permit = world.permit(EDITOR, commit::guard(limits()), request).await;
     let start = std::time::Instant::now();
     let deadline = Deadline(world.clock.now() + Duration::from_millis(500));
@@ -2209,5 +2213,36 @@ async fn a_session_that_cannot_be_is_refused_plainly() {
     );
     for seconds in [last + 10, u64::MAX >> 1] {
         assert_eq!(kind(open(seconds).await), ErrorKind::InvalidUpdate);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_damaged_file_is_an_internal_error() {
+    let world = world().await;
+    let body = "Pilot lines start in 2027.";
+    let page = json!([{"put": {"slug": "page", "kind": "Page", "body": body}}]);
+    let made = world.update(EDITOR, 0, page).await.expect("page");
+    let queries = query::Service::new(
+        world.store.clone(),
+        world.blobs.clone(),
+        world.clock,
+        QueryLimits::default(),
+    );
+    let read = async || {
+        let request = json!({"entry": {"name": "page"}, "parts": ["body"]});
+        let permit = world.permit(EDITOR, Guard::default(), decoded(request));
+        let answer = queries.read(permit.await, world.deadline()).await;
+        answer.map(|answer| answer.body)
+    };
+    assert_eq!(read().await, Ok(Some(body.into())));
+
+    let key = world.entry(&made.entries["page"]).await.body.expect("body");
+    let name = hex(&key.sha256);
+    let tenant = world.dir.path().join(format!("blobs/t/{}/b", TENANT.0));
+    let file = tenant.join(&name[..2]).join(&name[2..4]).join(&name);
+    // One other digit, and then a file cut short.
+    for damaged in [&*body.replace('7', "8"), &body[..9]] {
+        std::fs::write(&file, damaged).expect("damage the file");
+        assert_eq!(kind(read().await), ErrorKind::Internal, "{damaged}");
     }
 }

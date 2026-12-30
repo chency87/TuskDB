@@ -43,14 +43,13 @@ impl<C: Clock> ObjectBlobs<C> {
     ///
     /// * `location` - Where the blobs are. A local directory is created if it is missing.
     /// * `options` - Settings of the backend by name, such as `aws_endpoint` and
-    ///   `aws_access_key_id`. Names it does not know are ignored, so a caller can pass the
-    ///   environment.
+    ///   `aws_access_key_id`, in any case. A local directory has none and ignores them.
     /// * `clock` - Clock of the deadlines.
     ///
     /// # Errors
     ///
-    /// Returns InvalidLocation for a malformed URL, a directory that cannot be created, bad
-    /// settings, or a scheme that was not compiled in.
+    /// Returns InvalidLocation for a malformed URL, a directory that cannot be created, a
+    /// setting that is unknown or bad, or a scheme that was not compiled in.
     pub fn open(
         location: &str,
         options: impl IntoIterator<Item = (String, String)>,
@@ -76,6 +75,14 @@ impl<C: Clock> ObjectBlobs<C> {
         // The library also knows schemes that keep nothing, such as `memory`.
         if url.scheme() != "s3" {
             return Err(invalid(&"no backend for this scheme"));
+        }
+        let options: Vec<_> = options.into_iter().collect();
+        // The library skips a name that it does not know.
+        #[cfg(feature = "s3")]
+        for (name, _) in &options {
+            let name = name.to_ascii_lowercase();
+            name.parse::<object_store::aws::AmazonS3ConfigKey>()
+                .map_err(|error| invalid(&error))?;
         }
         let (store, root) =
             object_store::parse_url_opts(&url, options).map_err(|error| invalid(&error))?;

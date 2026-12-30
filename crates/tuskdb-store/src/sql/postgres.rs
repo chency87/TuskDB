@@ -1,6 +1,13 @@
 //! PostgreSQL driver for the shared metadata statements. Tables live in the first
 //! schema of the connection's `search_path`. The synchronous client runs only on the
 //! blocking pool.
+//!
+//! The `sslmode` of the settings decides about encryption. `disable` never encrypts.
+//! `prefer`, the default, encrypts if the server can and takes any certificate, so it
+//! protects against listening only. `require` also needs a certificate for the host's name
+//! from an authority that the system, or the file in `SSL_CERT_FILE`, trusts.
+
+mod tls;
 
 use std::cell::{RefCell, RefMut};
 use std::error::Error;
@@ -8,10 +15,12 @@ use std::time::Duration;
 
 use bytes::BytesMut;
 use hashlink::LruCache;
+use postgres::config::SslMode;
 use postgres::error::SqlState;
 use postgres::fallible_iterator::FallibleIterator;
 use postgres::types::{Format, IsNull, ToSql, Type, to_sql_checked};
-use postgres::{Client, Config, NoTls, Statement};
+use postgres::{Client, Config, Statement};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 use super::Store;
 use super::driver::{Bind, Driver, Fault, SCHEMA, STATEMENT_CACHE, report};
@@ -20,12 +29,20 @@ use super::{Result, StoreError};
 /// Metadata of all tenants in one PostgreSQL database.
 pub type PostgresStore<C, G> = Store<C, G, Connection>;
 
+/// The settings of the database, and what its connections are encrypted with.
+pub struct Server {
+    config: Config,
+    tls: MakeRustlsConnect,
+}
+
 /// A pooled PostgreSQL session with its prepared statements.
 pub struct Connection {
     // Always present until drop.
     client: RefCell<Option<Client>>,
     statements: RefCell<LruCache<String, Statement>>,
     writer_wait: Duration,
+    // Cancelling a statement takes a connection of its own.
+    tls: MakeRustlsConnect,
 }
 
 // Closing the client blocks on its connection, which must not happen on an
@@ -117,6 +134,14 @@ impl Connection {
         Ok(statement)
     }
 
+    /// Whether this session crosses a network without encryption.
+    fn exposed(&self) -> Result<bool> {
+        let sql = "SELECT inet_server_addr() IS NOT NULL AND NOT ssl
+                   FROM pg_stat_ssl WHERE pid = pg_backend_pid()";
+        let session = self.client().query_one(sql, &[]).map_err(failure)?;
+        session.try_get(0).map_err(failure)
+    }
+
     fn batch(&mut self, sql: &str) -> Result<()> {
         self.client().batch_execute(sql).map_err(failure)
     }
@@ -158,12 +183,15 @@ impl Driver for Connection {
     const SINGLE_WRITER: bool = false;
     const REMOTE: bool = true;
     type Location = Config;
-    type Source = Config;
+    type Source = Server;
 
     /// Pages and cursors compare text in byte order, so the database must use the C
     /// collation and UTF-8. Concurrent openers create the tables one at a time.
-    fn prepare(config: Config, writer_wait: Duration) -> Result<Config> {
-        let mut db = Self::connect(&config, writer_wait)?;
+    fn prepare(config: Config, writer_wait: Duration) -> Result<Server> {
+        let tls = tls::connector(config.get_ssl_mode())
+            .map_err(|error| report(Self::DIALECT, Fault::Other, &error))?;
+        let server = Server { config, tls };
+        let mut db = Self::connect(&server, writer_wait)?;
         // With an ICU locale, which PostgreSQL 15 added, `datcollate` does not say the order.
         db.client()
             .query_opt(
@@ -181,14 +209,18 @@ impl Driver for Connection {
         db.batch(&format!(
             "BEGIN; SELECT pg_advisory_xact_lock(0, 0); {SCHEMA} COMMIT;"
         ))?;
-        Ok(config)
+        if server.config.get_ssl_mode() == SslMode::Prefer && db.exposed()? {
+            tracing::warn!("PostgreSQL reports that its connections are not encrypted");
+        }
+        Ok(server)
     }
 
     /// Every statement is short and written to seek through an index. By its estimates
     /// PostgreSQL would sometimes read a whole table for each member of a selection, or
     /// compile a statement for longer than it runs.
-    fn connect(config: &Config, writer_wait: Duration) -> Result<Self> {
-        let mut client = config.connect(NoTls).map_err(failure)?;
+    fn connect(server: &Server, writer_wait: Duration) -> Result<Self> {
+        let tls = server.tls.clone();
+        let mut client = server.config.connect(tls.clone()).map_err(failure)?;
         client
             .batch_execute("SET enable_seqscan = off; SET jit = off")
             .map_err(failure)?;
@@ -196,6 +228,7 @@ impl Driver for Connection {
             client: RefCell::new(Some(client)),
             statements: RefCell::new(LruCache::new(STATEMENT_CACHE)),
             writer_wait,
+            tls,
         })
     }
 
@@ -228,8 +261,9 @@ impl Driver for Connection {
 
     fn interrupter(&self) -> impl Fn() + Send + 'static {
         let token = self.client().cancel_token();
+        let tls = self.tls.clone();
         move || {
-            if let Err(error) = token.cancel_query(NoTls) {
+            if let Err(error) = token.cancel_query(tls.clone()) {
                 tracing::debug!(%error, "cannot reach PostgreSQL to interrupt a statement");
             }
         }

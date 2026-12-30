@@ -377,6 +377,7 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | Commit engine dies after the database commit, before replying | Between COMMIT and the response | Client times out; the retry with the same idempotency key returns the original commit | I2, I3 |
 | Commit engine dies after put\_blob, before commit | After the blob write | No commit; the blob is collected after its session expires | I1 |
 | Object storage unavailable | Storage provider | Metadata reads, queries and SQL work; captures and new bodies fail cleanly; no row names a missing blob | I1 |
+| A stored blob is changed or cut short | In the blob directory | A read of the whole blob gives `internal`, never the damaged bytes; the log names the blob | I1 |
 | A feed stream breaks | Mid-stream | Consumers resume from their cursors | I2 |
 | Projection builder dies or is wiped | Mid-apply | It resumes from its verified sequence and commit ID, or rebuilds; answers match a fresh rebuild | I8 |
 | The re-anchoring worker dies or falls behind | Mid-run | Anchors keep their last status; the worker resumes from its feed cursor and each status commits once; commits and reads continue | I2 |
@@ -385,7 +386,7 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | The process dies while it creates a tenant | After the tenant is listed, before its first account | A retry opens the account and returns its key. If the tenant was deleted meanwhile, the retry is refused and the tenant gets no commit | — |
 | A grant is revoked while a copy of a finished request waits | Before the copy takes the head lock | The copy gets permission\_denied and learns nothing of the result | — |
 | PostgreSQL ends every pooled connection | Between two requests | The next read and the next commit succeed on new connections | — |
-| A request stops waiting for a PostgreSQL statement | While the statement runs | The connection is free again at once, and no other request receives the late cancellation | — |
+| A request stops waiting for a PostgreSQL statement | While the statement runs | The connection is free again at once, even if the first cancel request is lost, and no other request receives the late cancellation | — |
 | Many writers of one tenant wait for its head lock | On PostgreSQL, more writers than connections | A commit of another tenant and every read proceed without waiting | — |
 | Single binary killed during a commit | Inside the SQLite transaction | After the restart that commit landed once or not at all; seq has no gap | I2, I3 |
 | The database is restored to an earlier point | The whole node | Commits after that point are gone. A consumer whose last commit is gone gets feed\_truncated and rebuilds | I2 |
@@ -419,6 +420,7 @@ These run on every change, before any system test, and catch most faults where t
 
 | Case | Expected |
 | --- | --- |
+| PostgreSQL with `sslmode=require` does not encrypt, or shows a certificate for another name or from an authority that is not trusted | The store does not open, and the log says why |
 | A request without a valid credential, on each protocol (API key, OAuth token, S3 SigV4, database login) | Refused by the guard, with the same error on every protocol |
 | An adapter claims another caller or a wider scope than the credential carries | No effect: the guard takes the caller and the scope from the credential alone |
 | An agent’s delegated credential asks for more than its person’s grants | Refused; the scope stays within the person’s grants |

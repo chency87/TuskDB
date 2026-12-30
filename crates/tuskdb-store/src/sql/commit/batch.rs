@@ -17,8 +17,8 @@ use crate::traits::StoreError;
 use super::super::versions::{REPRESENTATION, REVISION};
 use super::super::{save_blob, save_version, scrub_version};
 use super::{
-    Result, Sql, blob, broken, current, decode, is_erased, json, latest_revision, owner,
-    relation_between, representation, row_key,
+    Result, Sql, StoredChange, blob, broken, current, decode, is_erased, json, latest_revision,
+    owner, relation_between, representation, row_key,
 };
 
 /// Rows scrubbed at a time, so an erasure holds few of a source's versions in memory.
@@ -255,10 +255,15 @@ impl Batch {
         )?;
         for (ordinal, change) in self.changes.iter().enumerate() {
             let key = save_change(db, change, event.at)?;
+            let payload = match change {
+                RowChange::Put(_) => String::new(),
+                RowChange::Catalog(catalog) => json(&StoredChange::Catalog(catalog.version))?,
+                _ => json(&StoredChange::Other(change.clone()))?,
+            };
             db.execute(
                 "INSERT INTO row_changes (tenant_id, seq, ordinal, row_key, payload)
                  VALUES (?1, CAST(?2 AS BIGINT), CAST(?3 AS BIGINT), ?4, ?5)",
-                &[&seq, &ordinal.to_string(), &key, &json(change)?],
+                &[&seq, &ordinal.to_string(), &key, &payload],
             )?;
         }
         // Increments above must precede decrements when a replacement reuses a blob
@@ -692,8 +697,8 @@ fn release_revisions(db: &dyn Sql, id: EntryId) -> Result<()> {
     }
 }
 
-// Extracted properties repeat the source's content, so the rows go too, along with their
-// copies in the change set.
+// Extracted properties repeat the source's content, so the rows go too, along with what
+// refers to them in the change set.
 fn delete_representations(db: &dyn Sql, input: &[u8; 32]) -> Result<()> {
     let start = format!("{REPRESENTATION}{}", hex::encode(input));
     let end = format!("{start}~");
@@ -712,10 +717,14 @@ fn delete_representations(db: &dyn Sql, input: &[u8; 32]) -> Result<()> {
                 update_reference(db, blob, -1)?;
             }
             let key = row_key(&version.row.key());
+            let seq = version.at.seq.0.to_string();
             for table in ["versions", "row_changes", "properties"] {
                 db.execute(
-                    &format!("DELETE FROM {table} WHERE tenant_id = ?1 AND row_key = ?2"),
-                    &[&key],
+                    &format!(
+                        "DELETE FROM {table} WHERE tenant_id = ?1 AND row_key = ?2
+                         AND seq = CAST(?3 AS BIGINT)"
+                    ),
+                    &[&key, &seq],
                 )?;
             }
         }

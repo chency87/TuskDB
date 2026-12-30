@@ -40,6 +40,7 @@ pub struct StoredOutcome {
     /// Unique per requester within this tenant's history.
     pub key: IdempotencyKey,
     /// Digest of the canonical request.
+    #[serde(with = "tuskdb_common::base64")]
     pub request_hash: [u8; 32],
     /// Absent for a successful unchanged write.
     pub commit: Option<CommitRef>,
@@ -88,8 +89,6 @@ pub struct SessionRow {
     pub base: Seq,
     /// Exclusive expiry on the provider wall clock.
     pub expires: SystemTime,
-    /// A closed lease cannot be refreshed.
-    pub closed: bool,
 }
 
 /// Tenant catalog revision. The empty catalog starts at zero.
@@ -203,6 +202,7 @@ pub struct Anchor {
     /// Where the passage is.
     pub selectors: Value,
     /// Hash of the normalized quote.
+    #[serde(with = "tuskdb_common::base64::optional")]
     pub quote_hash: Option<[u8; 32]>,
 }
 
@@ -296,6 +296,7 @@ pub struct Revision {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RepresentationKey {
     /// Digest of the raw bytes. Every revision that holds them shares the representation.
+    #[serde(with = "tuskdb_common::base64")]
     pub input: [u8; 32],
     /// Name the extractor gives itself.
     pub producer: Name,
@@ -410,6 +411,7 @@ pub struct Citation {
     /// Source entry that holds the passage.
     pub source: EntryId,
     /// Hash of the block's normalized text when it was cited or confirmed.
+    #[serde(with = "tuskdb_common::base64")]
     pub text_hash: [u8; 32],
     /// Result of comparing that hash with the entry's current map.
     pub state: CitationState,
@@ -748,9 +750,9 @@ mod lifecycle {
     use super::SessionRow;
     use crate::traits::StoreError;
 
-    /// Reject a closed lease or one at or past its expiration instant.
+    /// Reject a lease at or past its expiration instant.
     pub(crate) fn check_live(row: &SessionRow, now: SystemTime) -> Result<(), StoreError> {
-        if row.closed || row.expires <= now {
+        if row.expires <= now {
             Err(StoreError::SessionExpired)
         } else {
             Ok(())

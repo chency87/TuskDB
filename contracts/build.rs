@@ -29,8 +29,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         ])
         .compile_fds(compiler.file_descriptor_set())?;
 
-    // Clients ignore fields and enum values they do not know, and the server refuses
-    // an unknown update case with unsupported_update: an unknown oneof key leaves it empty.
+    // Clients ignore fields and enum values they do not know. The server reads requests with
+    // the same types, and its decoder refuses the fields that they skip.
     pbjson_build::Builder::new()
         .register_descriptors(&descriptors)?
         .extern_path(".google.protobuf", "::pbjson_types")

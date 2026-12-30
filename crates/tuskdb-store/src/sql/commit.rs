@@ -7,6 +7,7 @@ mod batch;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use serde::{Deserialize, Serialize};
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
     BlobKey, Caller, ConflictKey, CredentialId, Deadline, EntryId, Name, PrincipalId, RelationType,
@@ -16,8 +17,8 @@ use tuskdb_security::policy::Access;
 
 use crate::feed::ChangeEvent;
 use crate::model::{
-    CatalogVersion, Citation, CommitRecord, IdempotencyKey, Relation, Representation, Revision,
-    Row, RowChange, RowKey, SessionRow, StoredOutcome, Tenant, VersionedRow,
+    Catalog, CatalogVersion, Citation, CommitRecord, IdempotencyKey, Relation, Representation,
+    Revision, Row, RowChange, RowKey, SessionRow, StoredOutcome, Tenant, VersionedRow,
 };
 use crate::traits::{CommitTx, StoreError};
 
@@ -37,6 +38,15 @@ enum Stage {
     Ready(CommitRecord, Batch, ChangeEvent),
     Noop(StoredOutcome),
     Failed,
+}
+
+/// A change of a commit. What another table keeps for good is only named.
+#[derive(Serialize, Deserialize)]
+enum StoredChange {
+    /// The new version of a row. Its change has an empty payload, and a read fills this in.
+    Version(VersionedRow),
+    Catalog(CatalogVersion),
+    Other(RowChange),
 }
 
 /// One serialized metadata write, owned until atomic publication or drop.
@@ -197,6 +207,15 @@ fn owner(db: &dyn Sql, name: &Name) -> Result<Option<EntryId>> {
     )?
     .map(|id| id.parse().map(EntryId).map_err(|_| broken()))
     .transpose()
+}
+
+fn image(db: &dyn Sql, version: CatalogVersion) -> Result<Arc<Catalog>> {
+    get(
+        db,
+        "SELECT payload FROM catalogs WHERE tenant_id = ?1 AND revision = CAST(?2 AS BIGINT)",
+        &[&version.0.to_string()],
+    )?
+    .ok_or_else(|| broken())
 }
 
 fn revision(db: &dyn Sql) -> Result<CatalogVersion> {
@@ -385,12 +404,20 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         }
         self.read(move |db| {
             db.query(
-                "SELECT payload FROM row_changes WHERE tenant_id = ?1 AND seq = CAST(?2 AS BIGINT)
-                 ORDER BY ordinal",
+                r#"SELECT CASE WHEN x.payload = '' THEN '{"Version":' || v.payload || '}'
+                               ELSE x.payload END
+                   FROM row_changes x LEFT JOIN versions v
+                     ON v.tenant_id = ?1 AND v.row_key = x.row_key AND v.seq = x.seq
+                   WHERE x.tenant_id = ?1 AND x.seq = CAST(?2 AS BIGINT)
+                   ORDER BY x.ordinal"#,
                 &[&seq.0.to_string()],
             )?
-            .into_iter()
-            .map(|row| decode(&row))
+            .iter()
+            .map(|change| match decode(change)? {
+                StoredChange::Version(version) => Ok(RowChange::Put(version.row)),
+                StoredChange::Catalog(version) => image(db, version).map(RowChange::Catalog),
+                StoredChange::Other(change) => Ok(change),
+            })
             .collect()
         })
         .await
@@ -579,21 +606,29 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
             if let Some(row) = self.session {
                 check_live(&row, clock.wall_time())?;
             }
-            let outcome = match self.stage {
-                Stage::Noop(outcome) => outcome,
+            let (key, seq, payload) = match self.stage {
+                Stage::Noop(outcome) => {
+                    let payload = json(&outcome)?;
+                    (outcome.key, String::new(), payload)
+                }
                 Stage::Ready(record, batch, event) => {
                     batch.publish(db, &record, &event)?;
-                    record.outcome
+                    (
+                        record.outcome.key,
+                        event.at.seq.0.to_string(),
+                        String::new(),
+                    )
                 }
                 _ => return Err(broken()),
             };
             db.execute(
-                "INSERT INTO outcomes (tenant_id, requester, request_key, payload)
-                 VALUES (?1, ?2, ?3, ?4)",
+                "INSERT INTO outcomes (tenant_id, requester, request_key, seq, payload)
+                 VALUES (?1, ?2, ?3, CAST(NULLIF(?4, '') AS BIGINT), ?5)",
                 &[
-                    &outcome.key.requester.0.to_string(),
-                    outcome.key.name.as_str(),
-                    &json(&outcome)?,
+                    &key.requester.0.to_string(),
+                    key.name.as_str(),
+                    &seq,
+                    &payload,
                 ],
             )
         })

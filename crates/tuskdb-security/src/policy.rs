@@ -35,7 +35,7 @@ pub struct Grant {
 
 /// SHA-256 of an API key's random secret. The key cannot be recovered from it.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Fingerprint(pub [u8; 32]);
+pub struct Fingerprint(#[serde(with = "tuskdb_common::base64")] pub [u8; 32]);
 
 /// A credential the tenant issued or barred. The authenticator checks expiry.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
