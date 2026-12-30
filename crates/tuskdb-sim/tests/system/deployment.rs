@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime};
 
 use secrecy::ExposeSecret;
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use tuskdb_blob::object::ObjectBlobs;
@@ -21,7 +20,7 @@ use tuskdb_core::Metadata;
 use tuskdb_core::commit::{self, CommitLimits};
 use tuskdb_core::control;
 use tuskdb_core::failure::Failure;
-use tuskdb_core::guard::{self, Gate, Guard, Permit, RateLimit, Refusal, Request};
+use tuskdb_core::guard::{Entrant, Gate, Guard, RateLimit};
 use tuskdb_core::query::{self, QueryLimits};
 use tuskdb_security::auth::{ApiKeys, Credential, Secret};
 use uuid::Uuid;
@@ -144,18 +143,11 @@ impl<M: Metadata> Deployment<M> {
         key.expect("operator key").0.expose_secret().to_owned()
     }
 
-    async fn permit<R: Request>(
-        &self,
-        key: &str,
-        guard: Guard<R>,
-        request: R,
-    ) -> Result<Permit<R>, Refused> {
-        let refused = |refusal: Refusal| Refused::from(Failure::from(refusal));
+    /// The first step of every call, before anything reads the request.
+    async fn enter(&self, key: &str) -> Result<Entrant, Refused> {
         let key = Credential(key.to_owned().into());
         let entrant = self.gate.enter(&key, deadline()).await;
-        guard
-            .check(entrant.map_err(refused)?, request)
-            .map_err(refused)
+        Ok(entrant.map_err(Failure::from)?)
     }
 
     /// The operations and changes used since the last call of this function.
@@ -186,74 +178,69 @@ impl<M: Metadata> Deployment<M> {
     }
 
     async fn dispatch(&self, key: &str, operation: &str, body: Value) -> Result<Value, Refused> {
-        fn decode<R: Request + DeserializeOwned>(body: Value) -> Result<R, Failure> {
-            guard::decode(body.to_string().as_bytes())
-        }
         fn encode(answer: Result<impl Serialize, Failure>) -> Result<Value, Refused> {
             Ok(serde_json::to_value(answer?).expect("answer"))
         }
+        let entrant = self.enter(key).await?;
+        let body = body.to_string();
+        let body = body.as_bytes();
         let limits = CommitLimits::default();
         let d = deadline();
         match operation {
             "manage_tenant" => {
-                let guard = control::operator_guard();
-                let permit = self.permit(key, guard, decode(body)?).await?;
+                let permit = control::operator_guard().admit(entrant, body)?;
                 encode(self.control.manage_tenant(permit, d).await)
             }
             "change_catalog" => {
-                let guard = control::catalog_guard();
-                let permit = self.permit(key, guard, decode(body)?).await?;
+                let permit = control::catalog_guard().admit(entrant, body)?;
                 encode(self.control.change_catalog(permit, d).await)
             }
             "get_setting" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.control.get_setting(permit, d).await)
             }
             "open_session" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.commits.open_session(permit, d).await)
             }
             "refresh_session" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.commits.refresh_session(permit, d).await)
             }
             "close_session" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.commits.close_session(permit, d).await)
             }
             "capture" => {
-                let guard = commit::capture_guard(limits);
-                let permit = self.permit(key, guard, decode(body)?).await?;
+                let permit = commit::capture_guard(limits).admit(entrant, body)?;
                 encode(self.commits.capture(permit, d).await)
             }
             "commit" => {
-                let permit = self
-                    .permit(key, commit::guard(limits), decode(body)?)
-                    .await?;
+                let permit = commit::guard(limits).admit(entrant, body)?;
                 encode(self.commits.commit(permit, d).await)
             }
             "resolve" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.queries.resolve(permit, d).await)
             }
             "read" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.queries.read(permit, d).await)
             }
             "query" => {
-                let permit = self.permit(key, query::guard(), decode(body)?).await?;
+                let permit = query::guard().admit(entrant, body)?;
                 encode(self.queries.query(permit, d).await)
             }
             "lookup_quote" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.queries.lookup_quote(permit, d).await)
             }
             "provenance" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.queries.provenance(permit, d).await)
             }
             "history" => {
-                let permit = self.permit(key, Guard::default(), decode(body)?).await?;
+                let permit = Guard::default().admit(entrant, body)?;
                 encode(self.queries.history(permit, d).await)
             }
             other => panic!("no operation {other}"),
@@ -273,7 +260,9 @@ impl<M: Metadata> Deployment<M> {
             sha256: address(stated),
             size: size as u64,
         };
-        let permit = self.permit(key, commit::upload_guard(), start).await?;
+        let entrant = self.enter(key).await?;
+        let permit = commit::upload_guard().check(entrant, start);
+        let permit = permit.map_err(Failure::from)?;
         let body = tuskdb_blob::traits::bytes(bytes.to_vec());
         let stored = self.commits.put_blob(permit, body, deadline()).await?;
         let name = "put_blob".to_owned();

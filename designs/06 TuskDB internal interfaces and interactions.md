@@ -381,7 +381,7 @@ File adapters can reject unsupported writes before dispatch. Within services, a 
 | `QueryError::TooLarge` | Step, layout and page size limits | `too_large` |
 | `FeedError::Truncated { oldest }` | feed.app | feed\_truncated |
 
-Decoding comes before the guard. A JSON request that is malformed or has an unknown field becomes invalid\_query for a read and invalid\_update for any other request.
+The guard reads the JSON body after the gate has authenticated and admitted the caller, and before it checks the permissions, which depend on the request. A body that is malformed or has an unknown field becomes invalid\_query for a read and invalid\_update for any other request.
 
 The guard raises unsupported\_update for an update case that the contract does not name, and the commit pipeline, as it decodes the request, for one that is not built yet.
 

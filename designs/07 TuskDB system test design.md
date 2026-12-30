@@ -421,7 +421,8 @@ These run on every change, before any system test, and catch most faults where t
 | Case | Expected |
 | --- | --- |
 | PostgreSQL with `sslmode=require` does not encrypt, or shows a certificate for another name or from an authority that is not trusted | The store does not open, and the log says why |
-| A request without a valid credential, on each protocol (API key, OAuth token, S3 SigV4, database login) | Refused by the guard, with the same error on every protocol |
+| A request without a valid credential, on each protocol (API key, OAuth token, S3 SigV4, database login) | Refused by the gate, with the same error on every protocol, whatever the body holds: a malformed one is never read |
+| A tenant sends malformed requests with a valid credential | Each counts against its rate |
 | An adapter claims another caller or a wider scope than the credential carries | No effect: the guard takes the caller and the scope from the credential alone |
 | An agent’s delegated credential asks for more than its person’s grants | Refused; the scope stays within the person’s grants |
 | An id from tenant globex used in tenant acme, on every read and write | Not found; nothing about globex is revealed |

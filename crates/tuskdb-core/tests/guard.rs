@@ -11,7 +11,7 @@ use tuskdb_common::model::{
 };
 use tuskdb_contracts::v1::{CommitRequest, EntryQuery, ErrorKind, Update};
 use tuskdb_core::failure::Failure;
-use tuskdb_core::guard::{Entrant, Gate, RateLimit, Refusal, Request, decode};
+use tuskdb_core::guard::{Entrant, Gate, Guard, RateLimit, Refusal, Request};
 use tuskdb_core::{commit, query};
 use tuskdb_security::auth::{AuthError, Authenticator, Credential};
 use uuid::Uuid;
@@ -231,6 +231,22 @@ async fn a_tenant_over_its_rate_is_told_how_long_to_wait() {
 }
 
 #[tokio::test]
+async fn a_malformed_request_counts_against_the_rate() {
+    let gate = gate(&[Permission::Read], AuthError::Invalid);
+    for _ in 0..RATE.get() {
+        let entrant = gate.enter(&key("known"), deadline()).await;
+        let admitted = query::guard().admit(entrant.expect("within the rate"), b"{");
+        let refused = admitted.expect_err("malformed");
+        assert_eq!(refused.kind(), ErrorKind::InvalidQuery);
+    }
+    let refused = gate.enter(&key("known"), deadline()).await.err();
+    assert_eq!(
+        refused.map(|refusal| refusal.kind),
+        Some(ErrorKind::RateLimited)
+    );
+}
+
+#[tokio::test]
 async fn workers_do_not_use_up_a_tenants_rate() {
     let mut worker = caller(&[Permission::Read]);
     worker.principal.kind = PrincipalKind::System;
@@ -243,17 +259,21 @@ async fn workers_do_not_use_up_a_tenants_rate() {
     }
 }
 
-#[test]
-fn a_field_that_a_request_does_not_have_is_refused_by_name() {
-    fn refused<R: Request + DeserializeOwned>(body: &str) -> (ErrorKind, String) {
-        let failure = decode::<R>(body.as_bytes()).err().expect("refused");
+#[tokio::test]
+async fn a_field_that_a_request_does_not_have_is_refused_by_name() {
+    async fn refused<R: Request + DeserializeOwned>(body: &str) -> (ErrorKind, String) {
+        // The body is read before the permissions that it needs are known.
+        let admitted = Guard::<R>::default().admit(entrant(&[]).await, body.as_bytes());
+        let failure = admitted.err().expect("refused");
         let hint = failure.detail().hint.clone();
         (failure.kind(), hint.expect("hint"))
     }
     let put = |field: &str| json!({"updates": [{"put": {"slug": "a", "kind": "Page", field: {"any": {"b": 1}}}}]});
     // Property names are the caller's own.
-    let known = decode::<CommitRequest>(put("properties").to_string().as_bytes());
-    assert_eq!(known.expect("request").updates.len(), 1);
+    let known = put("properties").to_string();
+    let writer = entrant(&[Permission::Write]).await;
+    let known = Guard::<CommitRequest>::default().admit(writer, known.as_bytes());
+    assert_eq!(known.expect("request").request().updates.len(), 1);
     for (body, field) in [
         (put("propertys").to_string(), "updates.0.put.propertys"),
         (r#"{"updates":[{"putt":{}}]}"#.to_owned(), "updates.0.putt"),
@@ -263,17 +283,17 @@ fn a_field_that_a_request_does_not_have_is_refused_by_name() {
         ),
     ] {
         let expected = (ErrorKind::InvalidUpdate, format!("unknown field {field:?}"));
-        assert_eq!(refused::<CommitRequest>(&body), expected);
+        assert_eq!(refused::<CommitRequest>(&body).await, expected);
     }
     let expected = "unknown field \"steps.0.filter.nmae\"".to_owned();
     let filter = r#"{"steps":[{"filter":{"namespace":"property","nmae":"year"}}]}"#;
     assert_eq!(
-        refused::<EntryQuery>(filter),
+        refused::<EntryQuery>(filter).await,
         (ErrorKind::InvalidQuery, expected)
     );
     for body in ["", "{", "[]", "{} {}", r#"{"page_size":"many"}"#] {
         assert_eq!(
-            refused::<EntryQuery>(body).0,
+            refused::<EntryQuery>(body).await.0,
             ErrorKind::InvalidQuery,
             "{body}"
         );

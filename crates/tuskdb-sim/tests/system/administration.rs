@@ -22,12 +22,35 @@ pub async fn the_rules_change<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
     let setting = json!({"name": "capture.source_kind"});
     let setting = tusk.call(&cast.admin, "get_setting", setting).await;
     assert_eq!(setting.expect("setting")["setting"]["value"], "Source");
+    a_stranger_learns_nothing(tusk, &cast.reader).await;
     access_is_withdrawn(tusk, &cast.admin).await;
     definitions_are_retired(tusk, cast).await;
     an_upload_is_misstated(tusk, cast).await;
     history_follows_the_links(tusk, cast).await;
     a_grant_opens_one_kind_with_one_label(tusk, cast).await;
     a_page_moves_to_a_closed_kind(tusk, cast).await;
+}
+
+/// The key is checked before the request is read, whatever the operation.
+async fn a_stranger_learns_nothing<M: Metadata>(tusk: &Deployment<M>, reader: &str) {
+    for operation in [
+        "manage_tenant",
+        "change_catalog",
+        "commit",
+        "capture",
+        "query",
+        "read",
+    ] {
+        let broken = json!({"no_such_field": true});
+        let refused = tusk.call("tusk_wrong", operation, broken.clone()).await;
+        assert_eq!(kind(refused), ErrorKind::Unauthenticated, "{operation}");
+        let known = tusk.call(reader, operation, broken).await;
+        let malformed = match operation {
+            "query" | "read" => ErrorKind::InvalidQuery,
+            _ => ErrorKind::InvalidUpdate,
+        };
+        assert_eq!(kind(known), malformed, "{operation}");
+    }
 }
 
 async fn access_is_withdrawn<M: Metadata>(tusk: &Deployment<M>, admin: &str) {

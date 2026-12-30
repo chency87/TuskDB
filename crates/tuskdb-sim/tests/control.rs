@@ -9,19 +9,21 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use futures_util::FutureExt;
 use prost::Message;
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tuskdb_blob::traits::BlobStore;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Deadline, Name, Seq, TenantId};
 use tuskdb_contracts::v1::{
-    CaptureRequest, CaptureResponse, ChangeCatalogRequest, ChangeCatalogResponse, CommitResponse,
-    ErrorKind, GetSettingRequest, ManageTenantRequest, ManageTenantResponse, SubscribeResponse,
+    CaptureResponse, ChangeCatalogResponse, CommitResponse, ErrorKind, GetSettingRequest,
+    ManageTenantResponse, SubscribeResponse,
 };
 use tuskdb_core::Metadata;
 use tuskdb_core::commit::{self, CommitLimits};
 use tuskdb_core::control::{self, catalog_guard, operator_guard};
 use tuskdb_core::failure::Failure;
-use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request, decode};
+use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request};
 use tuskdb_security::auth::{ApiKeys, Credential, Secret};
 use tuskdb_sim::{SimClock, blobs, metadata};
 use tuskdb_store::feed::OutboxReader;
@@ -91,11 +93,11 @@ fn kind<T>(result: Result<T, Failure>) -> ErrorKind {
 }
 
 /// A request with a key of its own.
-fn keyed<R: Request + serde::de::DeserializeOwned>(mut request: Value) -> R {
+fn keyed(mut request: Value) -> Value {
     if request.get("idempotency_key").is_none() {
         request["idempotency_key"] = next_id().to_string().into();
     }
-    decode(request.to_string().as_bytes()).expect("request")
+    request
 }
 
 impl<M: Metadata> World<M> {
@@ -103,15 +105,16 @@ impl<M: Metadata> World<M> {
         Deadline(self.clock.now() + Duration::from_secs(30))
     }
 
-    async fn permit<R: Request>(
+    async fn permit<R: Request + DeserializeOwned>(
         &self,
         key: &str,
         guard: Guard<R>,
-        request: R,
+        request: impl Serialize,
     ) -> Result<Permit<R>, Failure> {
         let key = Credential(key.to_owned().into());
         let entrant = self.gate.enter(&key, self.deadline()).await;
-        guard.check(entrant?, request).map_err(Failure::from)
+        let body = serde_json::to_vec(&request).expect("JSON");
+        guard.admit(entrant?, &body)
     }
 
     async fn operator(&self) -> String {
@@ -122,13 +125,13 @@ impl<M: Metadata> World<M> {
     }
 
     async fn manage(&self, key: &str, action: Value) -> Result<ManageTenantResponse, Failure> {
-        let request: ManageTenantRequest = keyed(action);
+        let request = keyed(action);
         let permit = self.permit(key, operator_guard(), request).await?;
         self.control.manage_tenant(permit, self.deadline()).await
     }
 
     async fn change(&self, key: &str, change: Value) -> Result<ChangeCatalogResponse, Failure> {
-        let request: ChangeCatalogRequest = keyed(change);
+        let request = keyed(change);
         let permit = self.permit(key, catalog_guard(), request).await?;
         self.control.change_catalog(permit, self.deadline()).await
     }
@@ -179,7 +182,7 @@ impl<M: Metadata> World<M> {
     }
 
     async fn capture(&self, key: &str, origin: &str) -> Result<CaptureResponse, Failure> {
-        let request: CaptureRequest = keyed(json!({"files": [{"origin": origin,
+        let request = keyed(json!({"files": [{"origin": origin,
             "media_type": "text/plain", "data": "dGV4dA=="}]}));
         let guard = Guard::default().then(CommitLimits::default());
         let permit = self.permit(key, guard, request).await?;

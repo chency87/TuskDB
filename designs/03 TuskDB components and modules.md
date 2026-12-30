@@ -74,12 +74,13 @@ Four rules keep it safe:
 
 **API keys.** A key is `tusk_` followed by the text form of its tenant, principal and credential IDs and 32 random bytes. The control plane shows it once and stores the SHA-256 of the random part with the credential. To check a key, the authenticator asks the metadata store for that one principal’s grants and that one credential, through the `AccessReader` lookup, and compares fingerprints. It holds no database credential and needs no lookup across tenants. The cost of a check does not depend on how many keys the account has. An unknown, revoked or expired key gets the same answer.
 
-**The guard.** Every request enters a core service through its guard, and no adapter makes any of these checks. The first two checks form a gate shared by all operations; they need only the credential, so they run before the body is read. The others are an ordered chain of filters over the decoded request, one chain per operation. The guard returns a permit, which also proves who is calling, and the application layer accepts nothing else. A request is checked once: a service that calls another hands over its permit. A filter has one method, reads no store and knows no other filter, so a new check is one filter added to one chain.
+**The guard.** Every request enters a core service through its guard, and no adapter makes any of these checks. The first two checks form a gate shared by all operations; they need only the credential, so they run before the body is read. The guard of the operation then reads the JSON body itself, and only for a caller that passed the gate. The core has no other way to decode a request, so every protocol gets the same order. The other checks are an ordered chain of filters over the decoded request, one chain per operation. The guard returns a permit, which also proves who is calling, and the application layer accepts nothing else. A request is checked once: a service that calls another hands over its permit. A filter has one method, reads no store and knows no other filter, so a new check is one filter added to one chain.
 
 | Order | Check | Refuses |
 | --- | --- | --- |
 | 1 | Authenticate: the configured `Authenticator` turns the credential into a caller | unauthenticated |
 | 2 | Admit: the tenant is within its rate, counted across protocols. TuskDB’s own workers do not count against it | rate\_limited |
+| then | Read the body: it is JSON of this request, without an unknown field | invalid\_query for a read, else invalid\_update |
 | 3, always the first filter | The credential lists every permission the request needs | permission\_denied |
 | 4 | The request is within its limits, such as `commit.max_updates` and `commit.inline_body_max` | too\_large |
 | 5 | The request is well formed: only known updates, a valid entry query | unsupported\_update, invalid\_query |
