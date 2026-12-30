@@ -628,7 +628,7 @@ It keeps every row visible at the cut or later, so every retained commit can sti
 
 The initial schema includes block maps, revision-pinned anchors, tenant-scoped names, principal-scoped feed cursors and retry records for both committed and unchanged writes. Every driver uses the same identity and visibility rules. The [entry namespace](05%20TuskDB%20interface%20specification.md#entry-namespace) derives membership from those records at a snapshot. It requires no stored paths or separate migration.
 
-After deployment, schema changes preserve historical reads subject to current access, erasure and redaction. The following rules apply to three kinds of change.
+Until the first release the schema is changed in place: there are no migrations, and a database of an earlier version is created again. After it, schema changes preserve historical reads subject to current access, erasure and redaction. The following rules apply to three kinds of change.
 
 | What changes | Versioned by | Example | Rule |
 | --- | --- | --- | --- |

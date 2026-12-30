@@ -141,8 +141,6 @@ message QueryStep {
 
 // The HTTP body of query and explain. Short names are expanded by the file codec.
 message EntryQuery {
-  reserved 9;
-  reserved "session";
   repeated QueryStep steps = 1;
   optional string select = 2;
   optional string member_slug = 3;
@@ -151,10 +149,10 @@ message EntryQuery {
   Field group_by = 6;
   repeated Field layout = 7;
   CommitSelector at = 8;
-  CommitSelector min_commit = 10;
-  optional uint32 page_size = 11;
-  optional string cursor = 12;
-  optional string snapshot = 13;
+  CommitSelector min_commit = 9;
+  optional uint32 page_size = 10;
+  optional string cursor = 11;
+  optional string snapshot = 12;
 }
 message QueryRequest {
   EntryQuery query = 1;
@@ -203,11 +201,9 @@ message ExplainResponse {
 
 // Reuse a returned snapshot to read a member as it was listed.
 message ReadOptions {
-  reserved 2;
-  reserved "session";
   CommitSelector at = 1;
-  CommitSelector min_commit = 3;
-  optional string snapshot = 4;
+  CommitSelector min_commit = 2;
+  optional string snapshot = 3;
 }
 message ResolveRequest {
   EntryRef entry = 1;

@@ -459,7 +459,7 @@ async fn main() -> anyhow::Result<()> {
 }
 ```
 
-**Contract evolution.** Clients written against tuskdb.v1 must keep working as TuskDB grows, so the contract follows four rules, also stated in the interface specification:
+**Contract evolution.** From the first release on, clients written against tuskdb.v1 must keep working as TuskDB grows, so the contract then follows four rules, also stated in the interface specification:
 
 1. Every list that can grow (update types, event types, error kinds) is a protobuf `oneof` or an enum with an unspecified zero value. Cases are only added; a removed case is reserved, never reused.
 2. Clients ignore event cases and fields they do not know; a consumer that needs only some events says so in its subscribe filter.

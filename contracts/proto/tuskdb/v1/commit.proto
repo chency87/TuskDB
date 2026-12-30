@@ -30,13 +30,11 @@ service CommitService {
 }
 
 message CommitRequest {
-  reserved 1;
-  reserved "session";
   // What the writer had read. A commit that changed the same things since then conflicts.
   oneof context {
-    CommitSelector base = 2;
+    CommitSelector base = 1;
     // An opaque snapshot: a base, and the writer's own commits after it.
-    string snapshot = 7;
+    string snapshot = 2;
   }
   repeated Precondition preconditions = 3;
   repeated Update updates = 4;
@@ -137,11 +135,9 @@ message CommitResponse {
 }
 
 message PutBlobStart {
-  reserved 1;
-  reserved "session";
   // Hash and size of the whole upload. An upload that differs is refused.
-  string sha256 = 2;
-  uint64 size = 3;
+  string sha256 = 1;
+  uint64 size = 2;
 }
 // The first frame is the start and the others carry the bytes.
 message PutBlobRequest {

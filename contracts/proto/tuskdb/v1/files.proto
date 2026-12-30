@@ -64,17 +64,15 @@ message ReadFileResponse {
   bool read_only = 4;
 }
 message WriteFileRequest {
-  reserved 3;
-  reserved "session";
   string path = 1;
   FileOptions options = 2;
-  string idempotency_key = 4;
-  bytes data = 5;
+  string idempotency_key = 3;
+  bytes data = 4;
   oneof intent {
-    string binding = 6;
-    bool create = 7;
+    string binding = 5;
+    bool create = 6;
   }
-  optional string front_matter_mode = 8;
+  optional string front_matter_mode = 7;
 }
 message WriteFileResponse {
   CommitRef commit = 1;
