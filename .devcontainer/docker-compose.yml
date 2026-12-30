@@ -68,12 +68,6 @@ services:
         bind:
           create_host_path: false
 
-      - type: bind
-        source: /Volumes/DevNVMe/devcontainer/state/claude.json
-        target: /home/user/.claude.json
-        bind:
-          create_host_path: false
-
       # Codex
       - type: bind
         source: /Volumes/DevNVMe/devcontainer/state/codex
@@ -99,6 +93,9 @@ services:
       
       CARGO_TARGET_DIR: /home/user/.cache/cargo-target
       HOME: /home/user
+      # Keeps .claude.json inside the mounted folder. Mounted as a single file it
+      # cannot be replaced by a rename, which is how tools save it (EBUSY).
+      CLAUDE_CONFIG_DIR: /home/user/.claude
       HF_HOME: /home/user/.cache/huggingface
       HF_XET_RECONSTRUCT_WRITE_SEQUENTIALLY: "1"
       UV_CACHE_DIR: /home/user/.cache/uv

@@ -7,7 +7,8 @@
   // Runs on the host before the container starts; the entries run in parallel.
   "initializeCommand": {
     // Fails when the DevNVMe drive is not attached, instead of filling the system disk.
-    "storage": "cd /Volumes/DevNVMe/devcontainer && mkdir -p cache/huggingface cache/uv cache/pip cache/tuskdb/registry cache/tuskdb/git cache/tuskdb/target state/claude state/codex state/history && mkdir -p -m 1777 tmp/tuskdb && { [ -s state/claude.json ] || echo '{}' > state/claude.json; }",
+    // The last step copies settings once from the old location, state/claude.json.
+    "storage": "cd /Volumes/DevNVMe/devcontainer && mkdir -p cache/huggingface cache/uv cache/pip cache/tuskdb/registry cache/tuskdb/git cache/tuskdb/target state/claude state/codex state/history && mkdir -p -m 1777 tmp/tuskdb && { [ -s state/claude/.claude.json ] || [ ! -s state/claude.json ] || cp state/claude.json state/claude/.claude.json; }",
     // docker-compose.yml expects this shared network to exist.
     "network": "docker network inspect mcp >/dev/null 2>&1 || docker network create mcp"
   },
