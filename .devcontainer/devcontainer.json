@@ -4,14 +4,23 @@
   "service": "dev",
   "workspaceFolder": "/workspaces/tuskdb",
   "remoteUser": "user",
-  "initializeCommand": "mountpoint -q /mnt/data && mkdir -p /mnt/data/devcontainer-cache/tuskdb/registry /mnt/data/devcontainer-cache/tuskdb/git /mnt/data/devcontainer-cache/tuskdb/target && mkdir -p -m 1777 /mnt/data/devcontainer-tmp/tuskdb",
+  // Runs on the host before the container starts; the entries run in parallel.
+  "initializeCommand": {
+    // Fails when the DevNVMe drive is not attached, instead of filling the system disk.
+    "storage": "cd /Volumes/DevNVMe/devcontainer && mkdir -p cache/huggingface cache/uv cache/pip cache/tuskdb/registry cache/tuskdb/git cache/tuskdb/target state/claude state/codex state/history && mkdir -p -m 1777 tmp/tuskdb && { [ -s state/claude.json ] || echo '{}' > state/claude.json; }",
+    // docker-compose.yml expects this shared network to exist.
+    "network": "docker network inspect mcp >/dev/null 2>&1 || docker network create mcp"
+  },
   "customizations": {
     "vscode": {
       "extensions": ["rust-lang.rust-analyzer"],
       "settings": {
-        // "rust-analyzer.server.path": "/home/user/.cargo/bin/rust-analyzer",
+        "rust-analyzer.check.command": "clippy",
+        // A separate target folder, so checks on save do not block cargo in the terminal.
+        "rust-analyzer.cargo.targetDir": true,
         "[rust]": {
-          "editor.defaultFormatter": "rust-lang.rust-analyzer"
+          "editor.defaultFormatter": "rust-lang.rust-analyzer",
+          "editor.formatOnSave": true
         }
       }
     }

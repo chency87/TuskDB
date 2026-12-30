@@ -1,12 +1,7 @@
 services:
   dev:
-    image: tuskdb-devcontainer
-    build:
-      context: ..
-      dockerfile: .devcontainer/Dockerfile
-      args:
-        USER_UID: ${USER_UID:-1000}
-        USER_GID: ${USER_GID:-1000}
+    # Shared image, built from https://github.com/chency87/dockers.
+    image: ghcr.io/chency87/devcontainer-base:2026-12
 
     container_name: tuskdb
     init: true
@@ -21,61 +16,67 @@ services:
 
     volumes:
       - ..:/workspaces/tuskdb:cached
-      - dev_history:/home/user/.history
       - ./starship.toml:/home/user/.config/starship.toml:ro
       
       - type: bind
-        source: /mnt/data/devcontainer-cache/huggingface
+        source: /Volumes/DevNVMe/devcontainer/cache/huggingface
         target: /home/user/.cache/huggingface
         bind:
           create_host_path: false
 
       - type: bind
-        source: /mnt/data/devcontainer-cache/uv
+        source: /Volumes/DevNVMe/devcontainer/cache/uv
         target: /home/user/.cache/uv
         bind:
           create_host_path: false
 
       - type: bind
-        source: /mnt/data/devcontainer-cache/pip
+        source: /Volumes/DevNVMe/devcontainer/cache/pip
         target: /home/user/.cache/pip
         bind:
           create_host_path: false
 
       - type: bind
-        source: /mnt/data/devcontainer-cache/tuskdb/registry
+        source: /Volumes/DevNVMe/devcontainer/cache/tuskdb/registry
         target: /home/user/.cargo/registry
         bind:
           create_host_path: false
 
       - type: bind
-        source: /mnt/data/devcontainer-cache/tuskdb/git
+        source: /Volumes/DevNVMe/devcontainer/cache/tuskdb/git
         target: /home/user/.cargo/git
         bind:
           create_host_path: false
 
       - type: bind
-        source: /mnt/data/devcontainer-cache/tuskdb/target
+        source: /Volumes/DevNVMe/devcontainer/cache/tuskdb/target
         target: /home/user/.cache/cargo-target
+        bind:
+          create_host_path: false
+
+      # Shell history
+      - type: bind
+        source: /Volumes/DevNVMe/devcontainer/state/history
+        target: /home/user/.history
         bind:
           create_host_path: false
 
       # Claude Code
       - type: bind
-        source: /mnt/data/devcontainer-state/claude
+        source: /Volumes/DevNVMe/devcontainer/state/claude
         target: /home/user/.claude
         bind:
           create_host_path: false
 
       - type: bind
-        source: /mnt/data/devcontainer-state/claude.json
+        source: /Volumes/DevNVMe/devcontainer/state/claude.json
         target: /home/user/.claude.json
         bind:
           create_host_path: false
 
       # Codex
       - type: bind
-        source: /mnt/data/devcontainer-state/codex
+        source: /Volumes/DevNVMe/devcontainer/state/codex
         target: /home/user/.codex
         bind:
           create_host_path: false
@@ -84,14 +85,14 @@ services:
       # miniflare, renders, node compile cache). The host folder must exist
       # with mode 1777 like a normal /tmp; it is not cleared on restart.
       - type: bind
-        source: /mnt/data/devcontainer-tmp/tuskdb
+        source: /Volumes/DevNVMe/devcontainer/tmp/tuskdb
         target: /tmp
         bind:
           create_host_path: false
 
     
 
-    # run as the same user defined in Dockerfile
+    # run as the same user defined in the base image
     user: "${USER_UID:-1000}:${USER_GID:-1000}"
 
     environment:
@@ -129,10 +130,6 @@ services:
     # ports:
     #   - "3000:3000"
     #   - "8000:8000"
-
-volumes:
-  dev_history:
-    name: dev_history
 
 networks:
   mcp:
