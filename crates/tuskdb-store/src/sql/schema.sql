@@ -1,13 +1,10 @@
 -- One database holds every tenant. Each key and index leads with tenant_id, so a
 -- statement filtered on one tenant seeks within that tenant's rows.
--- Overlay checks compare the owner columns without decoding the payload.
 CREATE TABLE IF NOT EXISTS commits (
     tenant_id TEXT NOT NULL, seq BIGINT NOT NULL, commit_id TEXT NOT NULL,
-    session_id TEXT NOT NULL, principal TEXT NOT NULL, credential TEXT NOT NULL,
-    payload TEXT NOT NULL,
+    principal TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, seq), UNIQUE (tenant_id, commit_id)
 );
-CREATE INDEX IF NOT EXISTS session_commits ON commits (tenant_id, session_id, seq);
 -- What a request answered, for its retries. A commit has the answer in its own payload, and
 -- a request that changed nothing has it here.
 CREATE TABLE IF NOT EXISTS outcomes (
@@ -42,14 +39,6 @@ CREATE TABLE IF NOT EXISTS tenants (
     active TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, managed_id), UNIQUE (tenant_id, name)
 );
--- Closing a session deletes it. Opening one deletes a few that expired, given here in
--- milliseconds since 1970.
-CREATE TABLE IF NOT EXISTS sessions (
-    tenant_id TEXT NOT NULL, session_id TEXT NOT NULL, expires BIGINT NOT NULL,
-    payload TEXT NOT NULL,
-    PRIMARY KEY (tenant_id, session_id)
-);
-CREATE INDEX IF NOT EXISTS sessions_by_expiry ON sessions (tenant_id, expires);
 CREATE TABLE IF NOT EXISTS blobs (
     tenant_id TEXT NOT NULL, digest TEXT NOT NULL, payload TEXT NOT NULL,
     PRIMARY KEY (tenant_id, digest)

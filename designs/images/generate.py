@@ -115,7 +115,7 @@ def msg(f, lanes, a, b, y, label, reply=False, accent=False, side=None):
 f = Fig("01-architecture", 790, "The metadata layer is the commit point; storage holds content; the rest is rebuilt")
 xs = [42, 364, 686, 1008]
 top = [("Entry namespace", "rendered on read", "plain"), ("MCP tools", "query, read, commit", "plain"),
-       ("HTTP API", "sessions, commits", "plain"), ("S3 gateway (later)", "ListObjects, GetObject", "dashed")]
+       ("HTTP API", "reads, commits", "plain"), ("S3 gateway (later)", "ListObjects, GetObject", "dashed")]
 for x, (t, s, k) in zip(xs, top):
     f.box(x, 98, 292, 100, t, [s], k)
     f.arrow([(x + 146, 198), (x + 146, 240)], head=False)
@@ -216,7 +216,7 @@ f = Fig("02-data-plane", 900, "Synchronous calls only go down; re-anchoring writ
 f.box(42, 86, 1258, 68, "Adapters: file tree and FUSE, MCP, HTTP; later S3 gateway and SQL", tsize=21)
 f.arrow([(236, 154), (236, 222)], label="writes", lpos=(252, 198))
 f.arrow([(1106, 154), (1106, 222)], label="reads", lpos=(1122, 198))
-f.box(42, 226, 390, 98, "Commit engine", ["capture, sessions, commit"], "accent")
+f.box(42, 226, 390, 98, "Commit engine", ["capture, uploads, commit"], "accent")
 f.box(502, 226, 340, 98, "Policy", ["in-process library"])
 f.box(912, 226, 388, 98, "Query service", ["entry queries, search, quotes"])
 f.arrow([(434, 275), (500, 275)], dash="short", head=False)
@@ -337,7 +337,7 @@ f.text(42, 282, "The API calls the application. The application uses domain rule
 cols = [255, 517, 779, 1041]
 for x, t in zip(cols, ("API", "Application", "Domain", "Provider traits")):
     f.text(x + 123, 326, t, 20, INK, "bold", "middle")
-mm = [("Commit engine", 170, [["api"], ["sessions", "pipeline", "capture", "anchors, admin", "maintenance"], ["updates (handlers)", "identity", "citations"], ["MetadataStore", "BlobStore", "CatalogReader", "KeyManager (optional)"]]),
+mm = [("Commit engine", 170, [["api"], ["pipeline", "capture", "anchors, admin", "maintenance"], ["updates (handlers)", "identity", "citations"], ["MetadataStore", "BlobStore", "CatalogReader", "KeyManager (optional)"]]),
       ("Query service", 224, [["api"], ["resolve", "snapshot", "read", "entries, search", "graph, quotes", "history", "system (sys schema)"], None, ["SnapshotStore", "BlobStore", "ProjectionReader"]]),
       ("Feed publisher", 118, [["api (subscribe, ack,", "cursor)"], ["cursors"], [], ["OutboxReader", "CursorStore"]]),
       ("Re-anchoring\nworker", 114, [[], ["runner"], ["match"], ["core API client"]]),
@@ -397,58 +397,52 @@ f.arrow([(864, 478), (878, 478), (878, 294), (868, 294)])
 f.arrow([(878, 386), (868, 386)])
 f.arrow([(508, 656), (494, 656), (494, 478), (504, 478)])
 f.arrow([(508, 676), (468, 676), (468, 222), (430, 222)])
-f.group(920, 98, 380, 546, "History")
-for yy, t in zip(ky[:5], ("Head", "Commit", "Session", "Outbox event", "Unchanged write result")):
+f.group(920, 98, 380, 454, "History")
+for yy, t in zip(ky[:4], ("Head", "Commit", "Outbox event", "Unchanged write result")):
     f.box(948, yy, 324, 64, t if t == "Commit" else None, [] if t == "Commit" else [t], "accent" if t == "Commit" else "muted", tsize=21, lsize=21)
 f.arrow([(1110, 234), (1110, 258)])
-f.arrow([(1272, 386), (1286, 386), (1286, 202), (1276, 202)])
-f.arrow([(948, 478), (934, 478), (934, 294), (944, 294)])
+f.arrow([(948, 386), (934, 386), (934, 294), (944, 294)])
 f.foot(772, ["Each committed change has a sequence number. Unchanged writes can record a retry result without a commit.",
              "Arrows point from the referencing entity to the one it references. An embedding targets a block, an entry or a span of a representation."], dark_first=True)
 f.save()
 
 # ---------------------------------------------------------------- 04 state dynamics
-f = Fig("04-state-dynamics", 900, "Stateful entities move forward; reverts are new commits, not rollbacks")
+f = Fig("04-state-dynamics", 748, "Stateful entities move forward; reverts are new commits, not rollbacks")
 
 
 def pill(x, y, t, final=False, w=196):
     f.box(x, y, w, 58, None, [t], "muted" if final else "plain", lsize=21, rx=29)
 
 
-f.text(42, 164, "Session", 21, INK, "bold")
-pill(248, 128, "open"); pill(513, 128, "closed", True); pill(778, 128, "expired", True)
-f.arrow([(446, 157), (509, 157)]); f.text(478, 112, "close", 20, SUB, anchor="middle")
-f.arrow([(345, 188), (345, 208), (875, 208), (875, 190)])
-f.text(610, 234, "no call before expiry; commits allowed while open", 20, SUB, anchor="middle")
-f.text(42, 316, "Blob", 21, INK, "bold")
+f.text(42, 164, "Blob", 21, INK, "bold")
 bx = [248, 460, 672, 884, 1096]
 for x, t in zip(bx, ("pending", "referenced", "retired", "deleting", "removed")):
-    pill(x, 280, t, t == "removed", 176)
+    pill(x, 128, t, t == "removed", 176)
 for x, t in zip(bx[:-1], ("commit", "retire", "next pass", "deleted")):
-    f.arrow([(x + 178, 309), (x + 208, 309)])
-    f.text(x + 194, 264, t, 20, SUB, anchor="middle")
-f.arrow([(336, 340), (336, 362), (972, 362), (972, 342)])
-f.text(654, 388, "every holder expired", 20, SUB, anchor="middle")
-f.text(42, 466, "Anchor status", 21, INK, "bold")
-pill(248, 430, "exact"); pill(513, 430, "fuzzy"); pill(778, 430, "orphaned")
-f.text(1004, 456, "one status per later revision;", 20, SUB)
-f.text(1004, 484, "fuzzy saves its candidates", 20, SUB)
-f.text(42, 606, "Derivation edge", 21, INK, "bold")
-pill(248, 570, "current"); pill(513, 570, "stale"); pill(778, 570, "dropped")
-f.arrow([(446, 599), (509, 599)]); f.text(478, 562, "text changed", 20, SUB, anchor="middle")
-f.arrow([(610, 570), (610, 532), (345, 532), (345, 566)]); f.text(478, 524, "confirm or restore text", 18, SUB, anchor="middle")
-f.arrow([(345, 630), (345, 650), (875, 650), (875, 632)])
-f.arrow([(610, 630), (610, 650)], head=False)
-f.text(610, 676, "ID removed from the map", 20, SUB, anchor="middle")
-f.text(1004, 583, "Restored ID: current if the", 20, SUB)
-f.text(1004, 611, "cited hash matches, stale", 20, SUB)
-f.text(1004, 639, "otherwise", 20, SUB)
-f.text(42, 766, "Entry", 21, INK, "bold")
-pill(248, 730, "live"); pill(513, 730, "deleted"); pill(778, 730, "redirected")
-f.arrow([(446, 759), (509, 759)]); f.text(478, 714, "delete", 20, SUB, anchor="middle")
-f.arrow([(345, 790), (345, 810), (875, 810), (875, 792)])
-f.text(610, 836, "merge into another entry", 20, SUB, anchor="middle")
-f.foot(872, ["Shaded: final states. A deleted or redirected entry returns to live only through a revert, which is itself a new commit."])
+    f.arrow([(x + 178, 157), (x + 208, 157)])
+    f.text(x + 194, 112, t, 20, SUB, anchor="middle")
+f.arrow([(336, 188), (336, 210), (972, 210), (972, 190)])
+f.text(654, 236, "nobody committed it in time", 20, SUB, anchor="middle")
+f.text(42, 314, "Anchor status", 21, INK, "bold")
+pill(248, 278, "exact"); pill(513, 278, "fuzzy"); pill(778, 278, "orphaned")
+f.text(1004, 304, "one status per later revision;", 20, SUB)
+f.text(1004, 332, "fuzzy saves its candidates", 20, SUB)
+f.text(42, 454, "Derivation edge", 21, INK, "bold")
+pill(248, 418, "current"); pill(513, 418, "stale"); pill(778, 418, "dropped")
+f.arrow([(446, 447), (509, 447)]); f.text(478, 410, "text changed", 20, SUB, anchor="middle")
+f.arrow([(610, 418), (610, 380), (345, 380), (345, 414)]); f.text(478, 372, "confirm or restore text", 18, SUB, anchor="middle")
+f.arrow([(345, 478), (345, 498), (875, 498), (875, 480)])
+f.arrow([(610, 478), (610, 498)], head=False)
+f.text(610, 524, "ID removed from the map", 20, SUB, anchor="middle")
+f.text(1004, 431, "Restored ID: current if the", 20, SUB)
+f.text(1004, 459, "cited hash matches, stale", 20, SUB)
+f.text(1004, 487, "otherwise", 20, SUB)
+f.text(42, 614, "Entry", 21, INK, "bold")
+pill(248, 578, "live"); pill(513, 578, "deleted"); pill(778, 578, "redirected")
+f.arrow([(446, 607), (509, 607)]); f.text(478, 562, "delete", 20, SUB, anchor="middle")
+f.arrow([(345, 638), (345, 658), (875, 658), (875, 640)])
+f.text(610, 684, "merge into another entry", 20, SUB, anchor="middle")
+f.foot(720, ["Shaded: final states. A deleted or redirected entry returns to live only through a revert, which is itself a new commit."])
 f.save()
 
 # ---------------------------------------------------------------- 06 commit engine crates

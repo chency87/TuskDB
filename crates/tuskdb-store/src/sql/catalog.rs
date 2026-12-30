@@ -27,6 +27,15 @@ pub(super) struct Catalogs {
     budget: usize,
 }
 
+/// Read the encoded image of a revision that is known to exist.
+pub(super) fn stored_catalog(db: &dyn Sql, revision: &str) -> Result<String> {
+    let image = db.one(
+        "SELECT payload FROM catalogs WHERE tenant_id = ?1 AND revision = CAST(?2 AS BIGINT)",
+        &[revision],
+    )?;
+    image.ok_or_else(|| broken())
+}
+
 impl Default for Catalogs {
     fn default() -> Self {
         Self::new(BUDGET)
@@ -69,13 +78,7 @@ impl Catalogs {
         if let Some(catalog) = self.get(&key) {
             return Ok(catalog);
         }
-        let payload = db
-            .one(
-                "SELECT payload FROM catalogs
-                 WHERE tenant_id = ?1 AND revision = CAST(?2 AS BIGINT)",
-                &[revision],
-            )?
-            .ok_or_else(|| broken())?;
+        let payload = stored_catalog(db, revision)?;
         let catalog: Arc<Catalog> = decode(&payload)?;
         self.insert(key, catalog.clone(), payload.len());
         Ok(catalog)

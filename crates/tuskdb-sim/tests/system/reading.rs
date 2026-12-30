@@ -5,7 +5,7 @@ use tuskdb_contracts::v1::ErrorKind;
 use tuskdb_core::Metadata;
 
 use crate::deployment::{Deployment, Refused};
-use crate::scenario::{Cast, REPORT, base64, kind, once, open_session, read, text, write};
+use crate::scenario::{Cast, REPORT, base64, kind, latest, once, read, text, write};
 
 fn slugs(page: &Value) -> Vec<String> {
     let entries = page["entries"].as_array().into_iter().flatten();
@@ -52,7 +52,7 @@ pub async fn the_wiki_is_read<M: Metadata>(tusk: &Deployment<M>, cast: &Cast, re
     write(tusk, &cast.writer, partners).await.expect("partners");
     names_and_selections(tusk, cast, report).await;
     pages_do_not_mix_states(tusk, cast).await;
-    a_session_reads_its_own_writes(tusk, cast).await;
+    a_snapshot_has_its_own_writes(tusk, cast).await;
     history_tells_who_and_when(tusk, cast).await;
 }
 
@@ -192,66 +192,44 @@ async fn pages_do_not_mix_states<M: Metadata>(tusk: &Deployment<M>, cast: &Cast)
     );
 }
 
-/// A session keeps its base, and adds what it wrote itself.
-async fn a_session_reads_its_own_writes<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
-    let session = open_session(tusk, &cast.writer).await;
+/// A snapshot stays as it is, and the answer to a commit adds that commit to it.
+async fn a_snapshot_has_its_own_writes<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
+    let before = latest(tusk, &cast.writer).await;
     let theirs = json!([{"put": {"slug": "theirs", "kind": "Entity"}}]);
     write(tusk, &cast.editor, theirs)
         .await
         .expect("another writer");
     let mine = json!([{"put": {"slug": "mine-too", "kind": "Entity"}}]);
-    let request = once(json!({"session": session, "updates": mine}));
-    tusk.call(&cast.writer, "commit", request)
-        .await
-        .expect("own write");
+    let request = once(json!({"snapshot": before, "updates": mine}));
+    let made = tusk.call(&cast.writer, "commit", request).await;
+    let after = text(&made.expect("own write")["snapshot"]);
     let open = async |key: &str, slug: &str, options: Value| {
         let request = json!({"entry": {"name": slug}, "options": options});
         let found = tusk.call(key, "resolve", request).await;
         found.map(|_| ()).map_err(|refused: Refused| refused.kind)
     };
-    let within = json!({ "session": session });
-    assert_eq!(open(&cast.writer, "mine-too", within.clone()).await, Ok(()));
-    assert_eq!(
-        open(&cast.writer, "theirs", within.clone()).await,
-        Err(ErrorKind::NotFound)
-    );
+    let hidden = Err(ErrorKind::NotFound);
+    let [before, after] = [before, after].map(|snapshot| json!({ "snapshot": snapshot }));
+    assert_eq!(open(&cast.writer, "mine-too", before.clone()).await, hidden);
+    assert_eq!(open(&cast.writer, "mine-too", after.clone()).await, Ok(()));
+    assert_eq!(open(&cast.writer, "theirs", after.clone()).await, hidden);
     assert_eq!(open(&cast.writer, "theirs", Value::Null).await, Ok(()));
 
-    // A listing freezes the session as it was, also after a refresh.
-    let request = json!({ "session": session });
-    let listed = tusk.call(&cast.writer, "query", request.clone()).await;
-    let snapshot = json!({"snapshot": listed.expect("listing")["snapshot"]});
-    tusk.call(&cast.writer, "refresh_session", request)
-        .await
-        .expect("refresh");
-    assert_eq!(open(&cast.writer, "theirs", within.clone()).await, Ok(()));
+    // A listing names the snapshot it was read from.
+    let listed = tusk.call(&cast.writer, "query", after.clone()).await;
+    assert_eq!(listed.expect("listing")["snapshot"], after["snapshot"]);
+    // Only its author has read it. A state without own commits is anyone's.
     assert_eq!(
-        open(&cast.writer, "theirs", snapshot.clone()).await,
-        Err(ErrorKind::NotFound)
+        open(&cast.editor, "mine-too", after).await,
+        Err(ErrorKind::PermissionDenied)
     );
-    assert_eq!(
-        open(&cast.writer, "mine-too", snapshot.clone()).await,
-        Ok(())
-    );
-
-    // Neither the session nor its snapshot works for anyone else, or after its end.
-    for options in [&within, &snapshot] {
-        assert!(open(&cast.editor, "theirs", options.clone()).await.is_err());
-    }
-    let close = json!({ "session": session });
-    tusk.call(&cast.writer, "close_session", close)
-        .await
-        .expect("close");
-    for options in [within, snapshot] {
-        let refused = open(&cast.writer, "mine-too", options).await;
-        assert_eq!(refused, Err(ErrorKind::SessionExpired));
-    }
+    assert_eq!(open(&cast.editor, "theirs", before).await, hidden);
 }
 
 async fn history_tells_who_and_when<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
     let said = async |message: &str, updates: Value| {
-        let session = open_session(tusk, &cast.writer).await;
-        let request = once(json!({"session": session, "message": message, "updates": updates}));
+        let snapshot = latest(tusk, &cast.writer).await;
+        let request = once(json!({"snapshot": snapshot, "message": message, "updates": updates}));
         let made = tusk.call(&cast.writer, "commit", request).await;
         made.expect("commit")["commit"].clone()
     };

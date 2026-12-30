@@ -56,7 +56,7 @@ TuskDB never parses a raw file, and only the file adapter interprets Markdown bl
 
 **In the single binary** the same units are modules of one process. Calls between them go through the same generated service traits without a network hop, the metadata database is reached through one pool on the configured driver, SQLite by default, and “primary” and “replica” below both mean that one database, written and read on pooled connections. Everything else in this document holds unchanged, which is why the scaffold builds the single binary first.
 
-**Current access on delayed replicas.** At request start the metadata store obtains a current primary read position for the tenant. The serving replica must reach that position before checking credentials, grants, labels, erasure, redaction and session state. For PostgreSQL replicas the store can use a primary WAL position and wait for replay, including changes that do not advance the tenant head. Without replicas a read is already current. Use the historical predicate only for the requested data. Recheck before each streamed page or feed batch. If the check cannot complete, fail closed. Catalog events warm caches and cannot authorize a request by themselves.
+**Current access on delayed replicas.** At request start the metadata store obtains a current primary read position for the tenant. The serving replica must reach that position before checking credentials, grants, labels, erasure and redaction. For PostgreSQL replicas the store can use a primary WAL position and wait for replay, including changes that do not advance the tenant head. Without replicas a read is already current. Use the historical predicate only for the requested data. Recheck before each streamed page or feed batch. If the check cannot complete, fail closed. Catalog events warm caches and cannot authorize a request by themselves.
 
 **Unit to store access.**
 
@@ -275,7 +275,7 @@ Application code is generic over its traits and the root picks the concrete type
 **Models (TLA+, with the distributed deployment).** Three specifications are model-checked before the distributed deployment is built, and kept in step with it:
 
 1. The commit protocol: head lock, write-conflict check, preconditions and outbox row in one transaction (I2, I3).
-2. Blob collection with open sessions, retained backups and crashes at each step (I1).
+2. Blob collection with uploads that wait, retained backups and crashes at each step (I1).
 3. Erasure with shared raw blobs: retirement, and per-blob keys (I1, I7).
 
 | Environment | Stores and transports | Faults | Used for |
@@ -344,7 +344,7 @@ The work splits into 9 workstreams and 28 work packages. Each package ends in cr
 | 1.4 | Protocol models | TLA+ models of the commit protocol, blob collection and erasure, checked | Platform | 10 |
 | 2.1 | Common library, part 1 | common-model, common-addressing, common-preconditions, common-blocks (map validation, UTF-8 slicing and hashing) | Commit | 8 |
 | 2.2 | Common library, part 2 | common-anchoring, common-query, security-policy, common-schema, with property tests | Read | 10 |
-| 3.1 | Commit pipeline | commit-domain and commit-app: the ten pipeline steps, conflict keys, sessions, idempotency, put, put-block, set-properties, add-relation and cite handlers, stale citations | Commit | 8 |
+| 3.1 | Commit pipeline | commit-domain and commit-app: the ten pipeline steps, conflict keys, snapshots, idempotency, put, put-block, set-properties, add-relation and cite handlers, stale citations | Commit | 8 |
 | 3.2 | Single binary on SQLite | Commit writes and the outbox on the metadata store’s SQLite driver, blobs in a local directory, commit-api, tuskdb-root | Commit | 8 |
 | 3.3 | Capture and representations | capture batch, unchanged write results, the put-representation handler, CommitAnchorStatus | Commit | 8 |
 | 3.4 | Identity | Alias, merge as redirect, revert, unmerge, uncite and remove-alias handlers | Commit | 8 |
@@ -363,7 +363,7 @@ The work splits into 9 workstreams and 28 work packages. Each package ends in cr
 | 7.1 | Control plane | control-\* crates, a private catalog write to the commit engine, schema modes, grants, access labels, settings | Pipeline | 11 |
 | 8.1 | HTTP and MCP adapters | Shared layout and field name codec, condition discovery and traversal, read bindings, passing on credentials, pooling | Read | 7 |
 | 8.2 | S3 gateway and SQL endpoint | S3 codec with the same entry prefixes, conditional writes and SigV4; SQL wire endpoint over kb\_v1 and sys\_v1 | Read | 8 |
-| 8.3 | FUSE | FUSE client over client-rs: mount sessions, original-ID saves and temporary replacement, shared block map codec, footnote citations, search folders | Read | 7 |
+| 8.3 | FUSE | FUSE client over client-rs: the mount’s snapshot, original-ID saves and temporary replacement, shared block map codec, footnote citations, search folders | Read | 7 |
 | 9.1 | Operations | Metrics, traces, dashboards, deployment manifests, runbooks | Platform | 15 |
 | 9.2 | Release | Security review, operator documentation, release candidate, 4-week canary soak | All | 5 |
 

@@ -200,7 +200,7 @@ where
         d: Deadline,
     ) -> Result<(), Failure> {
         let keys: Vec<_> = bodies.iter().map(|(key, _)| *key).collect();
-        // The commit reserves the bodies before its deadline, or fails.
+        // The commit names the bodies before its deadline, or fails.
         let until = self.clock.wall_time() + d.remaining(self.clock.now());
         self.hold(&keys, until, d).await?;
         let mut puts = Vec::with_capacity(bodies.len());

@@ -44,7 +44,7 @@ TuskDB’s data model contains only what every LLM wiki, memory or knowledge pro
 | Relation identity, ends, type name as a reference, properties container | Which relation types exist (`works_with`, `develops`, `about`…) and what they mean |
 | Aliases, redirects, merges as mechanisms | Deciding that two entries are the same |
 | Sources, revisions, representations, anchors, anchor statuses, derivation edges | Summaries, trust levels, verification status, quality scores |
-| Commits, the history head, sessions, outbox, blobs, feed cursors | Ingestion queues, extraction of raw files, agent memory, prompts, gardener state |
+| Commits, the history head, outbox, blobs, feed cursors | Ingestion queues, extraction of raw files, agent memory, prompts, gardener state |
 | Tenants, principals, grants, and the schema catalog as a mechanism | The schemas registered in it |
 
 **Rules.**
@@ -117,7 +117,6 @@ Three ideas shape the model: identity is separate from content (an entry never c
 | Derivation edge — Entry, Anchor | many to 1 each | A block of an entry cites an anchor |
 | Commit — Outbox event | 1 to 1 | Written in the same transaction |
 | Head — Commit | 1 to 1 | The head names the tenant’s latest commit |
-| Session — Commit | 1 to many | A session may commit several times while it is open |
 
 ## 6. Information view: logical model
 
@@ -126,12 +125,12 @@ The model groups entities by owner. Knowledge entities are versioned rows on one
 ### 6.1 Modeling rules
 
 1. **Every row belongs to one tenant.** `tenant_id` is the first part of every key, and no constraint or query crosses tenants. The keys listed in sections 6.2 to 6.6 leave it out.
-2. **One history per tenant.** Every commit lands on the tenant’s single history, whose latest commit the head row records; there are no branches. Workstreams share that history, as a semantic file system keeps one store: sessions isolate work in progress, and queries give each workstream its own slice. Review before changes land is an upper-layer workflow on commits with checks (rationale in section 12).
+2. **One history per tenant.** Every commit lands on the tenant’s single history, whose latest commit the head row records; there are no branches. Workstreams share that history, as a semantic file system keeps one store: snapshots isolate work in progress, and queries give each workstream its own slice. Review before changes land is an upper-layer workflow on commits with checks (rationale in section 12).
 3. **Versioned rows, never updates in place.** A change to a knowledge entity closes the current row (`to_seq` set to the commit) and inserts a new one (`from_seq` = the commit). A read at commit c sees rows with `from_seq ≤ c` and (`to_seq` empty or `> c`).
-4. **Sessions read a snapshot plus their own writes.** A session reads rows that were written at or before its base, or by its own commits, and not closed by either. The base moves only when the client refreshes the session, as a database transaction keeps one snapshot.
+4. **A reader keeps a snapshot plus its own writes.** A snapshot shows the rows that were written at or before its base, or by the caller’s own commits that it names, and not closed by either. It never changes, as a database transaction keeps one snapshot. It is a token that the client holds, and the database has no row for it.
 5. **Immutable identity.** Entry, relation, anchor and source IDs are assigned once and never reused.
 6. **Blobs by hash.** Any large content is a blob reference (`sha256`), never stored in the database.
-7. **Write conflicts by conflict key.** A commit conflicts when a row carrying one of its conflict keys was written after its base by a commit outside the snapshot the writer read. Only the own commits named in that snapshot are excluded; another own commit counts like any other writer’s. The keys are an entry (its versions), a relation (its versions), a relation type with its two ends (for add-relation), a name (a slug or an alias), and one block of an entry (its text and its derivation edges). A citation update checks its block key against any replacement of the body or map by another session since the base, including a map-only edit. A relation, alias or citation is not a change to the entries it names, so adds with distinct relation keys can share an endpoint without conflicting. A put-block or remove-block (later) carries the key of its block, not of the entry, and its entry version lists the blocks it changed; it conflicts with another session’s change to the same block or to the entry as a whole, never with a change to a different block. Every other update that writes an entry version carries the entry’s key and conflicts with any later version of that entry.
+7. **Write conflicts by conflict key.** A commit conflicts when a row carrying one of its conflict keys was written after its base by a commit outside the snapshot the writer read. Only the own commits named in that snapshot are excluded; another own commit counts like any other writer’s. The keys are an entry (its versions), a relation (its versions), a relation type with its two ends (for add-relation), a name (a slug or an alias), and one block of an entry (its text and its derivation edges). A citation update checks its block key against any replacement of the body or map by another commit since the base, including a map-only edit. A relation, alias or citation is not a change to the entries it names, so adds with distinct relation keys can share an endpoint without conflicting. A put-block or remove-block (later) carries the key of its block, not of the entry, and its entry version lists the blocks it changed; it conflicts with another writer’s change to the same block or to the entry as a whole, never with a change to a different block. Every other update that writes an entry version carries the entry’s key and conflicts with any later version of that entry.
 8. **A block belongs to an entry version.** A writer gives each addressable range a stable ID within the entry. The pair `(entry_id, block_id)` identifies the block across edits. The version’s `block_map` locates it in that version’s body. Two versions can share a blob and have different maps.
 
 **Block map.** Each element has `id`, `start`, `end` and a server-computed `text_hash`. A writer supplies only the first three. The empty array is valid and is the only map allowed without a body.
@@ -172,34 +171,33 @@ The model groups entities by owner. Knowledge entities are versioned rows on one
 | Source revision | `source_id`, `rev_no` | blob, media type, size, captured at, captured by, commit | `rev_no` increases by one; rows are never changed. For a reference-only source no bytes are stored: the row records the hash, size and media type the caller gives, and representations are inserted from the caller’s own copy |
 | Representation | `representation_id` | blob it was made from; producer, producer version and config hash, all three given by the extractor that inserted it; output blob, layout blob, extracted properties (JSON), commit | Unique on (tenant, blob, producer, version, config hash); the content of a key never changes |
 | Embedding space | name | dimension, distance (cosine, dot or euclidean) | Registered in the catalog by the tenant; every vector in a space has its dimension |
-| Embedding | target, space, text hash, commit | target (a block of an entry, a whole entry, or a span of a representation), the vector, the text hash (the mapped normalized hash for a block), commit | Inserted by the upper layer with put-embeddings; append a row for each replacement. For a target, space and text hash select the highest sequence visible in the snapshot, including the session’s own writes. Serve a vector only if the target exists and its current hash matches the stored hash. A condition such as `system:missing_embedding=test-space/` checks mapped blocks, or the whole body if the map is empty. Deleted with its source on erasure, and with its entry version on redaction |
+| Embedding | target, space, text hash, commit | target (a block of an entry, a whole entry, or a span of a representation), the vector, the text hash (the mapped normalized hash for a block), commit | Inserted by the upper layer with put-embeddings; append a row for each replacement. For a target, space and text hash select the highest sequence visible in the snapshot, including the caller’s own commits in it. Serve a vector only if the target exists and its current hash matches the stored hash. A condition such as `system:missing_embedding=test-space/` checks mapped blocks, or the whole body if the map is empty. Deleted with its source on erasure, and with its entry version on redaction |
 | Anchor | `anchor_id` | source, revision, representation, matcher version, selectors (JSON: fragment, position, quote with prefix and suffix), quote hash, commit, redacted at | The quote occurred in the representation, under that matcher version, when the anchor was created (I4). Erasure clears the selectors, quote hash and representation reference together and records the redaction commit |
 | Anchor status | `anchor_id`, `rev_no`, `representation_id`, `matcher_version` | status on that later revision (exact, fuzzy, orphaned), candidates (the passages the matcher found there, each with selectors and a score at or above the matcher version’s declared floor; empty unless fuzzy), commit | Keyed by anchor, revision, representation and matcher version; a new matcher version adds rows and never changes old ones |
 | Derivation edge | `edge_id`, `from_seq` | entry, block, anchor, block hash (of the block’s normalized text when it was cited or confirmed), state (current, stale, dropped), `to_seq` | For unredacted versions, a current or stale edge has a mapped ID and a dropped edge has none. A different normalized hash makes the edge stale. Citing the same block and anchor again confirms the new hash. A commit that drops the block writes one in state dropped; if a later map restores the ID, the edge is current when the text hash matches and stale when it does not. No commit is refused for its effect on citations |
 
-### 6.5 History entities (written by the commit engine; commits are append-only, the head and sessions are mutable, outbox events are pruned)
+### 6.5 History entities (written by the commit engine; commits are append-only, the head is mutable, outbox events are pruned)
 
 | Entity | Key | Main attributes | Constraints |
 | --- | --- | --- | --- |
-| Commit | `seq` | commit ID, principal, credential, session, base seq and seen own commits (what its write-conflict check excluded), catalog version, idempotency key, requesting principal, request hash, result IDs, message, created at | `seq` gap-free per tenant, assigned at commit; idempotency key unique per tenant and requesting principal; refused requests leave the key free |
+| Commit | `seq` | commit ID, principal, credential, base seq and seen own commits (what its write-conflict check excluded), catalog version, idempotency key, requesting principal, request hash, result IDs, message, created at | `seq` gap-free per tenant, assigned at commit; idempotency key unique per tenant and requesting principal; refused requests leave the key free |
 | Successful write without a change | requesting principal, idempotency key | request hash, ordered result IDs and flags, head seq when recorded | Retain with tenant history. Shares the commit key namespace. No new seq or outbox item |
 | Head | none beyond `tenant_id` | head seq | One per tenant; every commit locks it and advances it |
-| Session | `session_id` | principal, credential, base seq, expires at | The row exists until the session is closed, or expired and removed. May commit several times while open. The base moves only when the client refreshes the session |
 | Outbox event | `seq` | commit ID, events (canonical feed events, encoded as contracts define them), created at | Written in the commit transaction (I2) |
 
 ### 6.6 Operations entities (mutable; one owner each)
 
 | Entity | Key | Main attributes | Owner |
 | --- | --- | --- | --- |
-| Blob record | `sha256` | upload ID (unique in the tenant; absent for bytes that only came inside a request), location (backend or inline), state (pending, referenced, retired, deleting with a claim lease), held until (the latest expiry among the sessions, and later the rejected submissions, that hold it), key (the raw blob whose data key encrypts it, or the tenant key), retired at, created at | Commit engine (put\_blob and commits; commit.maintenance retires and collects) |
+| Blob record | `sha256` | upload ID (unique in the tenant; absent for bytes that only came inside a request), location (backend or inline), state (pending, referenced, retired, deleting with a claim lease), held until (a day after the last upload of the bytes, or later the expiry of a rejected submission that names them), key (the raw blob whose data key encrypts it, or the tenant key), retired at, created at | Commit engine (put\_blob and commits; commit.maintenance retires and collects) |
 | Inline blob | `sha256` | the encrypted bytes of a blob under the inline size limit that uses the tenant’s key | Commit engine (put\_blob writes it; commit.maintenance deletes it with its blob record) |
 | Raw blob key | `sha256` of a raw source blob | data key ID in the key store, destroyed at; the same key encrypts every blob derived from this raw blob | Commit engine (capture; commit.maintenance destroys the key after erasure) |
 | Feed cursor | principal ID, consumer name | last acknowledged `seq` and that commit’s ID, updated at | Feed publisher (feed.cursors) |
-| Rejected submission (later) | rejection ID | principal, session, idempotency key, base seq, failure kind (write conflict or precondition), the entries and commits it conflicted with, the submitted updates as canonical protobuf, the blobs they name, created at, expires at | Commit engine (commit.rejections) |
+| Rejected submission (later) | rejection ID | principal, idempotency key, base seq, failure kind (write conflict or precondition), the entries and commits it conflicted with, the submitted updates as canonical protobuf, the blobs they name, created at, expires at | Commit engine (commit.rejections) |
 
 ## 7. Information view: physical model
 
-This model is held by the one metadata implementation on any driver that passes the store conformance suite (components and modules, section 6.1): SQLite, the default, DuckDB and PostgreSQL. One database holds every tenant. The DDL in sections 7.1 to 7.3 is the reference model, written for PostgreSQL: it states the rows, keys and constraints the design relies on. The implementation holds the same information in one shared schema that every driver runs unchanged (section 7.7); a driver qualifies by passing the conformance suite, not by matching this DDL. It is the reference for the history, knowledge and source tables whose constraints carry the design; sessions, control and operations tables follow the logical model directly, with tenant\_id leading every key.
+This model is held by the one metadata implementation on any driver that passes the store conformance suite (components and modules, section 6.1): SQLite, the default, DuckDB and PostgreSQL. One database holds every tenant. The DDL in sections 7.1 to 7.3 is the reference model, written for PostgreSQL: it states the rows, keys and constraints the design relies on. The implementation holds the same information in one shared schema that every driver runs unchanged (section 7.7); a driver qualifies by passing the conformance suite, not by matching this DDL. It is the reference for the history, knowledge and source tables whose constraints carry the design; control and operations tables follow the logical model directly, with tenant\_id leading every key.
 
 ### 7.1 History
 
@@ -216,7 +214,6 @@ CREATE TABLE hist.commits (
   commit_id       uuid        NOT NULL,
   principal_id    uuid        NOT NULL,
   credential_id   uuid        NOT NULL,
-  session_id      uuid,
   base_seq        bigint,                 -- base the write-conflict check used
   seen_own        bigint[] NOT NULL DEFAULT '{}',   -- own commits after the base the check excluded
   catalog_version bigint NOT NULL,        -- catalog the commit was checked against
@@ -229,7 +226,6 @@ CREATE TABLE hist.commits (
   PRIMARY KEY (tenant_id, seq),
   UNIQUE (tenant_id, requester_id, idempotency_key)
 );
-CREATE INDEX commits_by_session ON hist.commits (tenant_id, session_id, seq);   -- a session's own commits
 
 CREATE TABLE hist.write_noops (
   tenant_id       uuid  NOT NULL,
@@ -283,7 +279,7 @@ CREATE TABLE kb.entry_versions (
   CHECK (to_seq IS NULL OR to_seq > from_seq)
 );
 CREATE UNIQUE INDEX entry_one_live  ON kb.entry_versions (tenant_id, entry_id) WHERE to_seq IS NULL;
-CREATE INDEX entry_slug_history ON kb.entry_versions (tenant_id, slug, from_seq);   -- a slug at a session's base or a past commit
+CREATE INDEX entry_slug_history ON kb.entry_versions (tenant_id, slug, from_seq);   -- a slug at a snapshot's base or a past commit
 
 CREATE TABLE kb.aliases (
   tenant_id uuid   NOT NULL,
@@ -489,7 +485,7 @@ One object per blob, named by its hash, whatever it holds (raw bytes, page body,
 
 ### 7.6 Access paths
 
-The partial indexes on `to_seq IS NULL` serve reads at the head. A session reads at its base, which is usually behind the head, and history reads name a past commit; both use the `*_history` indexes, which cover closed rows too.
+The partial indexes on `to_seq IS NULL` serve reads at the head. A snapshot is usually behind the head, and history reads name a past commit; both use the `*_history` indexes, which cover closed rows too.
 
 | Operation | Served by |
 | --- | --- |
@@ -497,8 +493,8 @@ The partial indexes on `to_seq IS NULL` serve reads at the head. A session reads
 | Read an entry at commit c | Primary key range: `from_seq ≤ c` and (`to_seq` empty or `> c`) |
 | `/entries/outgoing:develops=solid-state-battery/` | `relation_in` on tenant, target and type returns the developers |
 | `/entries/incoming:develops=quantumscape/` | `relation_out` on tenant, source and type returns the technologies |
-| Resolve a slug at a session’s base or a past commit | `entry_slug_history`, then the visibility rule |
-| A selection at a session’s base or a past commit | `relation_in_history`, `relation_out_history`, then the visibility rule |
+| Resolve a slug at a snapshot’s base or a past commit | `entry_slug_history`, then the visibility rule |
+| A selection at a snapshot’s base or a past commit | `relation_in_history`, `relation_out_history`, then the visibility rule |
 | What did we write from this source? | `anchors_by_source` then `derived_from_anchor` |
 | Where does block `b7` come from? | `derivation_of_block` then the anchor’s primary key |
 | Serve subscribe for a tenant | `hist.outbox` primary key, from the consumer’s seq |
@@ -525,7 +521,7 @@ The tables above are the reference model. The schema that runs is smaller, and t
 
 Every driver runs the same [schema](../crates/tuskdb-store/src/sql/schema.sql) and statements, with `tenant_id` leading every key. A tenant’s last committed sequence determines its head. A commit holds one pooled connection in a write transaction from the head lock through publication, and that transaction records the commit, retry outcome, ordered changes, affected lookup rows including `live_names`, `live_citations`, from which an edit loads its entry’s citations without searching their earlier versions, and `touches`, which lists the commits of each entry’s history, blob references and outbox event. An unchanged request records just its outcome. Nothing is stored twice for good: the retry outcome of a commit is part of the commit’s own payload and `outcomes` only points to it, and `row_changes` names a new row version or catalog image that `versions` or `catalogs` holds. Stored JSON writes hashes and event bytes as base64. What the later jobs need, such as finding collectable blobs and old outbox rows by time, has no column or index yet and comes with each job. A blob deletion claim is a lease, so a claim left by a stopped process lapses and opening the database recovers nothing. Opening never rebuilds indexes by replaying commits.
 
-The implementation schema represents each logical interval by its opening sequence. A later version of the same key closes it implicitly. A deletion writes a tombstone. For each row or name, take the greatest visible sequence at the base or in the session overlay, then interpret the tombstone. Reading an older live version after a visible deletion would resurrect data. The current kind and label, which `entry_access` holds for each entry, and the current grants, revocations and erasure status govern even a historical read.
+The implementation schema represents each logical interval by its opening sequence. A later version of the same key closes it implicitly. A deletion writes a tombstone. For each row or name, take the greatest visible sequence at the base or among the own commits, then interpret the tombstone. Reading an older live version after a visible deletion would resurrect data. The current kind and label, which `entry_access` holds for each entry, and the current grants, revocations and erasure status govern even a historical read.
 
 Sources, revisions and representations are rows of the same version table, written once. A source is keyed by its origin, a revision by its source and number, and a representation by its four-part key, so the primary key refuses a duplicate and answers each lookup. The store checks what one row owes another: a revision needs its source and the next number, and a representation needs a source that is not erased and still holds its raw bytes. An erasure keeps the source and revision rows, releases their bytes, and deletes the representations made from bytes that no other source holds, together with their entries in the change set.
 
@@ -556,21 +552,18 @@ DuckDB does not use an index of several columns for a lookup, and every key here
 
 ## 8. State dynamics view
 
-Five entities have states. Every transition of knowledge is caused by a commit, so each one is recorded in history; the end of a session is not recorded, and blob collection is maintenance, recorded in its own rows; nothing moves backward except through a revert, which is a new commit.
+Four entities have states. Every transition of knowledge is caused by a commit, so each one is recorded in history; blob collection is maintenance, recorded in its own rows; nothing moves backward except through a revert, which is a new commit.
 
 ![Stateful entities move forward; reverts are new commits, not rollbacks](images/04-state-dynamics.png)
 
-*state dynamics · sessions, blobs, anchor statuses, derivation edges and entries*
+*state dynamics · blobs, anchor statuses, derivation edges and entries*
 
 | Entity | Transition | Caused by | Recorded in |
 | --- | --- | --- | --- |
-| Session | open → closed | The client closes it; it may commit any number of times before | The session row is deleted; `hist.commits.session_id` stays for each commit |
-| Session | open → expired | Its expiry time passes; no call extends it | Nothing; the row is deleted when the tenant opens another session, and its pending blobs become collectable |
-| Session | open, base refreshed | The client refreshes it, usually after a commit was rolled back for a write conflict | Session row (base seq) |
 | Blob | pending → referenced | The first commit that references it | `ops.blobs.state` |
 | Blob | referenced → retired → deleting → removed | Retired by erasure or redaction; collection deletes it. A deletion claim is a lease: once it lapses, any collector may claim the blob again and finish | `ops.blobs`, then the record is dropped |
 | Blob | retired → pending | The same bytes are uploaded again before their deletion starts. Once deletion has started, the upload is refused and the client tries again | `ops.blobs.state` |
-| Blob | pending → deleting → removed | Every holder expired without a commit naming it | `ops.blobs`, then the record is dropped |
+| Blob | pending → deleting → removed | Its hold passed without a commit naming it | `ops.blobs`, then the record is dropped |
 | Anchor status | exact, fuzzy or orphaned for a given representation and matcher version | Re-anchoring when a later revision gets a representation | A new `src.anchor_status` row for that comparison. The derivation edge and entry version remain unchanged. |
 | Derivation edge | current or dropped → stale | The map contains the ID with a different normalized text hash from the cited hash | New edge version |
 | Derivation edge | stale or dropped → current | A writer cites again, or the map restores the ID with the original cited hash | New edge version and `citation.current` |
@@ -592,8 +585,7 @@ Knowledge and history are kept for as long as the tenant exists, so any past sta
 | Anchors, anchor statuses, derivation edges | `cite`; re-anchoring | For the life of the tenant | Erasure only | Redacted: selectors, quote hash, representation reference and comparison candidates removed; IDs, revision, statuses and derivation edges kept as records. No read returns them, because an erased source is `not_found`; `source.erased` lists the entries and blocks that cited it |
 | Commits, heads and unchanged write results | Commit engine | Commit identities for the life of the tenant; change sets and retry outcomes until a history cut passes them | History truncation, for change sets and retry outcomes | Kept; a commit’s message never holds source text |
 | Outbox events | Commit engine | For a retention period; never held back for a consumer | Outbox pruning | Events never carry source text, so nothing to remove |
-| Sessions | Commit engine | Until closed or expired | Closing deletes the row. Opening a session also deletes up to ten expired ones of the tenant, so they cannot pile up and need no job | Not affected; sessions hold no source text |
-| Blob records and blobs | `put_blob`, `capture` | Pending: until every holder (a session; later also a rejected submission) has expired. Referenced: until retired | Garbage collection | See sources and representations |
+| Blob records and blobs | `put_blob`, `capture` | Pending: until its hold has passed (later also that of a rejected submission). Referenced: until retired | Garbage collection | See sources and representations |
 | Feed cursors | Feed publisher | Until their consumer removes them or leaves them unused for a retention period | Expiry | Not affected |
 | Rejected submissions (later) | Commit engine | Until expiry, set by the tenant setting conflicts.retention (default 30 days); never part of history | Expiry job | Deleted if they cite the source or name its blobs |
 | Control data | Control plane | Schema versions for the life of the tenant; principals and credentials after revocation, because commits name them | Grants and settings are replaced in place; credentials are revoked, never deleted | Not affected |
@@ -604,7 +596,7 @@ Knowledge and history are kept for as long as the tenant exists, so any past sta
 
 An upload ID names a blob in requests. It is recorded with the hold, stays the same while the blob record exists and goes with it.
 
-A pending blob may be deleted once its held-until time has passed. Every `put_blob`, and later every rejected submission, that names the blob extends that time to its own expiry, so a blob that two sessions uploaded survives until both are done. A referenced blob is never found unreachable by a scan, because history keeps every committed row: it is deleted only after it was retired, by erasure or redaction. Collection moves a blob to `deleting` with a conditional update from `pending` or `retired`, so it never races a commit that marks the same record `referenced`; it then deletes the bytes from storage and finally the record, so a crash in between never leaves a referenced blob missing (I1).
+A pending blob may be deleted once its held-until time has passed. Every `put_blob`, and later every rejected submission, that names the blob extends that time, so a blob that two writers uploaded survives until a day after the second. A referenced blob is never found unreachable by a scan, because history keeps every committed row: it is deleted only after it was retired, by erasure or redaction. Collection moves a blob to `deleting` with a conditional update from `pending` or `retired`, so it never races a commit that marks the same record `referenced`; it then deletes the bytes from storage and finally the record, so a crash in between never leaves a referenced blob missing (I1).
 
 ### 9.2 Erasure
 
@@ -623,14 +615,14 @@ Collection then deletes the retired bytes. If the operator later restores a data
 
 ### 9.3 History truncation
 
-The operator calls `truncate_history(before)`; TuskDB never schedules it. A commit by `process:truncation` under the head lock sets `hist.heads.truncated_before` and emits `history.truncated`. The cut only moves forward and never passes the head. From that commit on, any read, snapshot, session base, commit base or revert at a commit before the cut returns `history_truncated`. So does a redaction of a version that the cut removed. One that it kept can still be redacted.
+The operator calls `truncate_history(before)`; TuskDB never schedules it. A commit by `process:truncation` under the head lock sets `hist.heads.truncated_before` and emits `history.truncated`. The cut only moves forward and never passes the head. From that commit on, any read, snapshot, commit base or revert at a commit before the cut returns `history_truncated`. So does a redaction of a version that the cut removed. One that it kept can still be redacted.
 
 `commit.maintenance` then removes, walking the commits before the cut in `seq` order, in transactions of at most `commit.max_updates` rows that do not take the head lock:
 
 - versioned rows closed by those commits (`to_seq < before`): entry, alias, relation and derivation edge versions, closed redirects, and embedding rows that only removed versions used;
 - their change sets and outbox rows, the commits’ idempotency key, request hash and result IDs, and `hist.write_noops` rows with `at_seq < before`.
 
-It keeps every row visible at the cut or later, so every retained commit can still be reverted; each commit row’s `seq`, commit ID, principal, credential, session, message and time; all sources, revisions, representations, anchors and anchor statuses; and, while a redirect is live, the merged entry’s last version and the relation versions its merge closed, so unmerge still works. Body blobs that no retained row names are retired and collected as in section 9.1.
+It keeps every row visible at the cut or later, so every retained commit can still be reverted; each commit row’s `seq`, commit ID, principal, credential, message and time; all sources, revisions, representations, anchors and anchor statuses; and, while a redirect is live, the merged entry’s last version and the relation versions its merge closed, so unmerge still works. Body blobs that no retained row names are retired and collected as in section 9.1.
 
 ## 10. Schema evolution
 
@@ -665,7 +657,7 @@ Every requirement from the design overview and every invariant from the system a
 | Requirement | Data that carries it | Enforced by | Owner |
 | --- | --- | --- | --- |
 | R1 Traceable claims | `kb.entry_versions.block_map`, `src.anchors`, `src.derivation_edges`, `src.representations` | Block lookup and quote check; `anchors` foreign keys to a revision and a representation | Commit engine |
-| R2 Safe concurrent writing | `hist.heads`, `hist.commits`, versioned rows | The tenant’s head lock; write-conflict check against the session’s base; preconditions; unique idempotency key | Commit engine |
+| R2 Safe concurrent writing | `hist.heads`, `hist.commits`, versioned rows | The tenant’s head lock; write-conflict check against the writer’s snapshot; preconditions; unique idempotency key | Commit engine |
 | R3 Stable identity | `kb.entries`, `kb.aliases`, `kb.redirects` | Immutable entry IDs; `kb.live_names`; `redirect_live`; acyclic-redirect rule | Commit engine |
 | R4 Versioned sources and impact | `src.revisions`, `src.anchor_status`, `hist.outbox` | Append-only revisions; anchor status per revision; `upstream_changed` events | Commit engine; re-anchoring worker |
 | R5 History, audit and erasure | `from_seq` and `to_seq` on all knowledge rows; `hist.commits`; `ops.blobs` (retired state); `redacted_seq` on anchors and entry versions; `ops.raw_blob_keys` where per-blob keys are on | No updates in place; commit records name principal and credential; erasure and redaction commits by `process:erasure` | Commit engine; commit.maintenance |
@@ -701,9 +693,9 @@ Every requirement from the design overview and every invariant from the system a
 | Constraints the database cannot express | Checked by the commit engine inside the transaction | Database triggers | Triggers hide logic from the component that owns it and are hard to test; the commit engine is the single writer anyway |
 | Erasure of shared bytes | A blob is retired only when no live source holds its bytes. Where per-blob keys are on: one key per raw blob, destroyed on the same condition | One key per source | Identical bytes from two sources share one blob; with a key per source, erasing one source would destroy the other’s copy or leave its own readable |
 | Outbox retention | A fixed retention period; a lagging consumer resynchronizes from a snapshot | Keeping events until every named consumer has read them | An abandoned consumer would hold back pruning forever, as an inactive PostgreSQL replication slot holds back the log |
-| Default concurrency | Snapshot isolation in the commit engine over conflict keys (entries, relations, relation ends, names, blocks): a commit rolls back if a commit outside the snapshot the writer read wrote one of its keys after the base; only the own commits in that snapshot are excluded | Storing every read of a session; versions carried by the client | A database detects write conflicts itself and rolls the transaction back; clients carry nothing, and nothing is written per read. Serializable behavior stays opt-in, through checks on entries only read |
+| Default concurrency | Snapshot isolation in the commit engine over conflict keys (entries, relations, relation ends, names, blocks): a commit rolls back if a commit outside the snapshot the writer read wrote one of its keys after the base; only the own commits in that snapshot are excluded | A session row on the server with a lifetime; versions of every read entry carried by the client | A database detects write conflicts itself and rolls the transaction back. The client carries one token, which has all that a session row would hold, so nothing is written per read or per client and nothing has to be cleaned up. Serializable behavior stays opt-in, through checks on entries only read |
 | Merge | A redirect for the merged entry’s ID; its relations, aliases and slug move to the surviving entry in the same commit | A redirect alone, with relations still naming the merged entry | Relations left on the merged entry would be missing from queries of the surviving one and would point strong relations at an entry no longer live; moving them is a versioned change, so a revert restores them exactly |
-| Blob deletion | Holders with expiry for pending blobs; explicit retirement for referenced ones | Scanning for blobs that no committed row references; one owning session per blob | History keeps every committed row, so a scan finds almost nothing; one owner per blob lets a second uploader lose its blob |
+| Blob deletion | A hold with a time for pending blobs; explicit retirement for referenced ones | Scanning for blobs that no committed row references; one owner per blob | History keeps every committed row, so a scan finds almost nothing; one owner per blob lets a second uploader lose its blob |
 | Keys of derived blobs | Where per-blob keys are on: representation outputs share their raw blob’s data key | The tenant’s key | Destroying one key must also make the extracted text unreadable |
 | Block addresses | Each version stores an optional map of IDs to UTF-8 byte ranges | Parse paragraph markers in the commit engine | Clients can identify text independently of their editor. The file codec translates Markdown markers. A map also lets two versions assign different addresses to identical bytes. |
 | Citation and block text | Compare the cited hash with the normalized text at the mapped ID | Bind citations to offsets or IDs alone | Moving a block preserves its citation. Changing the text or removing the ID remains visible to the writer. |
@@ -711,7 +703,7 @@ Every requirement from the design overview and every invariant from the system a
 | Access control granularity | One access label per entry version, from a small registered set; grants on tenants, and on kinds with a label | Grants on kinds only; separate grants on kinds and labels; grants on single entries | Kinds cannot say that one Entity is confidential or let the upper layer label a page like its source; separate grants open every combination of what they name; per-entry grants make every permission class unique, so nothing can be cached by class |
 | Erasure of derived text | Redaction of the entry versions an order names, the live one included if named | An erasure that redacts every citing version by itself; leaving history untouched | What derives from a source is a judgment and TuskDB never writes bodies, so it supplies the list of citing entries and the mechanism. Without the mechanism a writer could fix the live page but never its history |
 | Encryption for erasure | Optional per-blob keys; by default blobs are retired at once and then deleted | Per-blob keys in every deployment | Deletion is enough for the bytes TuskDB holds. Keys add a store that must be durable yet keep no copies |
-| Reads behind the head | Full indexes on (key, `from_seq`) beside the partial live indexes | Partial live indexes only | A session reads at its base, so its lookups by slug and by relation would otherwise scan |
+| Reads behind the head | Full indexes on (key, `from_seq`) beside the partial live indexes | Partial live indexes only | A snapshot is behind the head, so its lookups by slug and by relation would otherwise scan |
 | Small bodies (later) | Kept inline in the metadata database when under the size limit and under the tenant’s key | Every blob in object storage | One storage request per page read dominates read latency; raw files and representations stay out of the database |
 | Metadata database | One implementation with one conformance suite on SQLite (default), DuckDB and PostgreSQL drivers; one database holds every tenant | One fixed database; a separate provider per database; a database per tenant; an interface without a suite | The default needs no database server, and SQLite’s single writer, which serializes all tenants’ commits, covers the expected commit rate. PostgreSQL takes an advisory lock per tenant, so tenants commit in parallel. One implementation keeps one code path; the suite is what makes a driver safe, whoever wrote it |
 

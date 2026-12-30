@@ -7,7 +7,7 @@ use bytes::Bytes;
 use serde_json::Value;
 use tuskdb_common::model::{
     AnchorId, BlockId, BlockRange, Caller, EntryId, Name, Permission, RelationId, RelationType,
-    RepresentationId, SessionId, UploadId,
+    RepresentationId, UploadId,
 };
 use tuskdb_common::query::is_slug;
 use tuskdb_contracts::v1::{
@@ -21,13 +21,12 @@ use crate::history::{digest, key as key_of};
 use crate::quotes::SourceRevision;
 use crate::snapshot::Token;
 use crate::wire::{
-    At, entry, invalid, name, object, quote, revision, selector, session, upload, uuid, written,
+    At, entry, invalid, name, object, quote, revision, selector, upload, uuid, written,
 };
 
 /// What the writer read before writing.
 #[derive(Clone, Debug)]
 pub(super) enum Context {
-    Session(SessionId),
     Base(At),
     Snapshot(Token),
 }
@@ -135,7 +134,6 @@ impl Plan {
             .context
             .ok_or_else(|| invalid("a base is required"))?
         {
-            commit_request::Context::Session(id) => Context::Session(session(&id)?),
             commit_request::Context::Base(at) => Context::Base(selector(Some(at))?),
             commit_request::Context::Snapshot(text) => Context::Snapshot(Token::decode(&text)?),
         };

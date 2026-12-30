@@ -41,9 +41,6 @@ pub enum BlobError {
     /// The bytes of an upload, or of a stored object, do not match its key.
     #[error("blob digest mismatch")]
     Digest,
-    /// The backend cannot store this object.
-    #[error("object too large")]
-    TooLarge,
     /// A backend or input stream failed.
     #[error("blob storage unavailable")]
     Unavailable,

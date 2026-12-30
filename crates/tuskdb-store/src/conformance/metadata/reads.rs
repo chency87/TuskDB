@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlockId, CommitRef, ConflictKey, CredentialId, Deadline, EntryId, PrincipalId, Seq, SessionId,
+    BlockId, CommitRef, ConflictKey, CredentialId, Deadline, EntryId, PrincipalId, Seq,
 };
 use tuskdb_common::query::{EntryQuery, Field, Scalar, Selection, Step, System};
 use tuskdb_security::policy::{Access, IssuedCredential};
@@ -18,14 +18,10 @@ use super::{
     source, uses, version,
 };
 
-pub(super) async fn snapshots(store: &impl Provider, session: SessionId, d: Deadline) {
+pub(super) async fn snapshots(store: &impl Provider, d: Deadline) {
     let user = caller();
     let mut overlay = snapshot(2);
-    overlay.own = store
-        .own_commits(TENANT, session, overlay.base, d)
-        .await
-        .expect("overlay");
-    assert_eq!(overlay.own, [Seq(4)]);
+    overlay.own = vec![Seq(4)];
     let base = Read {
         caller: &user,
         snapshot: &snapshot(2),
@@ -66,13 +62,17 @@ pub(super) async fn snapshots(store: &impl Provider, session: SessionId, d: Dead
     listing(store, own, &[version(4, page(4)), old], d).await;
     listing(store, head, &[version(4, page(4)), revised], d).await;
 
-    let mut forged = user.clone();
-    forged.principal.id = PrincipalId(Uuid::from_u128(777));
-    let denied = Read {
-        caller: &forged,
-        ..own
-    };
-    assert_eq!(store.entry(denied, PAGE, d).await, Err(StoreError::Denied));
+    let mut other = user.clone();
+    other.principal.id = PrincipalId(Uuid::from_u128(777));
+    for (caller, commits, wrote) in [
+        (&user, vec![Seq(4)], true),
+        (&user, vec![Seq(3), Seq(4)], true),
+        (&other, vec![Seq(4)], false),
+        (&user, vec![Seq(4), Seq(5)], false),
+        (&user, vec![Seq(u64::MAX)], false),
+    ] {
+        assert_eq!(store.wrote(caller, &commits, d).await, Ok(wrote));
+    }
 }
 
 /// List every entry one page at a time. Superseded slugs and aliases are not listed.
@@ -293,16 +293,8 @@ pub(super) async fn pages(store: &impl Provider, d: Deadline) {
 
 /// Positions above the signed 64-bit range are valid input. Nothing follows them and
 /// everything precedes them.
-pub(super) async fn unrepresentable_positions(
-    store: &impl Provider,
-    session: SessionId,
-    d: Deadline,
-) {
+pub(super) async fn unrepresentable_positions(store: &impl Provider, d: Deadline) {
     let last = Seq(u64::MAX);
-    assert_eq!(
-        store.own_commits(TENANT, session, last, d).await,
-        Ok(vec![])
-    );
     let read = Read {
         caller: &caller(),
         snapshot: &snapshot(4),
@@ -317,19 +309,17 @@ pub(super) async fn unrepresentable_positions(
         .expect("history before the largest position");
     assert_eq!(history.items, [at(4), at(2)]);
     assert_eq!(history.next, None);
-    let mut overlay = snapshot(4);
-    overlay.own = vec![last];
+    let mut beyond = snapshot(4);
+    beyond.base = last;
     let unknown = Read {
         caller: &caller(),
-        snapshot: &overlay,
+        snapshot: &beyond,
     };
-    assert_eq!(
-        store.entry(unknown, PAGE, d).await,
-        Err(StoreError::NotFound)
-    );
+    let refused = store.entry(unknown, PAGE, d).await;
+    assert_eq!(refused, Err(StoreError::NotFound));
 }
 
-pub(super) async fn merged(store: &impl Provider, session: SessionId, d: Deadline) {
+pub(super) async fn merged(store: &impl Provider, d: Deadline) {
     let user = caller();
     let (older, before_merge, head) = (snapshot(3), snapshot(5), snapshot(6));
     let read = |snapshot| Read {
@@ -345,10 +335,7 @@ pub(super) async fn merged(store: &impl Provider, session: SessionId, d: Deadlin
         Ok(Some(version(5, former())))
     );
     let mut overlay = snapshot(2);
-    overlay.own = store
-        .own_commits(TENANT, session, overlay.base, d)
-        .await
-        .expect("overlay");
+    overlay.own = vec![Seq(4)];
     assert_eq!(
         store.entry(read(&overlay), PAGE, d).await,
         Ok(Some(version(4, page(4))))

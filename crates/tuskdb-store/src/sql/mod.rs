@@ -21,7 +21,7 @@ use std::time::Duration;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Deadline, TenantId};
 
-use crate::model::{BlobRecord, BlobState, check_live};
+use crate::model::{BlobRecord, BlobState};
 use crate::traits::StoreError;
 
 use catalog::Catalogs;
@@ -31,21 +31,20 @@ pub use driver::duckdb;
 pub use driver::sqlite;
 use driver::{Driver, Sql, broken};
 use pool::{Lease, Pool, awaited};
-use statements::{access, blob, decode, get, head, json, lease, prior, save_blob, typed};
+use statements::{access, blob, decode, get, head, json, prior, save_blob, typed};
 use versions::{padded, row_key, save_version, scrub_version};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
 /// Metadata of all tenants in one database, reached through a connection pool.
-pub struct Store<C, G, D: Driver> {
+pub struct Store<C, D: Driver> {
     pool: Arc<Pool<D>>,
     catalogs: Arc<Catalogs>,
     clock: C,
-    next_session: G,
 }
 
-impl<C, G, D: Driver> Store<C, G, D> {
-    /// Open or create the database and retain the clock and session ID generator.
+impl<C, D: Driver> Store<C, D> {
+    /// Open or create the database and retain the clock.
     ///
     /// # Arguments
     ///
@@ -66,7 +65,6 @@ impl<C, G, D: Driver> Store<C, G, D> {
     pub async fn open(
         location: impl Into<D::Location>,
         clock: C,
-        next_session: G,
         pool_size: NonZeroUsize,
         writer_wait: Duration,
     ) -> Result<Self> {
@@ -81,7 +79,6 @@ impl<C, G, D: Driver> Store<C, G, D> {
             pool: Arc::new(Pool::new(source, pool_size.get(), writer_wait)),
             catalogs: Arc::default(),
             clock,
-            next_session,
         })
     }
 }
@@ -98,7 +95,7 @@ async fn blocking<T: Send + 'static>(
         })?
 }
 
-impl<C: Clock, G: Sync, D: Driver> Store<C, G, D> {
+impl<C: Clock, D: Driver> Store<C, D> {
     // An absent tenant has no rows, so it reads as empty and nothing is created.
     async fn read_db<T: Send + 'static>(
         &self,
@@ -196,10 +193,9 @@ mod tests {
     /// The only connection comes back as soon as nobody waits for its statement.
     async fn abandoned_statements_stop<D: Driver<Location = PathBuf>>() {
         let dir = tempfile::tempdir().expect("test directory");
-        let store = Store::<_, _, D>::open(
+        let store = Store::<_, D>::open(
             dir.path().join("metadata"),
             TestClock,
-            (),
             NonZeroUsize::MIN,
             Duration::from_secs(10),
         )
@@ -237,7 +233,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("test directory");
         let path = dir.path().join("metadata");
         let wait = Duration::from_secs(10);
-        let store = Store::<_, _, D>::open(path, TestClock, (), NonZeroUsize::MIN, wait);
+        let store = Store::<_, D>::open(path, TestClock, NonZeroUsize::MIN, wait);
         let store = store.await.expect("open database");
         let (id, d) = (
             TenantId(Uuid::from_u128(1)),

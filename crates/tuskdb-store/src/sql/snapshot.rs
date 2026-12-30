@@ -3,7 +3,7 @@
 //!
 //! Every read touches only the keys it needs. The visible version of a key is one
 //! descending probe of its `(key, seq)` index at the base, after a walk over its versions
-//! within the overlay. Pages walk an index in result order and stop after the last row.
+//! among the caller's own commits. Pages walk an index in result order and stop after the last row.
 
 mod plan;
 mod selection;
@@ -15,8 +15,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    Caller, CommitRef, Deadline, EntryId, Name, Permission, RepresentationId, Seq, SessionId,
-    Snapshot, TenantId,
+    Caller, CommitRef, Deadline, EntryId, Name, Permission, RepresentationId, Seq, Snapshot,
+    TenantId,
 };
 use tuskdb_common::query::EntryQuery;
 use tuskdb_security::policy::{Access, Allowed, allowed};
@@ -30,7 +30,9 @@ use crate::traits::{Read, SnapshotStore, StoreError};
 
 use super::statements::commit_ref;
 use super::versions::{ANCHOR, CITATION, COMPARISON, ENTRY, REPRESENTATION, REVISION};
-use super::{Driver, Result, Sql, Store, access, broken, decode, head, padded, row_key, typed};
+use super::{
+    Driver, Result, Sql, Store, access, broken, decode, get, head, padded, row_key, typed,
+};
 use selection::SelectionPlan;
 
 /// Decode only the requested rows. A bounded query fetches one extra row to
@@ -55,7 +57,7 @@ fn page<T, K>(
     Ok(Page { items, next })
 }
 
-impl<C: Clock, G: Send + Sync + 'static, D: Driver> Store<C, G, D> {
+impl<C: Clock, D: Driver> Store<C, D> {
     // Move one owned request into the blocking task. All statements of the page share
     // one read transaction, from the current access check to the last row.
     async fn with_view<T: Send + 'static>(
@@ -98,32 +100,24 @@ impl<C: Clock, G: Send + Sync + 'static, D: Driver> Store<C, G, D> {
     }
 }
 
-impl<C: Clock, G: Send + Sync + 'static, D: Driver> SnapshotStore for Store<C, G, D> {
+impl<C: Clock, D: Driver> SnapshotStore for Store<C, D> {
     async fn applied_head(&self, tenant: TenantId, d: Deadline) -> Result<Option<CommitRef>> {
         self.read_db(tenant, d, head).await
     }
 
-    async fn own_commits(
-        &self,
-        tenant: TenantId,
-        session: SessionId,
-        after: Seq,
-        d: Deadline,
-    ) -> Result<Vec<Seq>> {
-        // No stored position lies beyond the largest signed column value.
-        let Ok(after) = i64::try_from(after.0) else {
-            return Ok(Vec::new());
-        };
-        self.read_db(tenant, d, move |db| {
-            db.query(
-                "SELECT CAST(seq AS TEXT) FROM commits c
-                 WHERE tenant_id = ?1 AND session_id = ?2 AND seq > CAST(?3 AS BIGINT)
-                 ORDER BY c.seq",
-                &[&session.0.to_string(), &after.to_string()],
-            )?
-            .iter()
-            .map(|seq| decode(seq))
-            .collect()
+    async fn wrote(&self, caller: &Caller, commits: &[Seq], d: Deadline) -> Result<bool> {
+        let principal = caller.principal.id.0.to_string();
+        let (count, commits) = (commits.len(), positions(commits));
+        self.read_db(caller.tenant, d, move |db| {
+            let own: Option<usize> = get(
+                db,
+                &format!(
+                    "SELECT CAST(COUNT(*) AS TEXT) FROM commits
+                     WHERE tenant_id = ?1 AND principal = ?2 AND seq IN ({commits})"
+                ),
+                &[&principal],
+            )?;
+            Ok(own == Some(count))
         })
         .await
     }
@@ -277,60 +271,16 @@ impl Query {
 struct View<'a> {
     db: &'a dyn Sql,
     base: i64,
-    // Validated overlay positions, each above the base and at most the head.
+    // Commits after the base, in ascending order.
     own: Vec<Seq>,
     overlay: String,
     access: Allowed<'a>,
 }
 
-// Check the base and the overlay owner from indexed columns without decoding commits.
-// Only validated positions within the signed range are formatted as literals. An
-// overlay can be arbitrarily long, so one parameter per position could exceed limits.
-fn visibility(db: &dyn Sql, caller: &Caller, snapshot: &Snapshot) -> Result<(i64, String)> {
-    let head = head(db)?.map_or(Seq(0), |at| at.seq);
-    if snapshot.base > head {
-        return Err(StoreError::NotFound);
-    }
-    let base = i64::try_from(snapshot.base.0).map_err(|_| StoreError::NotFound)?;
-    let own = &snapshot.own;
-    let (Some(first), Some(last)) = (own.first(), own.last()) else {
-        return Ok((base, String::new()));
-    };
-    if *first <= snapshot.base || own.windows(2).any(|pair| pair[0] >= pair[1]) {
-        return Err(StoreError::Denied);
-    }
-    if *last > head {
-        return Err(StoreError::NotFound);
-    }
-    let overlay = own
-        .iter()
-        .map(|seq| seq.0.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let counts = db
-        .one(
-            &format!(
-                "SELECT CAST(COUNT(*) AS TEXT) || ':'
-                     || CAST(COUNT(CASE WHEN principal = ?2 AND credential = ?3
-                                        AND session_id <> '' THEN 1 END) AS TEXT) || ':'
-                     || CAST(COUNT(DISTINCT session_id) AS TEXT)
-                 FROM commits WHERE tenant_id = ?1 AND seq IN ({overlay})"
-            ),
-            &[
-                &caller.principal.id.0.to_string(),
-                &caller.credential.0.to_string(),
-            ],
-        )?
-        .ok_or_else(|| broken())?;
-    let expected = own.len().to_string();
-    let mut counts = counts.split(':');
-    if counts.next() != Some(expected.as_str()) {
-        return Err(StoreError::NotFound);
-    }
-    if counts.next() != Some(expected.as_str()) || counts.next() != Some("1") {
-        return Err(StoreError::Denied);
-    }
-    Ok((base, overlay))
+// Numbers need no quoting. There can be more of them than a statement has parameters.
+fn positions(commits: &[Seq]) -> String {
+    let commits: Vec<_> = commits.iter().map(|seq| seq.0.to_string()).collect();
+    commits.join(",")
 }
 
 /// Predicate that selects the rows of a listing from an index of alias `r`.
@@ -417,12 +367,12 @@ impl<'a> View<'a> {
         snapshot: &Snapshot,
     ) -> Result<Self> {
         let access = allowed(caller, access, Permission::Read)?;
-        let (base, overlay) = visibility(db, caller, snapshot)?;
+        let base = i64::try_from(snapshot.base.0).map_err(|_| StoreError::NotFound)?;
         Ok(Self {
             db,
             base,
             own: snapshot.own.clone(),
-            overlay,
+            overlay: positions(&snapshot.own),
             access,
         })
     }
@@ -457,7 +407,7 @@ impl<'a> View<'a> {
         };
         // Overlay positions all follow the base, so an overlay version always wins. The plus
         // keeps the list out of the index search, which would probe the key once for every
-        // position. A key usually has few versions in the range, however long the session is.
+        // position. A key usually has few versions in the range, however many commits the caller made.
         format!(
             "COALESCE((SELECT h.seq FROM {table} h
                        WHERE h.tenant_id = ?1 AND h.{column} = {key}
@@ -1035,7 +985,6 @@ mod tests {
         let store = SqliteStore::open(
             &path,
             TestClock,
-            || SessionId(Uuid::from_u128(1)),
             NonZeroUsize::new(4).expect("positive pool size"),
             std::time::Duration::from_secs(10),
         )

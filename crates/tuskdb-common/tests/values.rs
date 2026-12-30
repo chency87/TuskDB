@@ -60,7 +60,7 @@ fn validate_the_entire_map_and_body() {
 }
 
 #[test]
-fn symmetric_keys_and_session_credentials_are_unambiguous() {
+fn symmetric_keys_and_credentials_are_unambiguous() {
     use tuskdb_common::model::{
         Caller, ConflictKey, CredentialId, EntryId, Principal, PrincipalId, PrincipalKind,
         RelationType, Scopes,

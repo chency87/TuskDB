@@ -2,12 +2,12 @@
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tuskdb_common::model::{
-    BlobKey, Caller, CommitId, CommitRef, CredentialId, PrincipalId, Seq, SessionId, TenantId,
+    BlobKey, CommitId, CommitRef, CredentialId, PrincipalId, Seq, TenantId,
 };
 use tuskdb_security::policy::Access;
 
 use super::{BlobRecord, Result, Sql, StoreError, broken};
-use crate::model::{IdempotencyKey, Row, SessionRow, StoredOutcome, VersionedRow};
+use crate::model::{IdempotencyKey, Row, StoredOutcome, VersionedRow};
 
 #[track_caller]
 pub(super) fn json<T: Serialize + ?Sized>(value: &T) -> Result<String> {
@@ -113,23 +113,6 @@ pub(super) fn prior(db: &dyn Sql, key: &IdempotencyKey) -> Result<Option<StoredO
         &[&key.requester.0.to_string(), key.name.as_str()],
     )?;
     Ok(answered.map(|answered| answered.outcome))
-}
-
-pub(super) fn lease(db: &dyn Sql, caller: &Caller, id: SessionId) -> Result<SessionRow> {
-    let row: SessionRow = get(
-        db,
-        "SELECT payload FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
-        &[&id.0.to_string()],
-    )?
-    .ok_or(StoreError::SessionExpired)?;
-    if row.tenant != caller.tenant
-        || row.principal != caller.principal.id
-        || row.credential != caller.credential
-        || row.id != id
-    {
-        return Err(StoreError::Denied);
-    }
-    Ok(row)
 }
 
 pub(super) fn blob(db: &dyn Sql, key: BlobKey) -> Result<Option<BlobRecord>> {

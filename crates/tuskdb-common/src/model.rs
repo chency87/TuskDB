@@ -19,7 +19,6 @@ macro_rules! id {
 id!(
     TenantId,
     EntryId,
-    SessionId,
     CommitId,
     PrincipalId,
     CredentialId,
@@ -212,7 +211,7 @@ pub struct Principal {
     pub scopes: Scopes,
 }
 
-/// Verified transport identity used for session ownership and commit attribution.
+/// Verified transport identity, to which commits are attributed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Caller {
     pub tenant: TenantId,
@@ -242,7 +241,7 @@ impl ConflictKey {
     }
 }
 
-/// Visibility predicate for a resolved tenant snapshot, including session writes.
+/// What a read sees: every commit up to `base`, and the caller's own later ones.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub tenant: TenantId,

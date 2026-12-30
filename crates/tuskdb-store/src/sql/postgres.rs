@@ -27,7 +27,7 @@ use super::driver::{Bind, Driver, Fault, SCHEMA, STATEMENT_CACHE, report};
 use super::{Result, StoreError};
 
 /// Metadata of all tenants in one PostgreSQL database.
-pub type PostgresStore<C, G> = Store<C, G, Connection>;
+pub type PostgresStore<C> = Store<C, Connection>;
 
 /// The settings of the database, and what its connections are encrypted with.
 pub struct Server {

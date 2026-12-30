@@ -59,7 +59,6 @@ impl Paged for EntryQuery {
     fn options(&self) -> ReadOptions {
         ReadOptions {
             at: self.at.clone(),
-            session: self.session.clone(),
             min_commit: self.min_commit.clone(),
             snapshot: self.snapshot.clone(),
         }

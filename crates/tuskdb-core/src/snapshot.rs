@@ -1,31 +1,25 @@
-//! The opaque snapshot a caller carries between calls: a base and, for a session, exactly
-//! which of its own commits the caller has seen.
+//! The opaque snapshot a caller carries between calls: a base, and which of its own later
+//! commits the caller has seen. The server keeps nothing for it.
 //!
 //! The token is not secret and grants nothing. Every use checks that its commits are still
 //! in history and that own commits are the caller's.
 
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
-use tuskdb_common::model::{
-    Caller, CommitId, CommitRef, Deadline, Seq, SessionId, Snapshot, TenantId,
-};
+use tuskdb_common::model::{Caller, CommitId, CommitRef, Deadline, Seq, Snapshot, TenantId};
 use tuskdb_contracts::v1::{self, ErrorKind, ReadOptions};
-use tuskdb_store::model::SessionRow;
 use tuskdb_store::traits::Read;
 
 use crate::Metadata;
 use crate::failure::Failure;
-use crate::wire::{At, commit, invalid, seal, selector, session, unseal};
+use crate::wire::{At, commit, invalid, seal, selector, unseal};
 
 /// A decoded snapshot token.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Token {
-    /// Session that reads this snapshot, if any.
-    pub session: Option<SessionId>,
-    /// Base when the token was made.
+    /// Every commit up to here is in the snapshot.
     pub base: Seq,
-    /// Own commits after the base, in ascending order.
+    /// The caller's own commits after the base that it has seen, in ascending order. Others
+    /// committed in between.
     pub own: Vec<Seq>,
     /// ID of the newest commit above. History is only ever cut at its end, by a restore,
     /// so finding this commit proves that all the others are there too. Absent before the
@@ -57,40 +51,39 @@ impl Token {
     /// The state at a commit, or before the first one.
     pub(crate) fn at(at: Option<CommitRef>) -> Self {
         Self {
-            session: None,
             base: at.map_or(Seq(0), |at| at.seq),
             own: Vec::new(),
             tip: at.map(|at| at.id),
         }
     }
 
-    /// Check that the caller may still read this snapshot. Returns its session.
+    /// Add a commit that the caller just made. One that directly follows the base becomes the
+    /// base, so the list grows only while others commit too.
+    pub(crate) fn add(&mut self, at: CommitRef) {
+        if self.own.is_empty() && self.base.0.checked_add(1) == Some(at.seq.0) {
+            self.base = at.seq;
+        } else {
+            self.own.push(at.seq);
+        }
+        self.tip = Some(at.id);
+    }
+
+    /// Check that these commits are in history, and that the caller made its own.
     pub(crate) async fn verify(
         &self,
         store: &impl Metadata,
         caller: &Caller,
         d: Deadline,
-    ) -> Result<Option<SessionRow>, Failure> {
-        let forged = || Failure::from(ErrorKind::InvalidCursor);
+    ) -> Result<(), Failure> {
         let newest = self.newest();
         let tip = store.commit_id(caller.tenant, newest, d).await?;
         if tip != self.tip || tip.is_none() != (newest == Seq(0)) {
-            return Err(forged());
+            return Err(ErrorKind::InvalidCursor.into());
         }
-        let Some(session) = self.session else {
-            return if self.own.is_empty() {
-                Ok(None)
-            } else {
-                Err(forged())
-            };
-        };
-        let row = store.session(caller, session, d).await?;
-        let own = store.own_commits(caller.tenant, session, self.base, d);
-        let own: HashSet<_> = own.await?.into_iter().collect();
-        if self.own.iter().all(|seq| own.contains(seq)) {
-            Ok(Some(row))
+        if self.own.is_empty() || store.wrote(caller, &self.own, d).await? {
+            Ok(())
         } else {
-            Err(forged())
+            Err(ErrorKind::PermissionDenied.into())
         }
     }
 
@@ -112,8 +105,7 @@ pub(crate) struct Pinned {
 }
 
 impl Pinned {
-    /// Choose the state: a snapshot the caller got before, else a commit, else a session
-    /// with its own commits so far, else the latest commit.
+    /// Choose the state: a snapshot the caller got before, else a commit, else the latest one.
     pub(crate) async fn choose(
         store: &impl Metadata,
         caller: &Caller,
@@ -131,28 +123,15 @@ impl Pinned {
                 return Err(Failure::not_yet_applied(applied));
             }
         }
-        let token = match (options.snapshot, options.at, options.session) {
-            (Some(text), None, None) => {
+        let token = match (options.snapshot, options.at) {
+            (Some(text), None) => {
                 let token = Token::decode(&text)?;
                 token.verify(store, caller, d).await?;
                 token
             }
-            (Some(_), ..) => return Err(invalid("a snapshot replaces at and session")),
-            (None, Some(at), _) => {
-                Token::at(position(store, tenant, selector(Some(at))?, d).await?)
-            }
-            (None, None, Some(id)) => {
-                let row = store.session(caller, session(&id)?, d).await?;
-                let own = store.own_commits(tenant, row.id, row.base, d).await?;
-                let newest = own.last().copied().unwrap_or(row.base);
-                Token {
-                    session: Some(row.id),
-                    base: row.base,
-                    own,
-                    tip: store.commit_id(tenant, newest, d).await?,
-                }
-            }
-            (None, None, None) => Token::at(store.applied_head(tenant, d).await?),
+            (Some(_), Some(_)) => return Err(invalid("a snapshot replaces at")),
+            (None, Some(at)) => Token::at(position(store, tenant, selector(Some(at))?, d).await?),
+            (None, None) => Token::at(store.applied_head(tenant, d).await?),
         };
         Self::known(store, tenant, token, d).await
     }
@@ -219,9 +198,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_token_grows_only_while_others_commit() {
+        let at = |seq| CommitRef {
+            seq: Seq(seq),
+            id: CommitId(Uuid::from_u128(seq.into())),
+        };
+        let mut token = Token::at(Some(at(42)));
+        for (own, base, later) in [
+            (43, 43, vec![]),
+            (44, 44, vec![]),
+            // Someone else made commit 45.
+            (46, 44, vec![Seq(46)]),
+            (47, 44, vec![Seq(46), Seq(47)]),
+        ] {
+            token.add(at(own));
+            assert_eq!((token.base, &token.own), (Seq(base), &later));
+            assert_eq!(token.tip, Some(at(own).id));
+            assert_eq!(token.newest(), Seq(own));
+        }
+        assert_eq!(Token::decode(&token.encode()), Ok(token));
+    }
+
+    #[test]
     fn a_token_survives_the_trip_and_nonsense_does_not() {
         let mut token = Token {
-            session: Some(SessionId(Uuid::from_u128(17))),
             base: Seq(43),
             own: vec![Seq(45), Seq(46)],
             tip: Some(CommitId(Uuid::from_u128(46))),

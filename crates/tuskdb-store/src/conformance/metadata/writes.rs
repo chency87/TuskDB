@@ -4,17 +4,15 @@ use std::time::Duration;
 
 use futures_util::FutureExt;
 use tuskdb_common::clock::{Clock, Timeout};
-use tuskdb_common::model::{
-    BlobKey, BlockId, CommitRef, ConflictKey, CredentialId, Deadline, PrincipalId, Seq, SessionId,
-};
+use tuskdb_common::model::{BlobKey, BlockId, CommitRef, ConflictKey, Deadline, PrincipalId, Seq};
 use uuid::Uuid;
 
 use crate::model::{CatalogVersion, Row, RowChange, RowKey};
 use crate::traits::{CommitTx, StoreError};
 
 use super::{
-    AUTHOR, CREDENTIAL, HOUR, OTHER, PAGE, Provider, SOURCE, TENANT, caller, catalog, deadline,
-    end, locked, name, noop, page, put, record, source, version,
+    AUTHOR, CREDENTIAL, HOUR, OTHER, PAGE, Provider, SOURCE, TENANT, catalog, deadline, end,
+    locked, name, noop, page, put, record, source, version,
 };
 
 pub(super) async fn competing_writers(store: &impl Provider, clock: &impl Clock) {
@@ -91,43 +89,6 @@ pub(super) async fn retry_and_conflicts(store: &impl Provider, d: Deadline) {
     assert_eq!(repeated, Err(StoreError::Constraint));
 }
 
-pub(super) async fn leases(store: &impl Provider, id: SessionId, clock: &impl Clock) {
-    let d = deadline(clock);
-    let owner = caller();
-    let mut stranger = caller();
-    stranger.credential = CredentialId(Uuid::from_u128(12));
-    assert_eq!(
-        store.session(&stranger, id, d).await,
-        Err(StoreError::Denied)
-    );
-    assert_eq!(
-        store.close_session(&stranger, id, d).await,
-        Err(StoreError::Denied)
-    );
-    let refreshed = store
-        .refresh_session(&owner, id, d)
-        .await
-        .expect("refresh live session");
-    assert_eq!(refreshed.base, Seq(4));
-    assert_eq!(store.close_session(&owner, id, d).await, Ok(()));
-    assert_eq!(store.close_session(&owner, id, d).await, Ok(()));
-    assert_eq!(
-        store.refresh_session(&owner, id, d).await,
-        Err(StoreError::SessionExpired)
-    );
-
-    let unknown = SessionId(Uuid::from_u128(404));
-    assert_eq!(store.close_session(&owner, unknown, d).await, Ok(()));
-
-    let ttl = Duration::from_millis(2);
-    let short = store.open_session(&owner, ttl, d).await.expect("new lease");
-    clock.sleep_until(Deadline(clock.now() + ttl)).await;
-    assert_eq!(
-        store.session(&owner, short.id, d).await,
-        Err(StoreError::SessionExpired)
-    );
-}
-
 pub(super) async fn constraints(store: &impl Provider, d: Deadline) {
     let refused = async |record, changes: &[RowChange]| {
         let tx = locked(store, 4, d).await;
@@ -145,11 +106,13 @@ pub(super) async fn constraints(store: &impl Provider, d: Deadline) {
         .commit
         .map(|at| CommitRef { seq: Seq(5), ..at });
     assert_eq!(refused(reused, &[]).await, StoreError::Constraint);
-    // Own commits exist only within a session.
-    let mut unowned = record(5);
-    unowned.base = Seq(2);
-    unowned.seen_own = vec![Seq(4)];
-    assert_eq!(refused(unowned, &[]).await, StoreError::Constraint);
+    // Own commits follow the base, in order.
+    for seen_own in [vec![Seq(2)], vec![Seq(4), Seq(3)], vec![Seq(5)]] {
+        let mut disordered = record(5);
+        disordered.base = Seq(2);
+        disordered.seen_own = seen_own;
+        assert_eq!(refused(disordered, &[]).await, StoreError::Constraint);
+    }
 
     // A body cannot be referenced unless its upload was recorded, in this tenant (I1).
     let body = page(4).body.expect("body");
@@ -168,17 +131,6 @@ pub(super) async fn constraints(store: &impl Provider, d: Deadline) {
         let error = refused(record(5), &[put(Row::Entry(page))]).await;
         assert_eq!(error, StoreError::MissingBlob);
     }
-
-    let mut foreign = locked(store, 4, d).await;
-    let mut stranger = caller();
-    stranger.tenant = OTHER;
-    assert_eq!(
-        foreign
-            .lock_session(&stranger, SessionId(Uuid::from_u128(99)))
-            .await,
-        Err(StoreError::Denied)
-    );
-    drop(foreign);
 
     // Idempotency keys are scoped by requester: the same name from another principal is free.
     let mut other = record(4).outcome.key;

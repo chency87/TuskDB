@@ -9,23 +9,24 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    Caller, ConflictKey, CredentialId, Deadline, EntryId, Name, PrincipalId, RelationType,
-    RepresentationId, Seq, SessionId, TenantId,
+    ConflictKey, CredentialId, Deadline, EntryId, Name, PrincipalId, RelationType,
+    RepresentationId, Seq, TenantId,
 };
 use tuskdb_security::policy::Access;
 
 use crate::feed::ChangeEvent;
 use crate::model::{
     Catalog, CatalogVersion, Citation, CommitRecord, IdempotencyKey, Relation, Representation,
-    Revision, Row, RowChange, RowKey, SessionRow, StoredOutcome, Tenant, VersionedRow,
+    Revision, Row, RowChange, RowKey, StoredOutcome, Tenant, VersionedRow,
 };
 use crate::traits::{CommitTx, StoreError};
 
 use self::batch::Batch;
+use super::catalog::stored_catalog;
 use super::versions::{CITATION, REVISION};
 use super::{
-    Catalogs, Driver, Lease, Pool, Result, Sql, access, blob, broken, check_live, decode, get,
-    head, json, lease, prior, publish, row_key, typed, with_writer,
+    Catalogs, Driver, Lease, Pool, Result, Sql, access, blob, broken, decode, get, head, json,
+    prior, publish, row_key, typed, with_writer,
 };
 
 /// A change of a commit. What another table keeps for good is only named.
@@ -44,7 +45,6 @@ pub struct Transaction<C, D: Driver> {
     pool: Arc<Pool<D>>,
     deadline: Deadline,
     writer: Option<Lease<D>>,
-    session: Option<SessionRow>,
     catalogs: Arc<Catalogs>,
     /// The last commit, once this transaction holds the lock.
     head: Option<Seq>,
@@ -66,7 +66,6 @@ impl<C: Clock, D: Driver> Transaction<C, D> {
             pool,
             deadline,
             writer: None,
-            session: None,
             catalogs,
             head: None,
             known: HashMap::new(),
@@ -92,32 +91,10 @@ impl<C: Clock, D: Driver> Transaction<C, D> {
         result
     }
 
-    /// Write everything and end the transaction, with the outcome that answers retries. A
-    /// commit has it in its own record, so only its position is stored then.
-    async fn end(
-        self,
-        key: IdempotencyKey,
-        write: impl FnOnce(&dyn Sql) -> Result<(String, String)> + Send + 'static,
-    ) -> Result<()> {
+    /// Write everything and end the transaction.
+    async fn end(self, write: impl FnOnce(&dyn Sql) -> Result<()> + Send + 'static) -> Result<()> {
         let writer = self.writer.ok_or_else(|| broken())?;
-        let (clock, session) = (self.clock.clone(), self.session);
-        publish(&self.clock, self.deadline, self.tenant, writer, move |db| {
-            if let Some(row) = session {
-                check_live(&row, clock.wall_time())?;
-            }
-            let (seq, payload) = write(db)?;
-            db.execute(
-                "INSERT INTO outcomes (tenant_id, requester, request_key, seq, payload)
-                 VALUES (?1, ?2, ?3, CAST(NULLIF(?4, '') AS BIGINT), ?5)",
-                &[
-                    &key.requester.0.to_string(),
-                    key.name.as_str(),
-                    &seq,
-                    &payload,
-                ],
-            )
-        })
-        .await
+        publish(&self.clock, self.deadline, self.tenant, writer, write).await
     }
 }
 
@@ -211,15 +188,6 @@ fn owner(db: &dyn Sql, name: &Name) -> Result<Option<EntryId>> {
     .transpose()
 }
 
-fn image(db: &dyn Sql, version: CatalogVersion) -> Result<Arc<Catalog>> {
-    get(
-        db,
-        "SELECT payload FROM catalogs WHERE tenant_id = ?1 AND revision = CAST(?2 AS BIGINT)",
-        &[&version.0.to_string()],
-    )?
-    .ok_or_else(|| broken())
-}
-
 /// Newest sequence after `base` that the caller's snapshot did not contain. At most
 /// `seen_own.len()` rows can be skipped, so the scan is bounded by the snapshot size.
 fn unseen(db: &dyn Sql, sql: &str, params: [&str; 2], seen_own: &[Seq]) -> Result<Option<Seq>> {
@@ -285,20 +253,6 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
     async fn prior_outcome(&mut self, key: &IdempotencyKey) -> Result<Option<StoredOutcome>> {
         let key = key.clone();
         self.read(move |db| prior(db, &key)).await
-    }
-
-    async fn lock_session(&mut self, caller: &Caller, id: SessionId) -> Result<SessionRow> {
-        if self.session.is_some() {
-            return Err(broken());
-        }
-        if caller.tenant != self.tenant {
-            return Err(StoreError::Denied);
-        }
-        let caller = caller.clone();
-        let row = self.read(move |db| lease(db, &caller, id)).await?;
-        check_live(&row, self.clock.wall_time())?;
-        self.session = Some(row.clone());
-        Ok(row)
     }
 
     async fn changed_after(
@@ -403,7 +357,10 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
             .iter()
             .map(|change| match decode(change)? {
                 StoredChange::Version(version) => Ok(RowChange::Put(version.row)),
-                StoredChange::Catalog(version) => image(db, version).map(RowChange::Catalog),
+                StoredChange::Catalog(version) => {
+                    let image = stored_catalog(db, &version.0.to_string())?;
+                    Ok(RowChange::Catalog(decode(&image)?))
+                }
                 StoredChange::Other(change) => Ok(change),
             })
             .collect()
@@ -495,13 +452,6 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         if head.0.checked_add(1) != Some(at.seq.0)
             || record.base > head
             || !own_after(record.base, &record.seen_own, head)
-            || (record.session.is_none() && !record.seen_own.is_empty())
-            || self.session.as_ref().map(|row| row.id) != record.session
-            || self.session.as_ref().is_some_and(|row| {
-                row.base != record.base
-                    || row.principal != record.principal
-                    || row.credential != record.credential
-            })
         {
             return Err(broken());
         }
@@ -511,10 +461,9 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
             at,
             payload: event,
         };
-        self.end(record.outcome.key.clone(), move |db| {
-            Batch::prepare(db, &event, record.catalog, changes, known)?
-                .publish(db, &record, &event)?;
-            Ok((at.seq.0.to_string(), String::new()))
+        self.end(move |db| {
+            let batch = Batch::prepare(db, &event, record.catalog, changes, known)?;
+            batch.publish(db, &record, &event)
         })
         .await
     }
@@ -524,8 +473,17 @@ impl<C: Clock, D: Driver> CommitTx for Transaction<C, D> {
         if outcome.commit.is_some() {
             return Err(broken());
         }
-        let payload = json(&outcome)?;
-        self.end(outcome.key, move |_| Ok((String::new(), payload)))
-            .await
+        self.end(move |db| {
+            db.execute(
+                "INSERT INTO outcomes (tenant_id, requester, request_key, payload)
+                 VALUES (?1, ?2, ?3, ?4)",
+                &[
+                    &outcome.key.requester.0.to_string(),
+                    outcome.key.name.as_str(),
+                    &json(&outcome)?,
+                ],
+            )
+        })
+        .await
     }
 }

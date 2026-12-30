@@ -10,15 +10,14 @@ mod draft;
 mod evidence;
 mod request;
 mod service;
-mod session;
 mod upload;
 
 use std::collections::BTreeSet;
+use std::time::Duration;
 
 use tuskdb_common::model::{Caller, Permission};
 use tuskdb_contracts::v1::{
-    CaptureRequest, CloseSessionRequest, CommitRequest, ErrorKind, OpenSessionRequest,
-    PutBlobStart, RefreshSessionRequest, Update, capture_file, put, update,
+    CaptureRequest, CommitRequest, ErrorKind, PutBlobStart, Update, capture_file, put, update,
 };
 
 use tuskdb_security::policy::listed;
@@ -34,7 +33,7 @@ pub fn update_kind(update: &Update) -> Result<&update::Kind, ErrorKind> {
     update.kind.as_ref().ok_or(ErrorKind::UnsupportedUpdate)
 }
 
-/// Deployment limits on one commit, checked before any staging.
+/// Deployment limits on one commit, checked before anything is stored, and on the uploads that it names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CommitLimits {
     /// `commit.max_updates`, which also bounds the preconditions of a commit and the files
@@ -45,6 +44,8 @@ pub struct CommitLimits {
     /// `commit.max_bytes`, for all bodies a commit names together, and again for all
     /// source text that its citations are checked against.
     pub bytes: u64,
+    /// `commit.upload_hold`, how long an upload waits for a commit or a capture to name it.
+    pub upload_hold: Duration,
 }
 
 impl Default for CommitLimits {
@@ -53,6 +54,7 @@ impl Default for CommitLimits {
             updates: 1_000,
             inline_body: 256 << 10,
             bytes: 256 << 20,
+            upload_hold: Duration::from_secs(24 * 3_600),
         }
     }
 }
@@ -131,23 +133,12 @@ impl Request for CommitRequest {
     }
 }
 
-macro_rules! session_request {
-    ($($request:ty),+) => {$(
-        impl Request for $request {
-            /// Any caller may hold a session. It reads and changes no entry.
-            fn needs(&self) -> BTreeSet<Permission> {
-                BTreeSet::new()
-            }
-        }
-    )+};
+impl Request for PutBlobStart {
+    /// The guard of `put_blob` asks for one of two permissions.
+    fn needs(&self) -> BTreeSet<Permission> {
+        BTreeSet::new()
+    }
 }
-
-session_request!(
-    OpenSessionRequest,
-    RefreshSessionRequest,
-    CloseSessionRequest,
-    PutBlobStart
-);
 
 impl Filter<CommitRequest> for CommitLimits {
     fn check(&self, _: &Caller, request: &CommitRequest) -> Result<(), ErrorKind> {

@@ -80,7 +80,7 @@ fn reject_invalid_options_types_and_limits() {
         json!({"select":"children","layout":[{"namespace":"kind"},{"namespace":"kind"}]}),
         json!({"page_size":0}),
         json!({"snapshot":"snap_53","at":{"seq":"53"}}),
-        json!({"snapshot":"snap_53","session":"s-17"}),
+        json!({"snapshot":"snap_53","at":{"seq":41}}),
         json!({"namespace":"property"}),
         json!({"sort":"name"}),
         json!({"steps":[{}]}),

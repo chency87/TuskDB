@@ -1,56 +1,24 @@
-//! Metadata writes take the tenant's head lock like a commit, so a lease or a blob
-//! reservation cannot change underneath a transaction that holds it.
+//! Metadata writes take the tenant's head lock like a commit, so a blob record cannot change
+//! underneath a transaction that holds it.
 
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime};
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
-    BlobKey, Caller, CommitId, CommitRef, CredentialId, Deadline, PrincipalId, Seq, SessionId,
-    TenantId, UploadId,
+    BlobKey, CommitId, CommitRef, CredentialId, Deadline, PrincipalId, TenantId, UploadId,
 };
 use tuskdb_security::auth::{AccessReader, AuthError};
 use tuskdb_security::policy::Access;
 
-use crate::model::{Catalog, IdempotencyKey, SessionRow, StoredOutcome};
+use crate::model::{Catalog, IdempotencyKey, StoredOutcome};
 use crate::traits::{CatalogStore, MetadataStore, StoreError};
 
 use super::commit::Transaction;
 use super::statements::commit_ref;
-use super::{
-    BlobRecord, BlobState, Driver, Result, Sql, Store, access, blob, broken, check_live, head,
-    json, lease, prior, save_blob,
-};
+use super::{BlobRecord, BlobState, Driver, Result, Store, access, blob, broken, prior, save_blob};
 
-// A caller that passed the gate can have lost its tenant or its access since.
-fn admit(db: &dyn Sql, principal: PrincipalId, credential: CredentialId) -> Result<()> {
-    let access = access(db, principal, Some(credential))?;
-    access
-        .filter(|access| !access.is_barred())
-        .map(|_| ())
-        .ok_or(StoreError::Denied)
-}
-
-fn millis(time: SystemTime) -> Result<i64> {
-    let since = time.duration_since(UNIX_EPOCH).map_err(|_| broken())?;
-    i64::try_from(since.as_millis()).map_err(|_| broken())
-}
-
-/// Every new session makes room for itself, so expired ones cannot pile up and need no job of
-/// their own. The limit bounds how long one call holds the tenant's lock.
-fn remove_expired_sessions(db: &dyn Sql, now: SystemTime) -> Result<()> {
-    // Both times are rounded down, so only a smaller one has surely passed.
-    db.execute(
-        "DELETE FROM sessions WHERE tenant_id = ?1 AND session_id IN (
-             SELECT session_id FROM sessions
-             WHERE tenant_id = ?1 AND expires < CAST(?2 AS BIGINT) ORDER BY expires LIMIT 10)",
-        &[&millis(now)?.to_string()],
-    )
-}
-
-impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> MetadataStore
-    for Store<C, G, D>
-{
+impl<C: Clock, D: Driver> MetadataStore for Store<C, D> {
     type Tx = Transaction<C, D>;
 
     async fn begin(&self, tenant: TenantId, d: Deadline) -> Result<Self::Tx> {
@@ -87,98 +55,6 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
             )?
             .map(|value| commit_ref(&value))
             .transpose()
-        })
-        .await
-    }
-
-    async fn open_session(
-        &self,
-        caller: &Caller,
-        ttl: Duration,
-        d: Deadline,
-    ) -> Result<SessionRow> {
-        if ttl.is_zero() {
-            return Err(broken());
-        }
-        let id = (self.next_session)();
-        let clock = self.clock.clone();
-        let tenant = caller.tenant;
-        let principal = caller.principal.id;
-        let credential = caller.credential;
-        self.write_db(tenant, d, move |db| {
-            admit(db, principal, credential)?;
-            let key = id.0.to_string();
-            if db
-                .one(
-                    "SELECT session_id FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
-                    &[&key],
-                )?
-                .is_some()
-            {
-                return Err(broken());
-            }
-            let now = clock.wall_time();
-            remove_expired_sessions(db, now)?;
-            let row = SessionRow {
-                id,
-                tenant,
-                principal,
-                credential,
-                base: head(db)?.map_or(Seq(0), |at| at.seq),
-                expires: now.checked_add(ttl).ok_or_else(|| broken())?,
-            };
-            db.execute(
-                "INSERT INTO sessions (tenant_id, session_id, expires, payload)
-                 VALUES (?1, ?2, CAST(?3 AS BIGINT), ?4)",
-                &[&key, &millis(row.expires)?.to_string(), &json(&row)?],
-            )?;
-            Ok(row)
-        })
-        .await
-    }
-
-    async fn session(&self, caller: &Caller, id: SessionId, d: Deadline) -> Result<SessionRow> {
-        let caller = caller.clone();
-        let clock = self.clock.clone();
-        self.read_db(caller.tenant, d, move |db| {
-            let row = lease(db, &caller, id)?;
-            check_live(&row, clock.wall_time())?;
-            Ok(row)
-        })
-        .await
-    }
-
-    async fn refresh_session(
-        &self,
-        caller: &Caller,
-        id: SessionId,
-        d: Deadline,
-    ) -> Result<SessionRow> {
-        let caller = caller.clone();
-        let clock = self.clock.clone();
-        self.write_db(caller.tenant, d, move |db| {
-            admit(db, caller.principal.id, caller.credential)?;
-            let mut row = lease(db, &caller, id)?;
-            row.base = head(db)?.map_or(Seq(0), |at| at.seq);
-            check_live(&row, clock.wall_time())?;
-            db.execute(
-                "UPDATE sessions SET payload = ?2 WHERE tenant_id = ?1 AND session_id = ?3",
-                &[&json(&row)?, &id.0.to_string()],
-            )?;
-            Ok(row)
-        })
-        .await
-    }
-
-    async fn close_session(&self, caller: &Caller, id: SessionId, d: Deadline) -> Result<()> {
-        let caller = caller.clone();
-        self.write_db(caller.tenant, d, move |db| match lease(db, &caller, id) {
-            Ok(_) => db.execute(
-                "DELETE FROM sessions WHERE tenant_id = ?1 AND session_id = ?2",
-                &[&id.0.to_string()],
-            ),
-            Err(StoreError::SessionExpired) => Ok(()),
-            Err(error) => Err(error),
         })
         .await
     }
@@ -289,7 +165,7 @@ impl<C: Clock, G: Fn() -> SessionId + Send + Sync + 'static, D: Driver> Metadata
     }
 }
 
-impl<C: Clock, G: Send + Sync + 'static, D: Driver> CatalogStore for Store<C, G, D> {
+impl<C: Clock, D: Driver> CatalogStore for Store<C, D> {
     async fn catalog(&self, tenant: TenantId, d: Deadline) -> Result<Arc<Catalog>> {
         let catalogs = self.catalogs.clone();
         self.read_db(tenant, d, move |db| catalogs.current(db, tenant))
@@ -297,7 +173,7 @@ impl<C: Clock, G: Send + Sync + 'static, D: Driver> CatalogStore for Store<C, G,
     }
 }
 
-impl<C: Clock, G: Send + Sync + 'static, D: Driver> AccessReader for Store<C, G, D> {
+impl<C: Clock, D: Driver> AccessReader for Store<C, D> {
     async fn access(
         &self,
         tenant: TenantId,

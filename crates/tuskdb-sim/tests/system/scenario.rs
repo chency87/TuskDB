@@ -32,7 +32,7 @@ const TEXT: [&str; 2] = [
 ];
 
 /// Every operation, update and administrative change that is built. The story uses each.
-const BUILT: [&str; 36] = [
+const BUILT: [&str; 33] = [
     "capture",
     "change_catalog create_principal",
     "change_catalog define_kind",
@@ -46,7 +46,6 @@ const BUILT: [&str; 36] = [
     "change_catalog revoke_credential",
     "change_catalog revoke_grant",
     "change_catalog set_setting",
-    "close_session",
     "commit add_relation",
     "commit cite",
     "commit put",
@@ -62,12 +61,10 @@ const BUILT: [&str; 36] = [
     "manage_tenant issue_admin_key",
     "manage_tenant resume",
     "manage_tenant suspend",
-    "open_session",
     "provenance",
     "put_blob",
     "query",
     "read",
-    "refresh_session",
     "resolve",
 ];
 
@@ -112,14 +109,15 @@ pub async fn write<M: Metadata>(
     key: &str,
     updates: Value,
 ) -> Result<Value, Refused> {
-    let session = open_session(tusk, key).await;
-    let commit = once(json!({"session": session, "updates": updates}));
+    let snapshot = latest(tusk, key).await;
+    let commit = once(json!({"snapshot": snapshot, "updates": updates}));
     tusk.call(key, "commit", commit).await
 }
 
-pub async fn open_session<M: Metadata>(tusk: &Deployment<M>, key: &str) -> String {
-    let opened = tusk.call(key, "open_session", json!({"ttl": "600s"})).await;
-    text(&opened.expect("session")["session"])
+/// The newest state, as any read of it names it.
+pub async fn latest<M: Metadata>(tusk: &Deployment<M>, key: &str) -> String {
+    let found = tusk.call(key, "query", json!({"page_size": 1})).await;
+    text(&found.expect("listing")["snapshot"])
 }
 
 /// Read parts of an entry as the reader's account sees them.
@@ -149,7 +147,6 @@ async fn extract<M: Metadata>(
     revision: &str,
     (edition, version): (usize, &str),
 ) -> Result<Value, Refused> {
-    let session = open_session(tusk, key).await;
     let body = TEXT[edition];
     let split = body.find("\n\n").expect("title") as u64 + 2;
     let part = |start, end, page| PageBox {
@@ -167,11 +164,10 @@ async fn extract<M: Metadata>(
     let made = json!({"put_representation": {
         "revision": revision, "producer": "pdf-text", "producer_version": version,
         "config_hash": "7e1c",
-        "text": tusk.upload(key, &session, body.as_bytes()).await,
-        "layout": tusk.upload(key, &session, &layout.encode_to_vec()).await,
+        "text": tusk.upload(key, body.as_bytes()).await,
+        "layout": tusk.upload(key, &layout.encode_to_vec()).await,
         "extracted": {"title": "Battery roadmap", "page_count": 18}}});
-    let commit = once(json!({"session": session, "updates": [made]}));
-    tusk.call(key, "commit", commit).await
+    write(tusk, key, json!([made])).await
 }
 
 /// Run the whole story on one database, which `open` opens again for each chapter.
@@ -297,11 +293,10 @@ pub async fn a_tenant_is_set_up<M: Metadata>(tusk: &Deployment<M>) -> Cast {
 /// W1: capture a file and insert the text that an extractor made from it.
 async fn a_file_becomes_a_source<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) -> String {
     let tenant = cast.auditor.tenant;
-    let session = open_session(tusk, &cast.connector).await;
     // An upload that is not what it says leaves nothing behind.
     let wrong = (REPORT[0], REPORT[1]);
     let refused = tusk
-        .put_blob(&cast.connector, &session, (wrong.0, wrong.0.len()), wrong.1)
+        .put_blob(&cast.connector, (wrong.0, wrong.0.len()), wrong.1)
         .await;
     assert_eq!(kind(refused), ErrorKind::InvalidUpdate);
     let file = |upload: String| json!({"files": [{"origin": ORIGIN, "media_type": "application/pdf", "upload": upload}]});
@@ -310,7 +305,7 @@ async fn a_file_becomes_a_source<M: Metadata>(tusk: &Deployment<M>, cast: &Cast)
         .await;
     assert_eq!(kind(missing), ErrorKind::BlobMissing);
 
-    let blob = tusk.upload(&cast.connector, &session, REPORT[0]).await;
+    let blob = tusk.upload(&cast.connector, REPORT[0]).await;
     let request = once(file(blob.clone()));
     let captured = tusk.call(&cast.connector, "capture", request.clone()).await;
     let captured = captured.expect("capture");
@@ -392,9 +387,8 @@ async fn a_file_becomes_a_source<M: Metadata>(tusk: &Deployment<M>, cast: &Cast)
     assert_eq!(kind(other), ErrorKind::RepresentationExists);
 
     // The form of a text is checked, not what it says.
-    let session = open_session(tusk, &cast.extractor).await;
-    let good = tusk.upload(&cast.extractor, &session, b"some text").await;
-    let broken = tusk.upload(&cast.extractor, &session, b"\xff\xfe").await;
+    let good = tusk.upload(&cast.extractor, b"some text").await;
+    let broken = tusk.upload(&cast.extractor, b"\xff\xfe").await;
     let outside = PageBox {
         start: Some(0),
         end: Some(90),
@@ -406,9 +400,7 @@ async fn a_file_becomes_a_source<M: Metadata>(tusk: &Deployment<M>, cast: &Cast)
     let outside = TextLayout {
         boxes: vec![outside],
     };
-    let outside = tusk
-        .upload(&cast.extractor, &session, &outside.encode_to_vec())
-        .await;
+    let outside = tusk.upload(&cast.extractor, &outside.encode_to_vec()).await;
     for (text, layout) in [
         (&broken, None),
         (&good, Some(&broken)),
@@ -522,11 +514,11 @@ async fn two_writers_meet<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
         let answer = tusk.call(key, "commit", request.clone()).await;
         (request, answer)
     };
-    let mine: Value = open_session(tusk, &cast.writer).await.into();
-    let theirs: Value = open_session(tusk, &cast.editor).await.into();
-    let (_, first) = commit(&cast.editor, ("session", &theirs), "US").await;
+    let mine: Value = latest(tusk, &cast.writer).await.into();
+    let theirs: Value = latest(tusk, &cast.editor).await.into();
+    let (_, first) = commit(&cast.editor, ("snapshot", &theirs), "US").await;
     let first = first.expect("first writer");
-    let (_, second) = commit(&cast.writer, ("session", &mine), "DE").await;
+    let (_, second) = commit(&cast.writer, ("snapshot", &mine), "DE").await;
     let second = second.expect_err("second writer");
     assert_eq!(second.kind, ErrorKind::WriteConflict);
     assert_eq!(second.detail["changed_at"], first["commit"]["seq"]);
@@ -535,13 +527,10 @@ async fn two_writers_meet<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
     };
     assert_eq!(country().await, "US");
 
-    // After a refresh the writer has seen the change. Its answer carries its own commits.
-    let refresh = json!({ "session": mine });
-    tusk.call(&cast.writer, "refresh_session", refresh)
-        .await
-        .expect("refresh");
-    let (_, again) = commit(&cast.writer, ("session", &mine), "DE").await;
-    let again = again.expect("after a refresh");
+    // Once the writer has read the change it can go on. Each answer carries its own commits.
+    let mine: Value = latest(tusk, &cast.writer).await.into();
+    let (_, again) = commit(&cast.writer, ("snapshot", &mine), "DE").await;
+    let again = again.expect("after reading again");
     let (request, third) = commit(&cast.writer, ("snapshot", &again["snapshot"]), "FR").await;
     assert_eq!(tusk.call(&cast.writer, "commit", request).await, third);
     assert!(third.is_ok());
@@ -550,16 +539,16 @@ async fn two_writers_meet<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
     // Many writers at once: each repeats until its change lands, and none is lost.
     let add = async |key: &str, name: String| {
         loop {
-            let session = open_session(tusk, key).await;
+            let snapshot = latest(tusk, key).await;
             let request = json!({"entry": {"name": "northwind-energy"},
-                "parts": ["properties"], "options": {"session": session}});
+                "parts": ["properties"], "options": {"snapshot": snapshot}});
             let page = tusk.call(key, "read", request).await.expect("page");
             let names = page["properties"]["names"].as_array();
             let mut names = names.cloned().unwrap_or_default();
             names.push(name.as_str().into());
             let edit = json!([{"set_properties": {"entry": {"name": "northwind-energy"},
                 "patch": {"names": names}}}]);
-            let request = once(json!({"session": session, "updates": edit}));
+            let request = once(json!({"snapshot": snapshot, "updates": edit}));
             match tusk.call(key, "commit", request).await {
                 Ok(_) => break,
                 Err(refused) => assert_eq!(refused.kind, ErrorKind::WriteConflict),
@@ -781,8 +770,7 @@ async fn what_is_confidential_stays_so<M: Metadata>(tusk: &Deployment<M>, cast: 
         assert_eq!(kind(named(hash).await), ErrorKind::BlobMissing);
     }
     // Who sent the bytes can pass them on, whoever commits them.
-    let session = open_session(tusk, &cast.connector).await;
-    let upload = tusk.upload(&cast.connector, &session, b"for the guest");
+    let upload = tusk.upload(&cast.connector, b"for the guest");
     named(&upload.await).await.expect("bytes from someone else");
     let label = json!([{"put": {"slug": "mine", "kind": "Summary",
         "access_label": "confidential"}}]);
@@ -808,20 +796,14 @@ async fn tenants_do_not_meet<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
     let other = manage(create("other")).await.expect("second tenant");
     let other_id: TenantId = TenantId(text(&other["tenant_id"]).parse().expect("ID"));
     assert_eq!(audit::feed(tusk, other_id).await.len(), 1);
-    // Its administrator reaches nothing of the first tenant.
-    let session = open_session(tusk, &cast.writer).await;
-    let foreign = json!({ "session": session });
-    let refused = tusk
-        .call(&text(&other["admin_key"]), "refresh_session", foreign)
-        .await;
-    assert_eq!(kind(refused), ErrorKind::SessionExpired);
 
+    let snapshot = latest(tusk, &cast.writer).await;
     let commits = audit::feed(tusk, cast.auditor.tenant).await.len();
     manage(json!({ "suspend": cast.tenant }))
         .await
         .expect("suspend");
     let page = json!([{"put": {"slug": "late", "kind": "Summary"}}]);
-    let request = once(json!({"session": session, "updates": page}));
+    let request = once(json!({"snapshot": snapshot, "updates": page}));
     for key in [&cast.writer, &cast.admin, &cast.extractor] {
         let refused = tusk.call(key, "commit", request.clone()).await;
         assert_eq!(kind(refused), ErrorKind::Unauthenticated);

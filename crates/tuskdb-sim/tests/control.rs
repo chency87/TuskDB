@@ -203,6 +203,35 @@ fn whole(permission: &str) -> Value {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_snapshot_means_nothing_in_another_tenant() {
+    let world = world().await;
+    let operator = world.operator().await;
+    let write = || json!([{"permission": "write"}]);
+    let mut agents = Vec::new();
+    for name in ["acme", "globex"] {
+        let (_, admin) = world.tenant(&operator, name).await;
+        world.change(&admin, page()).await.expect("kind");
+        agents.push(world.account(&admin, &[whole("write")], write()).await);
+    }
+    // Both tenants have the same positions, with commits of their own.
+    let mut snapshots = Vec::new();
+    for agent in &agents {
+        let made = world.write(agent, "first").await.expect("page");
+        snapshots.push(made.snapshot.expect("snapshot"));
+    }
+    let send = async |agent: &str, snapshot: &str| {
+        let updates = json!([{"put": {"slug": "second", "kind": "Page"}}]);
+        let request = json!({"snapshot": snapshot, "updates": updates});
+        world.send(agent, request).await
+    };
+    assert_eq!(
+        kind(send(&agents[1], &snapshots[0]).await),
+        ErrorKind::InvalidCursor
+    );
+    send(&agents[1], &snapshots[1]).await.expect("its own");
+}
+
+#[tokio::test(start_paused = true)]
 async fn an_empty_database_becomes_a_tenant_that_an_agent_writes_to() {
     let world = world().await;
     let operator = world.operator().await;

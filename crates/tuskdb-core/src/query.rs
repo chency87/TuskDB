@@ -34,7 +34,7 @@ pub fn selection(input: &v1::EntryQuery) -> Result<EntryQuery<'_>, QueryError> {
     if input.steps.len() > MAX_FILTERS + MAX_HOPS || input.layout.len() > MAX_LAYOUT {
         return Err(TooLarge);
     }
-    if input.snapshot.is_some() && (input.at.is_some() || input.session.is_some()) {
+    if input.snapshot.is_some() && input.at.is_some() {
         return Err(InvalidQuery);
     }
     let select = input.select.as_deref().unwrap_or("entries");

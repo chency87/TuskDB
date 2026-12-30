@@ -5,7 +5,7 @@ use tuskdb_contracts::v1::ErrorKind;
 use tuskdb_core::Metadata;
 
 use crate::deployment::{Deployment, Refused};
-use crate::scenario::{Cast, kind, once, open_session, text, write};
+use crate::scenario::{Cast, kind, once, text, write};
 
 const EXPIRES: &str = "2100-01-01T00:00:00Z";
 
@@ -118,14 +118,12 @@ async fn definitions_are_retired<M: Metadata>(tusk: &Deployment<M>, cast: &Cast)
 }
 
 async fn an_upload_is_misstated<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {
-    let session = open_session(tusk, &cast.writer).await;
     let bytes = b"bytes that someone described wrongly";
     let wrong = tusk
-        .put_blob(&cast.writer, &session, (bytes, bytes.len() + 1), bytes)
+        .put_blob(&cast.writer, (bytes, bytes.len() + 1), bytes)
         .await;
     assert_eq!(kind(wrong), ErrorKind::InvalidUpdate);
-    tusk.upload(&cast.editor, &open_session(tusk, &cast.editor).await, bytes)
-        .await;
+    tusk.upload(&cast.editor, bytes).await;
 }
 
 async fn history_follows_the_links<M: Metadata>(tusk: &Deployment<M>, cast: &Cast) {

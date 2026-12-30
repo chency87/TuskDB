@@ -10,7 +10,7 @@ use pbjson_types::{Struct, Timestamp};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value};
-use tuskdb_common::model::{CommitId, CommitRef, EntryId, Name, Seq, SessionId, UploadId};
+use tuskdb_common::model::{CommitId, CommitRef, EntryId, Name, Seq, UploadId};
 use tuskdb_common::query::MAX_NUMBER;
 use tuskdb_contracts::v1::{self, ErrorKind, commit_selector, entry_ref};
 use tuskdb_store::model::EntryRef;
@@ -129,11 +129,6 @@ pub(crate) fn revision(source: &str, text: &str) -> Result<SourceRevision, Failu
     } else {
         Err(invalid("the revision belongs to another source"))
     }
-}
-
-pub(crate) fn session(text: &str) -> Result<SessionId, Failure> {
-    let id = text.parse().map_err(|_| ErrorKind::SessionExpired)?;
-    Ok(SessionId(id))
 }
 
 pub(crate) fn timestamp(time: SystemTime) -> Result<Timestamp, Failure> {

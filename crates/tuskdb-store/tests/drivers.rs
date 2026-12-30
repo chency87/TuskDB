@@ -5,14 +5,11 @@
 
 use std::num::NonZeroUsize;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use futures_util::future::join_all;
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{
-    BlobKey, CredentialId, Deadline, EntryId, PrincipalId, Seq, SessionId, TenantId,
-};
+use tuskdb_common::model::{BlobKey, CredentialId, Deadline, EntryId, PrincipalId, Seq, TenantId};
 use tuskdb_security::auth::{AccessReader, AuthError};
 use tuskdb_store::conformance::metadata;
 use tuskdb_store::feed::{FeedError, OutboxReader};
@@ -41,7 +38,7 @@ const WRITER_WAIT: Duration = Duration::from_secs(10);
 const HOUR: Duration = Duration::from_secs(3600);
 
 // Every table, for checking that reads write nothing.
-const TABLES: [&str; 22] = [
+const TABLES: [&str; 21] = [
     "commits",
     "outcomes",
     "outbox",
@@ -49,7 +46,6 @@ const TABLES: [&str; 22] = [
     "principals",
     "credentials",
     "tenants",
-    "sessions",
     "blobs",
     "uploads",
     "cursors",
@@ -65,11 +61,6 @@ const TABLES: [&str; 22] = [
     "replacements",
     "row_changes",
 ];
-
-fn session_ids() -> impl Fn() -> SessionId + Send + Sync + 'static {
-    let next = AtomicU64::new(1);
-    move || SessionId(Uuid::from_u128(next.fetch_add(1, Ordering::Relaxed).into()))
-}
 
 fn deadline() -> Deadline {
     Deadline(Instant::now() + Duration::from_secs(30))
@@ -123,12 +114,9 @@ macro_rules! database_tests {
             use super::*;
             use tuskdb_store::$provider::$store;
 
-            async fn open(
-                fixture: &$fixture,
-                pool: NonZeroUsize,
-            ) -> $store<TestClock, impl Fn() -> SessionId + Send + Sync + 'static> {
+            async fn open(fixture: &$fixture, pool: NonZeroUsize) -> $store<TestClock> {
                 let location = fixture.location();
-                $store::open(location, TestClock, session_ids(), pool, WRITER_WAIT)
+                $store::open(location, TestClock, pool, WRITER_WAIT)
                     .await
                     .expect("open database")
             }
@@ -139,7 +127,7 @@ macro_rules! database_tests {
                 // Zero is raised to the shortest wait. PostgreSQL would never time out on it.
                 for wait in [Duration::ZERO, Duration::from_millis(50)] {
                     let location = fixture.location();
-                    let store = $store::open(location, TestClock, session_ids(), POOL, wait)
+                    let store = $store::open(location, TestClock, POOL, wait)
                         .await
                         .expect("open database");
                     let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
@@ -203,10 +191,10 @@ macro_rules! database_tests {
             async fn acknowledged_writes_survive_reopen() {
                 let fixture = <$fixture>::new();
                 let first = open(&fixture, POOL).await;
-                let session = metadata::seed(&first, &TestClock).await;
+                metadata::seed(&first, &TestClock).await;
                 drop(first);
                 let reopened = open(&fixture, POOL).await;
-                metadata::verify_reopened(&reopened, &TestClock, session).await;
+                metadata::verify_reopened(&reopened, &TestClock).await;
             }
 
             #[tokio::test]
@@ -254,7 +242,7 @@ macro_rules! database_tests {
             async fn historical_reads_skip_unrelated_history() {
                 let fixture = <$fixture>::new();
                 let store = open(&fixture, POOL).await;
-                let session = metadata::seed(&store, &TestClock).await;
+                metadata::seed(&store, &TestClock).await;
                 metadata::merge(&store, &TestClock).await;
                 drop(store);
 
@@ -267,20 +255,20 @@ macro_rules! database_tests {
                 ]));
 
                 let reopened = open(&fixture, POOL).await;
-                metadata::verify_merged(&reopened, &TestClock, session).await;
+                metadata::verify_merged(&reopened, &TestClock).await;
             }
 
             #[tokio::test]
             async fn dropped_commit_is_absent_after_cold_reopen() {
                 let fixture = <$fixture>::new();
                 let store = open(&fixture, POOL).await;
-                let session = metadata::seed(&store, &TestClock).await;
+                metadata::seed(&store, &TestClock).await;
 
                 metadata::abandon(&store, &TestClock).await;
                 drop(store);
 
                 let reopened = open(&fixture, POOL).await;
-                metadata::verify_reopened(&reopened, &TestClock, session).await;
+                metadata::verify_reopened(&reopened, &TestClock).await;
             }
 
             #[tokio::test]
@@ -368,35 +356,6 @@ macro_rules! database_tests {
             }
 
             #[tokio::test]
-            async fn only_live_sessions_are_stored() {
-                let fixture = <$fixture>::new();
-                let store = open(&fixture, POOL).await;
-                let kept = metadata::seed(&store, &TestClock).await;
-                let (owner, d) = (metadata::caller(), deadline());
-                let session = async |ttl| {
-                    let opened = store.open_session(&owner, ttl, d).await;
-                    opened.expect("open session").id
-                };
-                for _ in 0..12 {
-                    // Removes nothing yet: each lasts longer than the loop.
-                    session(Duration::from_secs(1)).await;
-                }
-                assert_eq!(fixture.rows(&["sessions"]), 13);
-                tokio::time::sleep(Duration::from_millis(1100)).await;
-
-                // Each call removes at most ten.
-                session(HOUR).await;
-                assert_eq!(fixture.rows(&["sessions"]), 4);
-                let last = session(HOUR).await;
-                assert_eq!(fixture.rows(&["sessions"]), 3);
-
-                store.close_session(&owner, last, d).await.expect("close");
-                assert_eq!(fixture.rows(&["sessions"]), 2);
-                assert_eq!(store.close_session(&owner, last, d).await, Ok(()));
-                assert!(store.session(&owner, kept, d).await.is_ok());
-            }
-
-            #[tokio::test]
             async fn requests_beyond_the_pool_size_wait_and_complete() {
                 let fixture = <$fixture>::new();
                 let store = open(&fixture, NonZeroUsize::new(2).expect("two")).await;
@@ -471,15 +430,10 @@ database_tests!(sqlite, SqliteStore, SqliteFile);
 #[tokio::test]
 async fn unchanged_catalog_is_decoded_once() {
     let fixture = SqliteFile::new();
-    let store = tuskdb_store::sqlite::SqliteStore::open(
-        fixture.location(),
-        TestClock,
-        session_ids(),
-        POOL,
-        WRITER_WAIT,
-    )
-    .await
-    .expect("open database");
+    let store =
+        tuskdb_store::sqlite::SqliteStore::open(fixture.location(), TestClock, POOL, WRITER_WAIT)
+            .await
+            .expect("open database");
     metadata::seed(&store, &TestClock).await;
     let tenant = TenantId(Uuid::from_u128(1));
     let first = store.catalog(tenant, deadline()).await.expect("catalog");
@@ -697,7 +651,7 @@ async fn postgres_encrypts_as_its_settings_say() {
 
     let fixture = server::Database::new();
     let opens = async |config| {
-        let store = PostgresStore::open(config, TestClock, session_ids(), POOL, WRITER_WAIT);
+        let store = PostgresStore::open(config, TestClock, POOL, WRITER_WAIT);
         store.await.is_ok()
     };
     // No authority vouches for the certificate of this server, which refuses plain text.
@@ -726,7 +680,7 @@ async fn postgres_checks_the_certificate_that_it_requires() {
         let open = async |host: &str| {
             let config: ::postgres::Config =
                 format!("{settings} host={host}").parse().expect("settings");
-            PostgresStore::open(config, TestClock, session_ids(), POOL, WRITER_WAIT).await
+            PostgresStore::open(config, TestClock, POOL, WRITER_WAIT).await
         };
         let store = open("localhost").await.expect("trusted server");
         let head = store.applied_head(TenantId(Uuid::from_u128(1)), deadline());
@@ -768,15 +722,9 @@ async fn postgres_writers_of_different_tenants_do_not_wait() {
     use tuskdb_store::postgres::PostgresStore;
 
     let fixture = server::Database::new();
-    let store = PostgresStore::open(
-        fixture.location(),
-        TestClock,
-        session_ids(),
-        POOL,
-        WRITER_WAIT,
-    )
-    .await
-    .expect("open database");
+    let store = PostgresStore::open(fixture.location(), TestClock, POOL, WRITER_WAIT)
+        .await
+        .expect("open database");
     let store = Arc::new(store);
     let d = deadline();
     let busy = TenantId(Uuid::from_u128(1));
@@ -811,7 +759,7 @@ async fn postgres_replaces_lost_connections() {
 
     let fixture = server::Database::new();
     let location = fixture.location();
-    let store = PostgresStore::open(location, TestClock, session_ids(), POOL, WRITER_WAIT)
+    let store = PostgresStore::open(location, TestClock, POOL, WRITER_WAIT)
         .await
         .expect("open database");
     let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
@@ -849,7 +797,7 @@ async fn postgres_writers_ignore_the_default_isolation_level() {
     fixture.execute(&format!(
         "ALTER DATABASE {database} SET default_transaction_isolation = 'repeatable read'"
     ));
-    let store = PostgresStore::open(location, TestClock, session_ids(), POOL, WRITER_WAIT)
+    let store = PostgresStore::open(location, TestClock, POOL, WRITER_WAIT)
         .await
         .expect("open database");
     let (tenant, d) = (TenantId(Uuid::from_u128(1)), deadline());
@@ -903,7 +851,7 @@ async fn stops_abandoned_statements(fixture: &server::Database, location: ::post
     use tuskdb_store::postgres::PostgresStore;
 
     let one = NonZeroUsize::MIN;
-    let store = PostgresStore::open(location, TestClock, session_ids(), one, WRITER_WAIT)
+    let store = PostgresStore::open(location, TestClock, one, WRITER_WAIT)
         .await
         .expect("open database");
     // Every read of the outbox now takes a minute.
@@ -957,7 +905,7 @@ async fn postgres_refuses_a_database_with_another_order() {
     for locale in locales {
         let fixture = server::Database::with(locale);
         let location = fixture.location();
-        let opened = PostgresStore::open(location, TestClock, session_ids(), POOL, WRITER_WAIT);
+        let opened = PostgresStore::open(location, TestClock, POOL, WRITER_WAIT);
         assert_eq!(
             opened.await.err(),
             Some(StoreError::Unavailable),

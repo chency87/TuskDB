@@ -39,7 +39,7 @@ fn commit_id(db: &dyn Sql, seq: Seq) -> super::Result<Option<CommitId>> {
     .transpose()
 }
 
-impl<C: Clock, G: Send + Sync + 'static, D: Driver> OutboxReader for Store<C, G, D> {
+impl<C: Clock, D: Driver> OutboxReader for Store<C, D> {
     async fn read(
         &self,
         tenant: TenantId,
@@ -112,7 +112,7 @@ fn cursor(db: &dyn Sql, principal: &str, consumer: &str) -> super::Result<Option
     )
 }
 
-impl<C: Clock, G: Send + Sync + 'static, D: Driver> CursorStore for Store<C, G, D> {
+impl<C: Clock, D: Driver> CursorStore for Store<C, D> {
     async fn get(
         &self,
         tenant: TenantId,

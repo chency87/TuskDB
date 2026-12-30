@@ -423,7 +423,6 @@ where
         let record = CommitRecord {
             principal: origin.key.requester,
             credential: origin.credential,
-            session: None,
             base: head,
             seen_own: Vec::new(),
             catalog,

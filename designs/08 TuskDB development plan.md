@@ -6,14 +6,14 @@ TuskDB is built as one program on one server: a single binary, SQLite by default
 
 ## Version 1 plan
 
-**Scaffold status.** The code holds the contracts with their [wire tests](../contracts/tests/wire.rs); the common library, with block map validation, text normalization and hashing, and property schemas; query validation, the guard and the commit service in tuskdb-core; the path codec; the store ports and the metadata store with its SQLite, DuckDB and PostgreSQL drivers and conformance suites; and the blob trait with its backends, stages and conformance suite. The commit service handles sessions, retries, conflicts, uploads, `capture`, `put`, `set-properties`, `add-relation`, `remove-relation`, `put-representation`, `cite` with exact quotes and `uncite`, including citation states after an edit; it answers every other update type with `unsupported_update`. The query service answers `resolve`, `read`, `query`, `lookup_quote`, `provenance` and `history` from one snapshot per listing. The control plane manages tenants for the operator, and accounts, keys, grants, labels, kinds, relation types and settings inside each; embedding spaces come with search. Blobs persist in a local directory or an S3-compatible service through one adapter. There is no server or file mount yet.
+**Scaffold status.** The code holds the contracts with their [wire tests](../contracts/tests/wire.rs); the common library, with block map validation, text normalization and hashing, and property schemas; query validation, the guard and the commit service in tuskdb-core; the path codec; the store ports and the metadata store with its SQLite, DuckDB and PostgreSQL drivers and conformance suites; and the blob trait with its backends, stages and conformance suite. The commit service handles snapshots, retries, conflicts, uploads, `capture`, `put`, `set-properties`, `add-relation`, `remove-relation`, `put-representation`, `cite` with exact quotes and `uncite`, including citation states after an edit; it answers every other update type with `unsupported_update`. The query service answers `resolve`, `read`, `query`, `lookup_quote`, `provenance` and `history` from one snapshot per listing. The control plane manages tenants for the operator, and accounts, keys, grants, labels, kinds, relation types and settings inside each; embedding spaces come with search. Blobs persist in a local directory or an S3-compatible service through one adapter. There is no server or file mount yet.
 
 The estimates include the shared entry query and file codec within the existing read and adapter packages. They are judgments, good to about half as much again either way. They are replaced by measured progress as the areas finish.
 
 | Area | Delivers | Person-weeks |
 | --- | --- | --- |
 | Contracts and common library | The contracts with their HTTP/JSON mapping; block map validation and hashing, anchoring with normalization, entry query steps, selections and layouts, policy | 10 |
-| Commit engine on SQLite | Pipeline, sessions, conflict keys, idempotency, the version 1 updates | 12 |
+| Commit engine on SQLite | Pipeline, snapshots, conflict keys, idempotency, the version 1 updates | 12 |
 | Citations | cite by quote or proposal, stale citations, provenance | 5 |
 | Sources | capture, revisions, put-representation, the re-anchoring worker, upstream\_changed | 8 |
 | Identity | Aliases, merge, revert, unmerge | 6 |
@@ -22,7 +22,7 @@ The estimates include the shared entry query and file codec within the existing 
 | Access and catalog | Principals, credentials, grants, labels, kind schemas, relation types, embedding spaces, tenant settings, the rate limit per tenant | 8 |
 | Erasure and collection | Retire and delete, redaction, blob collection | 5 |
 | HTTP and MCP | The two network protocols and the shared file codec for namespace navigation, bound saves, Markdown markers and footnotes; streamed downloads | 7 |
-| File mount | The mount’s session, read bindings and editor replacement, search folders | 6 |
+| File mount | The mount’s snapshot, read bindings and editor replacement, search folders | 6 |
 | Verification | Checkers, property tests, workflows W1 to W8, a seeded simulation of the commit path | 12 |
 | Operations | Packaging, metrics | 5 |
 | Total |  | 102 |
@@ -40,7 +40,7 @@ The estimates include the shared entry query and file codec within the existing 
 2. How often commits conflict on shared pages, which decides put-block.
 3. Tokens per ingested source, against a plain-markdown wiki.
 4. How many citations a revised source marks fuzzy or orphaned that a person judges unchanged.
-5. Commit latency while a bulk import shares SQLite’s single writer with other tenants’ commits, cursor acknowledgements, session opens and blob records. Measure range validation and hashing separately from time waiting for the writer.
+5. Commit latency while a bulk import shares SQLite’s single writer with other tenants’ commits, cursor acknowledgements and blob records. Measure range validation and hashing separately from time waiting for the writer.
 6. Hold the current entry count and page size fixed while increasing historical versions and tenants separately. Record cold start, first point read, historical page latency, resident memory and pooled connections in use. Inspect each driver’s query plan and separate driver caches from application allocations.
 7. Give agents an unfamiliar schema and the same permissions. Ask them to open a topic, discover a field, narrow a result, open a related page and edit a cited entry that appears under two parents. Ask for companies developing LFP, then for all technologies those companies develop. Record wrong result types and repeated edits of the same ID separately. Compare filesystem calls (`ls`, `read_file`, `write_file`) with structured `query`, `read` and `commit`, then test ranked search separately. Record task success, calls, tokens and elapsed time for each interface on the same corpus and snapshot. For search, hold the indexed commit fixed.
 8. Replay the [namespace experiment](research_notes/namespace.md) against the real codec and query service as part of W6. Compare grouped listings, full membership, direct opens and the actions offered before and after each hop. Include repeated filters at the limit and the c53–c54 relationship change. Verify a partner outside the topic never contributes a target, then exercise changed access, stale saves and editor replacement. Measure page cost and traversal fan-out independently.

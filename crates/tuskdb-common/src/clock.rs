@@ -16,7 +16,7 @@ pub struct Timeout;
 pub trait Clock: Clone + Send + Sync + 'static {
     /// Return the current instant.
     fn now(&self) -> Instant;
-    /// Return the corresponding absolute time for persisted leases and retention.
+    /// Return the corresponding absolute time, for what is stored with a time.
     fn wall_time(&self) -> std::time::SystemTime;
 
     /// Complete when this clock reaches the supplied deadline.

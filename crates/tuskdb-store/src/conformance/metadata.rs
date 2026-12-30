@@ -20,8 +20,7 @@ use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
     AnchorId, BlobKey, BlockId, BlockRange, Caller, CommitId, CommitRef, CredentialId, Deadline,
     EntryId, GrantId, Kinds, MappedBlock, Name, Origin, Permission, Principal, PrincipalId,
-    PrincipalKind, RelationId, RelationType, RepresentationId, Scopes, Seq, SessionId, Snapshot,
-    TenantId,
+    PrincipalKind, RelationId, RelationType, RepresentationId, Scopes, Seq, Snapshot, TenantId,
 };
 use tuskdb_security::auth::AccessReader;
 use tuskdb_security::policy::{Access, Account, Grant, Target};
@@ -176,7 +175,6 @@ fn record(n: u64) -> CommitRecord {
     CommitRecord {
         principal: AUTHOR,
         credential: CREDENTIAL,
-        session: None,
         base: Seq(n - 1),
         seen_own: vec![],
         catalog: CatalogVersion(u64::from(n > 1)),
@@ -371,12 +369,12 @@ pub async fn register(store: &impl Provider, tenant: TenantId, d: Deadline) {
     end(tx, record, &changes).await.expect("publish tenant");
 }
 
-/// Populate a fresh store with history, a session overlay, a no-op, a cursor and a
-/// pruned outbox. Return the generated lease ID to pass to [verify_reopened].
+/// Populate a fresh store with history, a commit over an older base, a no-op, a cursor and a
+/// pruned outbox. Check it with [verify_reopened].
 ///
 /// # Panics
 /// Panics on a failed write or an unexpected head.
-pub async fn seed(store: &impl Provider, clock: &impl Clock) -> SessionId {
+pub async fn seed(store: &impl Provider, clock: &impl Clock) {
     let d = deadline(clock);
     register(store, TENANT, d).await;
     publish(store, 1, &setup(), d).await;
@@ -392,11 +390,6 @@ pub async fn seed(store: &impl Provider, clock: &impl Clock) -> SessionId {
     ];
     publish(store, 2, &initial, d).await;
 
-    let lease = store
-        .open_session(&caller(), Duration::from_secs(3600), d)
-        .await
-        .expect("open lease");
-    assert_eq!(lease.base, Seq(2));
     publish(
         store,
         3,
@@ -407,16 +400,12 @@ pub async fn seed(store: &impl Provider, clock: &impl Clock) -> SessionId {
         d,
     )
     .await;
-    let mut tx = locked(store, 3, d).await;
-    assert_eq!(
-        tx.lock_session(&caller(), lease.id).await,
-        Ok(lease.clone())
-    );
+    // The author wrote on top of commit 2 and had not seen the one in between.
     let own = CommitRecord {
-        session: Some(lease.id),
-        base: lease.base,
+        base: Seq(2),
         ..record(4)
     };
+    let tx = locked(store, 3, d).await;
     let edit = [put(Row::Entry(page(4)))];
     end(tx, own, &edit).await.expect("publish map-only edit");
 
@@ -432,15 +421,14 @@ pub async fn seed(store: &impl Provider, clock: &impl Clock) -> SessionId {
         .prune(TENANT, Seq(2), d)
         .await
         .expect("expire first event");
-    lease.id
 }
 
 /// Check the state written by [seed], either immediately or after closing and reopening
-/// the database. Supply the original lease ID and a clock within its one-hour lifetime.
+/// the database.
 ///
 /// # Panics
 /// Panics if any acknowledged state was lost, leaked or reordered.
-pub async fn verify_reopened(store: &impl Provider, clock: &impl Clock, session: SessionId) {
+pub async fn verify_reopened(store: &impl Provider, clock: &impl Clock) {
     let d = deadline(clock);
     assert_eq!(store.applied_head(TENANT, d).await, Ok(Some(at(4))));
     assert_eq!(
@@ -461,12 +449,7 @@ pub async fn verify_reopened(store: &impl Provider, clock: &impl Clock, session:
         );
     }
     assert_eq!(store.claim_blob(BODY, HOUR, d).await, Ok(false));
-    let lease = store
-        .session(&caller(), session, d)
-        .await
-        .expect("persisted lease");
-    assert_eq!(lease.base, Seq(2));
-    reads::snapshots(store, session, d).await;
+    reads::snapshots(store, d).await;
     reads::outbox(store, d).await;
 }
 
@@ -523,8 +506,8 @@ pub async fn merge(store: &impl Provider, clock: &impl Clock) {
 ///
 /// # Panics
 /// Panics if a read returns a wrong row or touches unrelated history.
-pub async fn verify_merged(store: &impl Provider, clock: &impl Clock, session: SessionId) {
-    reads::merged(store, session, deadline(clock)).await;
+pub async fn verify_merged(store: &impl Provider, clock: &impl Clock) {
+    reads::merged(store, deadline(clock)).await;
 }
 
 /// Exercise all metadata ports on one fresh provider with the supplied clock.
@@ -534,14 +517,13 @@ pub async fn verify_merged(store: &impl Provider, clock: &impl Clock, session: S
 /// Panics at the first contract violation.
 pub async fn check(store: &impl Provider, clock: &impl Clock) {
     writes::competing_writers(store, clock).await;
-    let session = seed(store, clock).await;
-    verify_reopened(store, clock, session).await;
+    seed(store, clock).await;
+    verify_reopened(store, clock).await;
     let d = deadline(clock);
     reads::pages(store, d).await;
-    reads::unrepresentable_positions(store, session, d).await;
+    reads::unrepresentable_positions(store, d).await;
     reads::cursors(store, d).await;
     writes::retry_and_conflicts(store, d).await;
-    writes::leases(store, session, clock).await;
     writes::constraints(store, d).await;
     writes::collection(store, clock).await;
     reads::current_visibility(store, clock).await;

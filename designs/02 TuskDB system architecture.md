@@ -75,7 +75,7 @@ Each adapter translates the request into core API calls, passes on the credentia
 | --- | --- | --- | --- |
 | Files (the file tree, over MCP and HTTP as `ls`, `read_file` and `write_file`, and as a FUSE mount built on them) | Paths, and POSIX file operations | The shared file codec turns layout components, explicit filters and relation hops into `EntryQuery` requests. Other paths use resource reads, history, search and commits | ID-bound body and block map edits, with footnote definitions translated into `cite`; frontmatter per mode; new bytes under `/raw/` become `capture`; creating a derived file inserts a representation |
 | S3 gateway | S3 API (ListObjectsV2, GetObject, PutObject) | The file codec maps entry prefixes to `EntryQuery`; the query service decides membership before a read | An entry-file `PutObject` with `If-Match` commits its body, block map and any new citations together |
-| MCP server | Model Context Protocol tools | The tools the design overview lists: sessions and `put_blob`, the reads (`search`, `read`, `read_blob`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain`), the file tree (`ls`, `read_file`, `write_file`), `commit` and `capture` | Through `commit` and `capture` only |
+| MCP server | Model Context Protocol tools | The tools the design overview lists: `put_blob`, the reads (`search`, `read`, `read_blob`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain`), the file tree (`ls`, `read_file`, `write_file`), `commit` and `capture` | Through `commit` and `capture` only |
 | HTTP / SDK | REST and client libraries | One-to-one with the core API | Everything the core API allows |
 | SQL endpoint (PostgreSQL deployments) | PostgreSQL wire protocol | Queries against published, read-only SQL tables | None |
 
@@ -87,7 +87,7 @@ Each adapter translates the request into core API calls, passes on the credentia
 
 | Component | Kind | Responsibility | Called by | Calls | State |
 | --- | --- | --- | --- | --- | --- |
-| Commit engine | Synchronous service (write path) | capture, sessions, put\_blob, commit: preconditions, identity, relations, citation checks, change feed; anchor statuses from the re-anchoring worker; blob collection and, where per-blob keys are on, key destruction (commit.maintenance). The only writer of knowledge and source data. | Adapters; the re-anchoring worker | Policy library; metadata DB; object storage (writes blobs, reads bodies to check block maps and representations to check quotes); the key store, where keys are on | Stateless |
+| Commit engine | Synchronous service (write path) | capture, put\_blob, commit: preconditions, identity, relations, citation checks, change feed; anchor statuses from the re-anchoring worker; blob collection and, where per-blob keys are on, key destruction (commit.maintenance). The only writer of knowledge and source data. | Adapters; the re-anchoring worker | Policy library; metadata DB; object storage (writes blobs, reads bodies to check block maps and representations to check quotes); the key store, where keys are on | Stateless |
 | Query service | Synchronous service (read path) | `resolve`, `read`, `query`, `explain`, graph queries, search, history, `lookup_quote` | Adapters; the re-anchoring worker; projection builders | Policy library; metadata DB; projections; object storage | Stateless |
 | Policy library (`security.policy`) | Library linked into every service that reads or writes entries | Authorizes every update; filters every read; applies the both-ends rule to derived data | In-process | Nothing: it is pure. Its callers give it the caller’s access row, read in the same transaction as the data | None |
 | Feed publisher | Asynchronous | Serves the change feed in commit order. Every consumer, internal or upper-layer, reads it by subscribe(from\_seq), always served from the outbox | The re-anchoring worker, projection builders, upper-layer consumers | Metadata DB (change feed, cursors) | Consumer cursors in the metadata DB |
@@ -140,7 +140,7 @@ The notation is language-neutral; the interface specification gives the exact sc
 
 | Store | Holds | Technology class |
 | --- | --- | --- |
-| Metadata DB | Entries, relations, aliases, redirects, sources, revisions, representations, embeddings, anchors, derivation edges, commits and the history head, change feed, sessions, grants, access labels, embedding spaces, blob records; later: rejected submissions, and bodies under the inline size limit | One metadata implementation on a SQLite (default), DuckDB or PostgreSQL driver, each passing the store conformance suite (components and modules, section 6.1). One database holds every tenant, with `tenant_id` leading every key; Metadata database pool below covers connections and the head lock. On PostgreSQL, commits run at READ COMMITTED under the tenant’s advisory lock |
+| Metadata DB | Entries, relations, aliases, redirects, sources, revisions, representations, embeddings, anchors, derivation edges, commits and the history head, change feed, grants, access labels, embedding spaces, blob records; later: rejected submissions, and bodies under the inline size limit | One metadata implementation on a SQLite (default), DuckDB or PostgreSQL driver, each passing the store conformance suite (components and modules, section 6.1). One database holds every tenant, with `tenant_id` leading every key; Metadata database pool below covers connections and the head lock. On PostgreSQL, commits run at READ COMMITTED under the tenant’s advisory lock |
 | Object storage | Immutable blobs: raw bytes, page bodies, representation outputs | Any store with put, get, head, delete and list, and a put that fails if the object exists (`If-None-Match: *` on S3), which small blobs use. Larger ones are sent in parts of 8 MiB, at most 10,000 of them, so an object has at most 80 GB |
 | Projections | Text index, vector index, graph engine, query cache | Replaceable; each rebuilt from the feed |
 
@@ -183,8 +183,8 @@ An ingest agent writes the roadmap summary and cites page 4 of the report.
 
 *write and cite · sequence across core services and stores*
 
-1. The agent calls `open_session()` through MCP. The commit engine records the session and its base commit (c42).
-2. The agent reads the extracted text through the query service, as of the session’s base (c42) plus the session’s own commits.
+1. The agent lists its sources through MCP. The answer names the commit it was read from (c42) and carries a snapshot token.
+2. The agent passes the token back and reads the extracted text through the query service, at the same commit.
 3. The agent asks the query service for `lookup_quote(src_9f, r1, "target 450 Wh/kg cells by 2028")`. The query service finds it on page 4 of `pdf-text@3` and returns a proposal naming the source, revision, representation ID and selectors.
 4. The agent uploads the page body with `put_blob`; the commit engine writes it to object storage under its hash and returns an upload ID.
 5. The agent calls `commit` with the body reference, a map assigning `b7` to bytes `[0, 42)`, properties, an `about` relation and the citation proposal.
@@ -239,7 +239,7 @@ A commit is real once its database transaction commits; everything else either h
 
 | Failure | What happens | Recovery |
 | --- | --- | --- |
-| Blob uploaded, commit refused or never sent | The blob is unreferenced | Collection deletes it once every holder (a session; later also a rejected submission) has expired |
+| Blob uploaded, commit refused or never sent | The blob is unreferenced | Collection deletes it once its hold has passed (later also that of a rejected submission) |
 | Commit transaction fails | Nothing changed; the client gets an error | Retry with the same idempotency key |
 | Client times out after the commit succeeded | Unknown to the client | Retry with the same idempotency key returns the original commit |
 | Feed publisher crashes | Committed rows wait in the change feed | Consumers reconnect and resume from their cursors |
@@ -274,7 +274,7 @@ The components are still separate modules with fixed boundaries, because that ke
 
 ### What keeps it robust
 
-- **Safe retries.** Use the same key for a commit or capture retry. Session operations, content-addressed uploads and acknowledgements follow their own retry rules in the interface specification.
+- **Safe retries.** Use the same key for a commit or capture retry. Content-addressed uploads and acknowledgements follow their own retry rules in the interface specification.
 - **Backpressure.** The commit engine rejects excess load with a retry-after signal instead of queueing without bound; feed consumers read at their own pace.
 - **One trace per request.** A trace ID travels from the adapter through the commit to the feed events it produces, and every log line carries the commit ID.
 
@@ -296,19 +296,19 @@ No code from tenants or third parties runs inside a TuskDB service; the componen
 
 A tenant is a namespace: its own history, entries, sources, grants and projections, sharing the same process. Blob keys are prefixed by tenant, so storage can also be split into one bucket per tenant where isolation rules require it. Deduplication of identical bytes happens only within a tenant.
 
-### Client connections and sessions
+### Client connections
 
 This is the boundary between the upper layer and TuskDB. Tenants reach TuskDB only through its interface and never see the metadata database.
 
 1. A client process keeps one multiplexed channel (HTTP/2 or gRPC) and sends many concurrent requests over it, so an agent framework running hundreds of agents opens a handful of channels, not hundreds.
 2. Every call carries a credential. TuskDB derives the caller, its tenant and principal, from it.
-3. A TuskDB session is a unit of agent work: a row in the metadata database with a base commit and an expiry. It holds no database connection, lock or transaction between calls, and it ends by expiry or close.
+3. The server keeps nothing between the calls of a client: no connection to the database, no lock, no transaction and no session. What the client has read is in the snapshot token that it sends. An agent’s conversation, memory and tasks belong to the upper layer.
 4. Admission protects the service and nothing more: one rate limit per tenant, set in the deployment configuration, and `rate_limited` (429) with a retry-after hint. A tenant may use one second’s requests at once. Priorities between workloads are for the upper layer to arrange by how fast it sends.
 5. Every request carries a deadline, from the adapter to the store.
 
 ### Metadata database pool
 
-This is internal to TuskDB. TuskDB alone connects to the metadata database, and nothing about a connection belongs to a tenant or a session.
+This is internal to TuskDB. TuskDB alone connects to the metadata database, and nothing about a connection belongs to a tenant or a client.
 
 1. One metadata database holds every tenant; `tenant_id` leads every key. TuskDB reaches it through one connection pool, sized in the deployment configuration. The driver (SQLite, DuckDB or PostgreSQL) decides only how a pooled connection is opened.
 2. A connection is borrowed for one transaction, a commit or one snapshot read, and returned at once. The tenant appears only as a column value and as the key of its head lock.
@@ -317,11 +317,11 @@ This is internal to TuskDB. TuskDB alone connects to the metadata database, and 
 5. Prepared statements are cached per connection, and a connection whose transaction cannot be rolled back is closed. So is a PostgreSQL connection whose statement was cancelled because its request stopped waiting: the server may act on the cancel request late, when the connection already serves another request. The request is sent again, with growing pauses, until the statement ends, because the server ignores one that arrives before the statement starts. A pooled connection that was lost, for example when PostgreSQL restarted, is replaced as the next transaction begins, so only a transaction that was already running fails with `overloaded`.
 6. The `sslmode` of the PostgreSQL settings decides about encryption, for the requests that cancel a statement as well. `disable` never encrypts. `prefer`, the default, encrypts when the server can and accepts any certificate, so it does not protect against a server that poses as the database; TuskDB logs a warning at the start if PostgreSQL reports no encryption. `require` refuses a server that does not encrypt, or whose certificate is not for its host name from a trusted authority.
 
-**Worked sizing (illustrative).** 500 agents each run a 20-minute session that commits 300 pages in batches of 30: 5,000 commits in 20 minutes, about 4 per second. If a commit holds a connection for 20 ms, the steady load needs fewer than one busy connection, so a pool of 16 leaves ample room for bursts. Captures and representations come on top: importing 100,000 files in capture batches of 1,000, with their representations inserted in commits of 100, adds about 1,100 commits, roughly 22 seconds of head-lock time at 20 ms each.
+**Worked sizing (illustrative).** 500 agents each work for 20 minutes and commit 300 pages in batches of 30: 5,000 commits in 20 minutes, about 4 per second. If a commit holds a connection for 20 ms, the steady load needs fewer than one busy connection, so a pool of 16 leaves ample room for bursts. Captures and representations come on top: importing 100,000 files in capture batches of 1,000, with their representations inserted in commits of 100, adds about 1,100 commits, roughly 22 seconds of head-lock time at 20 ms each.
 
 ### Scaling limits
 
-- **Commit rate per tenant.** A tenant’s commits serialize on its head lock, so its ceiling is roughly one commit per lock hold: about 50 per second if a commit holds the lock for 20 ms, about 200 at 5 ms. The worked sizing in the pooling section needs about 4 per second. Large sessions commit in batches, a capture call batches files, commit.max\_updates and commit.max\_bytes bound how long one commit holds the lock, and commits run one at a time. On SQLite the single write lock serializes the commits of all tenants together, so this ceiling is the whole database’s; PostgreSQL takes an advisory lock per tenant, so tenants commit in parallel. Group commit is deferred: if measurements ever show a tenant near the ceiling, it can be added inside the PostgreSQL driver, letting concurrent commits share one lock acquisition, each in its own savepoint so one that fails rolls back alone, without changing the commit pipeline. Independent workstreams need no separate history: they share the tenant’s one history, isolated by sessions and given their own slices by entry queries, as a semantic file system serves many virtual directories from one store.
+- **Commit rate per tenant.** A tenant’s commits serialize on its head lock, so its ceiling is roughly one commit per lock hold: about 50 per second if a commit holds the lock for 20 ms, about 200 at 5 ms. The worked sizing in the pooling section needs about 4 per second. Large runs commit in batches, a capture call batches files, commit.max\_updates and commit.max\_bytes bound how long one commit holds the lock, and commits run one at a time. On SQLite the single write lock serializes the commits of all tenants together, so this ceiling is the whole database’s; PostgreSQL takes an advisory lock per tenant, so tenants commit in parallel. Group commit is deferred: if measurements ever show a tenant near the ceiling, it can be added inside the PostgreSQL driver, letting concurrent commits share one lock acquisition, each in its own savepoint so one that fails rolls back alone, without changing the commit pipeline. Independent workstreams need no separate history: they share the tenant’s one history, isolated by sessions and given their own slices by entry queries, as a semantic file system serves many virtual directories from one store.
 - **Fan-out of re-anchoring.** A popular source with many anchors means many comparisons per new representation; the worker takes one source at a time and sends its statuses in calls of at most commit.max\_updates each.
 - **Query caching (later).** Separate results by tenant, normalized steps, remaining filter and hop budgets, selection options, snapshot and effective access. Include the layout for grouped results and both file options for rendered listings. A permission class must include credential restrictions. Check current grants, labels, erasure and redaction before reuse, including historical reads. Bypass the cache if visibility cannot be established from its key and current metadata.
 - **Small blobs on S3.** In version 1 every entry body is a blob, so a page read costs two storage requests, for the size and the bytes, which is a local file read with the default backend. Keeping bodies under `blob.inline_max` inline in the metadata database is a later item, built only if body reads from object storage measure slow (components and modules, section 6.3). Raw files and representations always go to object storage. Further performance work is deferred.
@@ -335,14 +335,14 @@ TuskDB is a database whose records are knowledge, so its correctness rests on me
 | Database mechanism | Where it appears here | What it guarantees | Northwind example |
 | --- | --- | --- | --- |
 | Commit record in the log (write-ahead logging, transactional outbox) | The change-feed row is written in the same transaction as the commit | No committed change is ever missing from the feed; replaying the log rebuilds every derived structure | c41 reaches the feed even if the publisher crashed right after the commit |
-| Multi-version snapshots (MVCC) | Commit IDs are snapshot versions; a query cursor also carries the session’s own visible commits | A reader sees whole commits, subject to current permissions and redactions | `/@c43/entries/system:cited_source_id=src_9f/` |
+| Multi-version snapshots (MVCC) | Commit IDs are snapshot versions; a snapshot token also carries the caller’s own later commits | A reader sees whole commits, subject to current permissions and redactions | `/@c43/entries/system:cited_source_id=src_9f/` |
 | Optimistic concurrency control | Preconditions checked when the commit runs | No lost updates; conflicts are reported, not merged silently | Step 4 of the overview’s walkthrough: the second agent gets a 409 |
 | Snapshot isolation and serializable isolation | Default: the commit engine rolls a commit back when a commit outside the snapshot the writer read wrote one of its conflict keys after the base, so the first committer wins (snapshot-isolation-like). Opt-in: preconditions on everything read (serializable-like) | Write skew happens only when a writer accepts it | Two agents each delete one of two `works_with` relations, each assuming the other stays |
 | Foreign keys and deferred constraints | Strong relations refuse deletion of their target | No strong relation points at a deleted entry | Deleting northwind-energy is refused while the roadmap’s strong `about` relation points at it |
 | Unique constraints | Slugs and aliases per tenant | A name always means one entry | “Northwind” cannot be claimed by two entries |
 | System catalog | Control-plane schemas, versioned | All components agree on kinds and relation types | `develops` means the same to writers, entry queries and the graph engine |
 | Secondary indexes and materialized views | Projections and the query cache | Derived data is never the truth, is rebuildable, and states how current it is | Search answers carry the commit they reflect |
-| Vacuum with a snapshot horizon | Blob collection deletes a pending blob only after all its holders expire, and a retired one in its next pass | No blob that is still reachable is deleted | Body blobs of an unfinished session survive until it expires |
+| Vacuum with a snapshot horizon | Blob collection deletes a pending blob only after its hold has passed, and a retired one in its next pass | No blob that is still reachable is deleted | The body blobs of unfinished work survive for a day |
 | Write data first, then commit the pointer (shadow paging; Iceberg and Delta tables) | Blobs are put before the commit that references them | No two-phase commit across the database and S3; a crash leaves only unreferenced blobs | A failed commit after `put_blob` leaves garbage, never a dangling reference |
 | Idempotent redo | Idempotency keys on commits; representations keyed by input, producer and config | Retries never duplicate work | A timed-out agent retries and gets c41 back |
 | Expand-and-contract schema migration | Database and contract changes | An upgrade step that fails is undone without losing data | A new column is added, back-filled, then required |
@@ -377,6 +377,6 @@ Version 1 relies on the invariant checkers, the property tests, the eight workfl
 ## Open questions
 
 - **Graph engine.** Which engine serves multi-hop queries, and how far may it lag the commit log?
-- **Atomic multi-file writes over a mount.** A mount is a session, and each accepted change to a member is one commit (design overview, Semantic file system ideas). Whether a mount should also offer one commit over several files is open; until then that uses the commit API.
+- **Atomic multi-file writes over a mount.** A mount reads one snapshot, and each accepted change to a member is one commit (design overview, Semantic file system ideas). Whether a mount should also offer one commit over several files is open; until then that uses the commit API.
 - **SQL surface.** Which tables and columns `kb_v1` publishes, and when a column change needs a new schema version.
 - **Performance targets.** Commit rate per tenant, read latency per access protocol and projection lag need numbers before capacity planning.

@@ -64,9 +64,10 @@ message ReadFileResponse {
   bool read_only = 4;
 }
 message WriteFileRequest {
+  reserved 3;
+  reserved "session";
   string path = 1;
   FileOptions options = 2;
-  optional string session = 3;
   string idempotency_key = 4;
   bytes data = 5;
   oneof intent {

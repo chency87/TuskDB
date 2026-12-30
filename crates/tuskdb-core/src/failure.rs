@@ -120,7 +120,6 @@ impl From<StoreError> for Failure {
         match error {
             StoreError::Unavailable => ErrorKind::Overloaded,
             StoreError::Timeout(_) => ErrorKind::DeadlineExceeded,
-            StoreError::SessionExpired => ErrorKind::SessionExpired,
             StoreError::Denied => ErrorKind::PermissionDenied,
             StoreError::NotFound => ErrorKind::NotFound,
             StoreError::MissingBlob => ErrorKind::BlobMissing,
@@ -137,7 +136,6 @@ impl From<BlobError> for Failure {
     fn from(error: BlobError) -> Self {
         match error {
             BlobError::Missing => ErrorKind::BlobMissing,
-            BlobError::TooLarge => ErrorKind::TooLarge,
             BlobError::Timeout(_) => ErrorKind::DeadlineExceeded,
             BlobError::Unavailable => ErrorKind::Overloaded,
             BlobError::Range | BlobError::Length | BlobError::Digest => ErrorKind::Internal,

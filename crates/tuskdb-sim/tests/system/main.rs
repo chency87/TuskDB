@@ -22,7 +22,6 @@ mod sqlite {
         let store = SqliteStore::open(
             database,
             deployment::SystemClock,
-            deployment::next_session,
             deployment::POOL,
             deployment::WRITER_WAIT,
         );
@@ -55,7 +54,6 @@ mod duckdb {
         let store = DuckDbStore::open(
             database,
             deployment::SystemClock,
-            deployment::next_session,
             deployment::POOL,
             deployment::WRITER_WAIT,
         );
@@ -88,7 +86,6 @@ mod postgres {
         let store = PostgresStore::open(
             database.location(),
             deployment::SystemClock,
-            deployment::next_session,
             deployment::POOL,
             deployment::WRITER_WAIT,
         );

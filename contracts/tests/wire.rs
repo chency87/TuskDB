@@ -30,7 +30,7 @@ fn northwind_commit_round_trips_through_json_and_protobuf() {
 #[test]
 fn alternatives_are_exclusive_and_caller_identity_is_out_of_band() {
     for input in [
-        json!({"base": {"seq": 41}, "session": "s-17"}),
+        json!({"base": {"seq": 41}, "snapshot": "snap_53"}),
         json!({"updates": [{"put": {"body": "hello", "upload": "up_71"}}]}),
     ] {
         assert!(serde_json::from_value::<CommitRequest>(input).is_err());
@@ -71,9 +71,6 @@ fn public_methods_have_unique_v1_http_bindings() {
         }
     }
     let operations = [
-        "open_session",
-        "refresh_session",
-        "close_session",
         "put_blob",
         "capture",
         "commit",

@@ -39,7 +39,7 @@ Later sources update the same pages, so knowledge accumulates. The agent also an
 
 ### What changes in an organization
 
-- **Many writers.** Dozens or hundreds of agents work at once, each in sessions that can update hundreds of pages.
+- **Many writers.** Dozens or hundreds of agents work at once, and each can update hundreds of pages in one run.
 - **Changing sources.** Reports get new versions and web pages change, so pages can rest on text that no longer exists.
 - **Accountability.** Someone must answer where a claim came from, what the wiki said on a past date, and who changed it.
 - **Shared storage.** The wiki lives in object storage such as S3 and is read by many tools.
@@ -95,7 +95,7 @@ Reads come in through the access protocols at the top (the file tree, MCP, HTTP 
 | Anchor | A pointer to an exact passage in one revision. | A7: page 4 of r2, “target 500 Wh/kg cells by 2029” |
 | Citation | The stored link from a block to an anchor (a derivation edge), created by the `cite` operation after checking that the quote exists. Its state is current, stale or dropped. | Block `b7` of the summary → A7 |
 | Block | A range of text that a writer names within an entry. | `b7` |
-| Session | One unit of an agent’s work; its edits stay invisible until committed. | Session `s-17` of the ingest agent |
+| Snapshot | What a reader or writer has seen: a base commit, plus its own later commits. The client carries it as an opaque token. | c42, or c42 plus c45 |
 | Commit | One transaction that applies a set of changes, all or none. | c43 (September summary), c50 (November update) |
 | Precondition | A condition a commit states; if it no longer holds, the commit is refused. | “The summary is still as I read it at c43” |
 | Projection | A derived index rebuilt from the change feed. | Vector index, text search, query cache |
@@ -144,7 +144,7 @@ commit          c42 by extractor-agent
 
 ### Step 3. An agent writes the summary and cites page 4 (R1)
 
-The ingest agent opens a session, reads the extracted text, writes a summary page, and cites its key sentence. `cite` searches r1’s text for the quote before accepting it.
+The ingest agent reads the extracted text at c42, writes a summary page, and cites its key sentence. `cite` searches r1’s text for the quote before accepting it.
 
 ```
 put(body: "Northwind targets 450 Wh/kg cells by 2028.",
@@ -152,20 +152,20 @@ put(body: "Northwind targets 450 Wh/kg cells by 2028.",
 cite(entry: northwind-battery-roadmap, block: b7,
      source: src_9f, revision: r1, quote: "target 450 Wh/kg cells by 2028")
 → found on page 4 → anchor A1 (exact)
-commit(session: s-17, preconditions: [absent(northwind-battery-roadmap)],
+commit(snapshot: c42, preconditions: [absent(northwind-battery-roadmap)],
        updates: [put(body, blocks), set-properties, add-relation(about → northwind-energy), cite]) → c43
 ```
 
 ### Step 4. October: two agents edit the Northwind page at once (R2)
 
-Both sessions have base c43 and change the page. The first commit lands as c44. The second is refused instead of overwriting, because the entry changed after its base:
+Both agents have read c43 and change the page. The first commit lands as c44. The second is refused instead of overwriting, because the entry changed after its base:
 
 ```
 409 Conflict  write_conflict on northwind-energy: changed at c44, after base c43
   base: c43 version   ours: your draft   theirs: c44 version
 ```
 
-The second agent still holds its draft. It refreshes its session, merges its changes with c44 and commits c45. A second batch in that session lands as c46.
+The second agent still holds its draft. It reads c44, merges its changes and commits c45. The answer carries a snapshot that includes c45, and a second batch on top of it lands as c46.
 
 ### Step 5. November 2: version 2 arrives (R4)
 
@@ -349,7 +349,7 @@ The Northwind summary starts with “Northwind targets 500 Wh/kg cells by 2029.�
 
 The writer keeps the ID when moving the text. Inserting a heading shifts both offsets, and the writer sends the updated map with the next `put`. TuskDB checks each UTF-8 byte range and computes the hash of its normalized text. Citations and block embeddings target the entry and block ID. Only the offsets depend on this particular version.
 
-If another session replaces the body or map after the writer’s base, the writer’s citation update conflicts. The writer can then read the new range before citing it.
+If another writer replaces the body or map after the writer’s base, the writer’s citation update conflicts. The writer can then read the new range before citing it.
 
 A full `put` without `blocks` leaves the entry with no addressable blocks. Whole-entry search and embeddings still work. A metadata edit such as `set-label` preserves the body and its map. The [interface specification](05%20TuskDB%20interface%20specification.md#block-maps-on-put) defines the range rules and gives a multibyte example.
 
@@ -457,7 +457,7 @@ Files are an access protocol, not storage: each file is assembled on read from t
 /entries/outgoing:about=northwind-energy/                entries about Northwind
 /history/northwind-energy/c44.md                         the entry as of c44; one file per commit that changed it
 /search/northwind energy density target/                 ranked results for a question, as files
-/.tuskdb/session                                         the mount’s session and the commit it reads at
+/.tuskdb/snapshot                                        the commit that the mount reads at
 ```
 
 ### Where each line comes from
@@ -507,16 +507,16 @@ Writers change relations through `add-relation` and `remove-relation`. The file 
 
 ## Write protocol
 
-All writes are commits: one database transaction that checks the writer’s preconditions, applies a list of updates to the tenant’s one history, and either lands whole or returns a conflict. Long agent work happens in a session: its changes stay with the client, invisible to others, until it commits them.
+All writes are commits: one database transaction that checks the writer’s preconditions, applies a list of updates to the tenant’s one history, and either lands whole or returns a conflict. Long agent work happens on a snapshot: its changes stay with the client, invisible to others, until it commits them.
 
-### Sessions
+### Snapshots
 
-`open_session()` returns a session that pins a base commit. Like a database transaction under snapshot isolation, the session reads the knowledge base as of its base plus its own commits; a commit that changes a row written after the base by a commit the writer had not read is rolled back, and the client refreshes the session to move its base forward. Body blobs are uploaded to S3 during the session; they become visible only when a commit references them.
+A read says which commit it answered from, and a listing also returns an opaque snapshot token. Like a transaction under snapshot isolation, a client that passes it back keeps reading the same state, and a commit on top of it is rolled back if someone else changed the same rows since. The answer to a commit is the snapshot with that commit added, so a writer sees its own commits and nothing of the others until it reads the newest state again. The server keeps nothing for a snapshot: there is nothing to open, close or clean up, and history keeps the state readable. Body blobs are uploaded before the commit. They wait for it for a day, and become visible only when a commit references them.
 
 ### Commit
 
 ```
-commit(session, preconditions[], updates[], message, idempotency_key)
+commit(snapshot, preconditions[], updates[], message, idempotency_key)
   → { commit: c50 }
   → 409 { error, entry, changed_at, base }
 ```
@@ -531,13 +531,13 @@ Updates: put (body and optional block map), set-properties, set-label, move, del
 
 ### Conflicts and isolation
 
-- Conflicts are reported immediately, never merged silently. A 409 names the entry, the session’s base and the commit that changed it. The writer still holds its own draft, refreshes its session and commits again. Keeping the refused updates on the server as a **rejected submission**, as Plan 9’s wikifs kept refused edits beside a page’s history, is a later item: a draft is the writer’s to keep.
-- By default the commit engine rolls a commit back when another session wrote, after the session’s base, a row the commit changes: an entry, a block’s text or citations, a relation or a name. The first committer wins and no update is lost; the session’s own earlier commits count only when they are not in the snapshot the writer read, so two agents sharing a session still see each other’s conflicts, and adding a relation does not change either entry, so writers linking to one hub entry never collide. Two writers that put the same page do collide; put-block, a later item, would let writers of different blocks avoid that. Writers can guard entries they only read with `entry-at` checks. These protect entry versions only. Concurrent changes to separate relations can still produce write skew.
+- Conflicts are reported immediately, never merged silently. A 409 names the entry, the writer’s base and the commit that changed it. The writer still holds its own draft, reads the entry again and commits on top of that. Keeping the refused updates on the server as a **rejected submission**, as Plan 9’s wikifs kept refused edits beside a page’s history, is a later item: a draft is the writer’s to keep.
+- By default the commit engine rolls a commit back when someone else wrote, after the writer’s base, a row the commit changes: an entry, a block’s text or citations, a relation or a name. The first committer wins and no update is lost; the writer’s own earlier commits count only when they are not in its snapshot, so two agents that share an account still see each other’s conflicts, and adding a relation does not change either entry, so writers linking to one hub entry never collide. Two writers that put the same page do collide; put-block, a later item, would let writers of different blocks avoid that. Writers can guard entries they only read with `entry-at` checks. These protect entry versions only. Concurrent changes to separate relations can still produce write skew.
 - Retries with the same idempotency key return the original result, so a timed-out agent can safely retry.
 
 ### Visibility
 
-A commit is durable once it commits; reads of the metadata show it at once, and search shows it once its index has applied it, and the client library sends the latest commit it has seen with every read, so a client’s reads never go back in time. Every read accepts `min_commit`, so a writer can read its own writes from any access protocol, waiting for slower projections if needed. There are no branches: workstreams share the tenant’s one history, isolated by sessions and given their own selections by entry queries. Review before a change lands is the upper layer’s workflow: it keeps the proposed updates, shows them to a reviewer, and commits them with `entry-at` checks on the versions the reviewer saw; if anything changed meanwhile, the commit is rolled back.
+A commit is durable once it commits; reads of the metadata show it at once, and search shows it once its index has applied it, and the client library sends the latest commit it has seen with every read, so a client’s reads never go back in time. Every read accepts `min_commit`, so a writer can read its own writes from any access protocol, waiting for slower projections if needed. There are no branches: workstreams share the tenant’s one history, isolated by snapshots and given their own selections by entry queries. Review before a change lands is the upper layer’s workflow: it keeps the proposed updates, shows them to a reviewer, and commits them with `entry-at` checks on the versions the reviewer saw; if anything changed meanwhile, the commit is rolled back.
 
 ## Read and query operations
 
@@ -570,7 +570,7 @@ When writes are available, replacement requires an ETag covering the ID, version
 
 ### MCP tools
 
-`describe`, `open_session`, `refresh_session`, `close_session`, `put_blob`, `resolve`, `search`, `read`, `read_blob`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured entry query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
+`describe`, `put_blob`, `resolve`, `search`, `read`, `read_blob`, `query`, `graph`, `history`, `lookup_quote`, `provenance`, `explain` (the plan for a structured entry query), `commit`, `capture`, and the file-tree calls `ls`, `read_file` and `write_file`. A `put` may carry a small body and its block map in the call itself (it is still stored as a blob) and a `cite` may carry a quote instead of a proposal, so an agent can write a cited page in one call. Writes, moves, deletes and citations are updates inside `commit`, so every change goes through the commit engine. The tools are generic: they expose TuskDB operations, not a fixed ingestion workflow.
 
 ### Search as infrastructure
 
@@ -688,25 +688,25 @@ Extracted properties are kept apart from properties that writers commit. When a 
 
 ### Idea 4: directories computed when opened → queries evaluated at a commit
 
-An SFS directory shows whatever the index holds at that moment. Each entry query uses the session snapshot or the latest applied commit outside a session. A prefix of `/@<commit>/` selects that commit explicitly.
+An SFS directory shows whatever the index holds at that moment. Each entry query uses the snapshot it is given, or else the latest applied commit. A prefix of `/@<commit>/` selects that commit explicitly.
 
 ```
 $ ls /@c43/entries/system:cited_source_id=src_9f/        # what cited the report in September
 northwind-battery-roadmap.md
 ```
 
-The listing cursor pins the snapshot, including the session’s own writes. A later file open checks membership again. To keep several operations on c43, use the same historical prefix throughout. Current permissions and redactions still apply. What the caller may no longer read is missing from the next page.
+The listing cursor pins the snapshot, including the reader’s own commits in it. A later file open checks membership again. To keep several operations on c43, use the same historical prefix throughout. Current permissions and redactions still apply. What the caller may no longer read is missing from the next page.
 
 One entry’s past is browsable the same way. `/history/northwind-energy/` lists one file per commit that changed that entry (`c44.md`, `c45.md`, …), each the entry as it stood after that commit. Plan 9’s wikifs served a wiki’s page history as directories in the same spirit; here the listing is computed from versioned rows, so it needs no copy of old pages and stays consistent with `/@<commit>/`.
 
-**A mount is a session.** Opening a directory in an SFS shows the index as it is at that moment, so two listings can disagree. A TuskDB mount holds one session, and every listing and file read is answered at that session’s base: its base commit plus its own commits. In `follow` mode the base moves forward between operations, so each answer is consistent in itself; holding one state across a long task needs `pinned` mode, which is a later item. Search folders are the one exception: the search indexes hold only the current state, so a search folder reports the commit it reflects instead of following the mount’s base. `/.tuskdb/session` names the session and its base.
+**A mount reads one snapshot.** Opening a directory in an SFS shows the index as it is at that moment, so two listings can disagree. A TuskDB mount holds one snapshot, and every listing and file read is answered from it: its base commit plus the mount’s own commits. In `follow` mode it moves forward between operations, so each answer is consistent in itself; holding one state across a long task needs `pinned` mode, which is a later item. Search folders are the one exception: the search indexes hold only the current state, so a search folder reports the commit it reflects instead of following the mount. `/.tuskdb/snapshot` names the commit.
 
 | Mount mode | The base moves | Use |
 | --- | --- | --- |
 | `follow` (default) | To the latest commit, whenever no file is open for writing | People, and agents that want current pages |
 | `pinned` (later) | Only when the client writes to `/.tuskdb/refresh`, or after a conflict | A long task that must read one consistent state |
 
-Each changed save is one commit by that session, and it carries `entry-at` for the version of the entry the file was last read at. So a save never overwrites a change the writer did not see, even when the session’s base moved on while the file was open in an editor. A conflict fails the close; the editor still holds the text. An editor’s temporary files are kept by the mount and never committed, and a save that changes nothing commits nothing. A change that must land in several entries at once uses the commit API.
+Each changed save is one commit, and it carries `entry-at` for the version of the entry the file was last read at. So a save never overwrites a change the writer did not see, even when the mount moved on while the file was open in an editor. A conflict fails the close; the editor still holds the text. An editor’s temporary files are kept by the mount and never committed, and a save that changes nothing commits nothing. A change that must land in several entries at once uses the commit API.
 
 ### Writing through the file system
 
@@ -741,7 +741,7 @@ The translation lives in the file protocol, not in the core: the commit engine s
 | Whole-file answers | Claims need passages | Blocks and anchors |
 | Inferring facts from file moves | A path can include computed citation status or several relation hops | Edit existing files by ID. Change classifications explicitly |
 | Content queries by exact word match | “solid state cells” and “solid-state battery” never meet | Search folders ranked by BM25 over tokenized text; matches by meaning through `search` with a query vector |
-| Directories that change within one listing | A long task reads a mix of states | A mount is a session, and each listing is a snapshot at its base; `pinned` mode (later) holds one snapshot for a long task |
+| Directories that change within one listing | A long task reads a mix of states | A mount reads one snapshot at a time; `pinned` mode (later) holds one snapshot for a long task |
 | An index that silently lags | Answers must be reproducible | Queries pinned to commits; history kept |
 
 Use `query` for distinct entries, `graph` for edges and intermediate nodes, and `search` for ranked matches. Only ranked text search uses `/search/`.
@@ -756,7 +756,7 @@ Grants apply to a tenant, or to one kind of entry with one access label, and eve
 | --- | --- | --- |
 | Principal | A person or a service | Bob; `ingest-agent` |
 | Credential | A key or token that narrows a principal’s rights: for each permission, the kinds it covers | One credential of `ingest-agent` lists `write` on Summary and Source, and `read` on every kind |
-| Session | One unit of work under one credential | Session `s-17` of `ingest-agent` |
+| Snapshot token | What a client has read, for its next read or commit | c42 plus its own c45 |
 
 An agent acting for Bob uses a credential of Bob’s that lists only what the agent needs. A permission the credential does not list is refused, and one it lists still reaches no further than Bob’s own grants, so the agent can never read or write more than Bob.
 
@@ -821,14 +821,14 @@ Each decision below trades simplicity for one of the requirements R1–R5. The t
 | Who extracts content from raw files | The upper layer. TuskDB stores raw bytes and the representations an extractor inserts, and never opens a raw file | Processors, a job queue and a processor registry inside TuskDB | Choosing and running extractors is management of content, not storage of it. Without them TuskDB holds no untrusted parser, and any tool in any language can supply the text |
 | Who computes embeddings | The upper layer computes and inserts them; TuskDB stores them and computes similarity, as a vector database does | An embedding model inside TuskDB | Choosing and running a model is management of content. Storing vectors and finding the nearest ones is storage and query, and doing it here lets permission filters run inside the search |
 | How provider features are used | S3 Vectors, S3 Metadata and similar only as projections | Building on them as the source of truth | Portability to R2, MinIO and GCS; projections can be rebuilt elsewhere |
-| Concurrency | Optimistic commits: lost updates prevented by default, checks on what was only read chosen by the writer | Locks; making every writer work serially, with `head-at` on every commit | Locks do not work across machines on S3; serial sessions would stall hundreds of agents, while commits themselves are short and apply one at a time per tenant; preconditions let each writer choose how strict to be (R2) |
+| Concurrency | Optimistic commits: lost updates prevented by default, checks on what was only read chosen by the writer | Locks; making every writer work serially, with `head-at` on every commit | Locks do not work across machines on S3; serial writers would stall hundreds of agents, while commits themselves are short and apply one at a time per tenant; preconditions let each writer choose how strict to be (R2) |
 | Citations | Created only by `cite`, which checks the quote | Free-text citations in frontmatter | An unchecked citation can point to text that does not exist (R1) |
 | Frontmatter on write | Read-only by default, patch on request | Read-write, where a missing key deletes | Agents rewriting a page would silently delete relations and citations |
 | Merges | A redirect for the merged ID, with its relations, aliases and slug moved in the same commit; undone by revert or unmerge | Rewriting the links inside page bodies | A wrong merge must be reversible (R3) |
 | Judging meaning | Left to writers; TuskDB emits events and statuses | An LLM inside TuskDB decides contradictions and merges | Keeps TuskDB predictable and auditable; any pipeline can be the judge |
 | Querying | One entry namespace with filters and traversal | Separate browse and query trees | Clients can refine any selection and save the member they opened. Graph reads retain edges and search ranks matches |
 
-**Why now.** Agents now run long sessions that update hundreds of pages. Content-addressed blobs need nothing from storage beyond get, put, delete and list, so the bytes can live in any S3-compatible store while a commodity transactional database provides the commit point. MCP gives agents one way to reach tools.
+**Why now.** Agents now run for hours and update hundreds of pages. Content-addressed blobs need nothing from storage beyond get, put, delete and list, so the bytes can live in any S3-compatible store while a commodity transactional database provides the commit point. MCP gives agents one way to reach tools.
 
 ## Related work and positioning
 
@@ -946,11 +946,11 @@ TuskDB’s side of every area is an interface and a record. The decisions about 
 | Area | In version 1 | Later, and what brings it in |
 | --- | --- | --- |
 | Deployment | A single binary; one metadata database for all tenants on SQLite (the default), DuckDB or PostgreSQL; blobs on the local file system or S3 | [Several servers](09%20TuskDB%20later%20several%20servers.md), when a deployment needs failover or read scaling |
-| Writing | Commits, sessions, conflict detection, idempotency; put with an optional block map, set-properties, set-label, move, delete, relations, aliases, merge, cite, uncite, put-representation, put-embeddings, revert, unmerge; `entry-at` and `absent` | put-block and remove-block, if the measured conflict rate on shared pages is high; rejected submissions; `head-at`; split |
+| Writing | Commits, snapshots, conflict detection, idempotency; put with an optional block map, set-properties, set-label, move, delete, relations, aliases, merge, cite, uncite, put-representation, put-embeddings, revert, unmerge; `entry-at` and `absent` | put-block and remove-block, if the measured conflict rate on shared pages is high; rejected submissions; `head-at`; split |
 | Citations | `cite` by quote or proposal, normalization, stale and dropped citations, re-anchoring with saved candidates, `upstream_changed` | Several matcher versions side by side; citing a block of another entry, so impact follows page-to-page derivation, if upper layers write pages from pages |
 | Sources | Capture with snapshots; `put-representation` for content the upper layer extracted | Reference-only capture |
 | Reading | read, resolve, entry queries with fields, counts, grouping, up to eight filters and four hops, history, provenance, the change feed, text search, registered embedding spaces and similarity search over inserted embeddings, graph reads to depth 4 as recursive queries | A graph engine, a query cache |
-| File system | The file tree over MCP and HTTP (`ls`, `read_file`, `write_file`) and as a mount; a session per mount, configurable layouts and editing through member paths, footnote citations, search folders, `/@<commit>/`, `/history/` | Pinned mounts; one commit over several files; the S3 gateway, read-only first |
+| File system | The file tree over MCP and HTTP (`ls`, `read_file`, `write_file`) and as a mount; one snapshot per mount, configurable layouts and editing through member paths, footnote citations, search folders, `/@<commit>/`, `/history/` | Pinned mounts; one commit over several files; the S3 gateway, read-only first |
 | Operations | Garbage collection; history truncation; one rate limit per tenant | Nothing planned |
 | Protocols | HTTP/JSON generated from the contracts, MCP, the file mount | The SQL endpoint; gRPC between servers and the Kafka copy of the feed ([Several servers](09%20TuskDB%20later%20several%20servers.md)) |
 | Access | Operator accounts that manage tenants without reading them; principals, scoped credentials, grants on tenants, and on kinds with a label, the current kind and label applied to every read | Grants on single entries |

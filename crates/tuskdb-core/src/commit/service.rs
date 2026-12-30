@@ -8,7 +8,7 @@ use tuskdb_common::anchoring::MATCHER;
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{
     AnchorId, Caller, CommitRef, ConflictKey, Deadline, EntryId, Name, Permission, RelationId,
-    RepresentationId, Seq, SessionId,
+    RepresentationId, Seq,
 };
 use tuskdb_contracts::v1::{CommitRequest, CommitResponse, ErrorKind};
 use tuskdb_security::auth::AccessReader;
@@ -45,9 +45,8 @@ pub struct Service<M, B, C, G> {
 /// Everything decided before the head lock is taken.
 struct Prepared {
     plan: Plan,
-    session: Option<SessionId>,
-    base: Seq,
-    seen_own: Vec<Seq>,
+    /// What the writer had read.
+    read: Token,
     preconditions: Vec<Condition>,
     contents: Vec<Stored>,
     /// Passages of citations, by the index of their update.
@@ -172,24 +171,11 @@ where
 
     async fn prepare(&self, caller: &Caller, plan: Plan, d: Deadline) -> Result<Prepared, Failure> {
         let tenant = caller.tenant;
-        let (session, base, seen_own) = match &plan.context {
-            Context::Session(id) => {
-                let row = self.store.session(caller, *id, d).await?;
-                (Some(*id), row.base, Vec::new())
-            }
-            Context::Base(at) => (
-                None,
-                position(&*self.store, tenant, *at, d)
-                    .await?
-                    .map_or(Seq(0), |at| at.seq),
-                Vec::new(),
-            ),
+        let read = match &plan.context {
+            Context::Base(at) => Token::at(position(&*self.store, tenant, *at, d).await?),
             Context::Snapshot(token) => {
-                let session = token.verify(&*self.store, caller, d).await?;
-                if session.is_some_and(|session| session.base != token.base) {
-                    return Err(moved());
-                }
-                (token.session, token.base, token.own.clone())
+                token.verify(&*self.store, caller, d).await?;
+                token.clone()
             }
         };
         let mut preconditions = Vec::with_capacity(plan.preconditions.len());
@@ -208,9 +194,7 @@ where
         let passages = self.find_passages(caller, &plan.updates, d).await?;
         Ok(Prepared {
             plan,
-            session,
-            base,
-            seen_own,
+            read,
             preconditions,
             contents,
             passages,
@@ -237,11 +221,6 @@ where
         if let Some(outcome) = prior {
             return Ok(replay(plan, &outcome));
         }
-        if let Some(id) = prepared.session
-            && tx.lock_session(caller, id).await?.base != prepared.base
-        {
-            return Err(moved());
-        }
         let rights = Rights::new(caller, access.as_ref());
         let catalog = tx.catalog().await?;
         let mut draft = Draft::new(&catalog, &rights);
@@ -255,7 +234,7 @@ where
                 key: plan.key.clone(),
                 request_hash: plan.hash,
                 commit: None,
-                base: prepared.base,
+                base: prepared.read.base,
                 results: results(plan, &targets),
             };
             let response = respond(plan, &outcome, Vec::new());
@@ -303,9 +282,9 @@ where
             });
         }
         apply(draft, prepared, &targets)?;
-        let changed = tx.changed_after(&scope.keys, prepared.base, &prepared.seen_own);
+        let changed = tx.changed_after(&scope.keys, prepared.read.base, &prepared.read.own);
         if let Some((key, at)) = changed.await?.into_iter().next() {
-            let failure = Failure::conflict(at.0, prepared.base.0);
+            let failure = Failure::conflict(at.0, prepared.read.base.0);
             return Err(match key {
                 ConflictKey::Entry(id) => failure.entry(id),
                 ConflictKey::Name(name) => failure.hint(name.as_str()),
@@ -334,9 +313,8 @@ where
         CommitRecord {
             principal: caller.principal.id,
             credential: caller.credential,
-            session: prepared.session,
-            base: prepared.base,
-            seen_own: prepared.seen_own.clone(),
+            base: prepared.read.base,
+            seen_own: prepared.read.own.clone(),
             catalog: catalog.version,
             created: self.clock.wall_time(),
             message: prepared.plan.message.clone(),
@@ -344,7 +322,7 @@ where
                 key: prepared.plan.key.clone(),
                 request_hash: prepared.plan.hash,
                 commit: Some(at),
-                base: prepared.base,
+                base: prepared.read.base,
                 results,
             },
         }
@@ -353,10 +331,6 @@ where
 
 fn taken(slug: &Name) -> Failure {
     Failure::from(ErrorKind::NameTaken).hint(slug.as_str())
-}
-
-fn moved() -> Failure {
-    Failure::from(ErrorKind::PreconditionFailed).hint("the session was refreshed meanwhile")
 }
 
 impl<'a> Scope<'a> {
@@ -832,24 +806,20 @@ fn respond(plan: &Plan, outcome: &StoredOutcome, warnings: Vec<String>) -> Commi
         anchors,
         representation_ids,
         warnings,
-        snapshot: outcome.commit.and_then(|at| following(plan, outcome, at)),
+        snapshot: outcome.commit.map(|at| following(plan, outcome, at)),
         ..CommitResponse::default()
     }
 }
 
-/// The request's snapshot plus the new commit. Without a session there is none.
-fn following(plan: &Plan, outcome: &StoredOutcome, at: CommitRef) -> Option<String> {
+/// What the writer has read now: the request's snapshot and the new commit.
+fn following(plan: &Plan, outcome: &StoredOutcome, at: CommitRef) -> String {
     let mut token = match &plan.context {
-        Context::Session(session) => Token {
-            session: Some(*session),
+        Context::Snapshot(token) => token.clone(),
+        Context::Base(_) => Token {
             base: outcome.base,
-            own: Vec::new(),
-            tip: None,
+            ..Token::at(None)
         },
-        Context::Snapshot(token) if token.session.is_some() => token.clone(),
-        Context::Snapshot(_) | Context::Base(_) => return None,
     };
-    token.own.push(at.seq);
-    token.tip = Some(at.id);
-    Some(token.encode())
+    token.add(at);
+    token.encode()
 }

@@ -11,7 +11,8 @@ use super::{Result, StoreError};
 pub enum Fault {
     /// A key or column constraint rejected a row, which validation should have caught.
     Constraint,
-    /// Another writer held the lock for the whole wait.
+    /// Another writer held the lock for the whole wait. DuckDB's writers wait in the pool.
+    #[cfg(any(feature = "sqlite", feature = "postgres"))]
     Busy,
     /// The statement was stopped, usually because its caller no longer waits.
     Interrupted,
@@ -27,6 +28,7 @@ pub fn report(driver: &str, fault: Fault, cause: &dyn std::fmt::Display) -> Stor
             tracing::error!(driver, %cause, "metadata constraint violated");
             StoreError::Constraint
         }
+        #[cfg(any(feature = "sqlite", feature = "postgres"))]
         Fault::Busy => {
             tracing::debug!(driver, %cause, "metadata writer lock unavailable");
             StoreError::Unavailable
@@ -181,7 +183,7 @@ pub mod sqlite {
     use crate::traits::StoreError;
 
     /// Metadata of all tenants in one SQLite file.
-    pub type SqliteStore<C, G> = Store<C, G, Connection>;
+    pub type SqliteStore<C> = Store<C, Connection>;
 
     bind!(Connection, rusqlite);
 
@@ -263,7 +265,7 @@ pub mod duckdb {
     use crate::traits::StoreError;
 
     /// Metadata of all tenants in one DuckDB file.
-    pub type DuckDbStore<C, G> = Store<C, G, Connection>;
+    pub type DuckDbStore<C> = Store<C, Connection>;
 
     /// The database instance that owns the file.
     pub type Source = Mutex<::duckdb::Connection>;

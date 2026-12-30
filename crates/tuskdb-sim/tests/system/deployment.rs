@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use tuskdb_blob::object::ObjectBlobs;
 use tuskdb_blob::stages::Verified;
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{Deadline, SessionId};
+use tuskdb_common::model::Deadline;
 use tuskdb_contracts::v1::{ErrorKind, PutBlobStart};
 use tuskdb_core::Metadata;
 use tuskdb_core::commit::{self, CommitLimits};
@@ -51,10 +51,6 @@ fn number() -> u64 {
 
 fn next_id() -> Uuid {
     Uuid::from_u128(number().into())
-}
-
-pub fn next_session() -> SessionId {
-    SessionId(next_id())
 }
 
 fn next_secret() -> Secret {
@@ -199,18 +195,6 @@ impl<M: Metadata> Deployment<M> {
                 let permit = Guard::default().admit(entrant, body)?;
                 encode(self.control.get_setting(permit, d).await)
             }
-            "open_session" => {
-                let permit = Guard::default().admit(entrant, body)?;
-                encode(self.commits.open_session(permit, d).await)
-            }
-            "refresh_session" => {
-                let permit = Guard::default().admit(entrant, body)?;
-                encode(self.commits.refresh_session(permit, d).await)
-            }
-            "close_session" => {
-                let permit = Guard::default().admit(entrant, body)?;
-                encode(self.commits.close_session(permit, d).await)
-            }
             "capture" => {
                 let permit = commit::capture_guard(limits).admit(entrant, body)?;
                 encode(self.commits.capture(permit, d).await)
@@ -251,12 +235,10 @@ impl<M: Metadata> Deployment<M> {
     pub async fn put_blob(
         &self,
         key: &str,
-        session: &str,
         (stated, size): (&[u8], usize),
         bytes: &[u8],
     ) -> Result<Value, Refused> {
         let start = PutBlobStart {
-            session: session.to_owned(),
             sha256: address(stated),
             size: size as u64,
         };
@@ -271,10 +253,8 @@ impl<M: Metadata> Deployment<M> {
     }
 
     /// Upload bytes and return the ID that names them.
-    pub async fn upload(&self, key: &str, session: &str, bytes: &[u8]) -> String {
-        let stored = self
-            .put_blob(key, session, (bytes, bytes.len()), bytes)
-            .await;
+    pub async fn upload(&self, key: &str, bytes: &[u8]) -> String {
+        let stored = self.put_blob(key, (bytes, bytes.len()), bytes).await;
         let stored = stored.expect("upload");
         stored["upload"].as_str().expect("upload ID").to_owned()
     }

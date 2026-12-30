@@ -22,14 +22,14 @@ use tuskdb_common::model::{
     RepresentationId, Scopes, Seq, Snapshot, TenantId, UploadId,
 };
 use tuskdb_contracts::v1::{
-    CloseSessionRequest, CommitRequest, CommitResponse, ErrorKind, OpenSessionRequest,
-    PutBlobStart, RefreshSessionRequest, SubscribeResponse,
+    CommitRequest, CommitResponse, ErrorKind, PutBlobStart, SubscribeResponse,
 };
 use tuskdb_core::Metadata;
 use tuskdb_core::commit::{self, CommitLimits, Service};
 use tuskdb_core::failure::Failure;
 use tuskdb_core::guard::{Gate, Guard, Permit, RateLimit, Request};
 use tuskdb_core::query::{self, QueryLimits};
+use tuskdb_core::snapshot::Token;
 use tuskdb_security::auth::{ApiKeys, Credential, issue};
 use tuskdb_security::policy::{Account, Fingerprint, Grant, IssuedCredential, Target};
 use tuskdb_sim::{SimClock, blobs, metadata};
@@ -377,7 +377,6 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
         let record = CommitRecord {
             principal: author.principal.id,
             credential: author.credential,
-            session: None,
             base: head,
             seen_own: vec![],
             catalog: tx.catalog().await.expect("catalog").version,
@@ -427,22 +426,6 @@ impl<M: Metadata, B: BlobStore> World<M, B> {
     async fn head(&self) -> u64 {
         let head = self.store.applied_head(TENANT, self.deadline()).await;
         head.expect("head").map_or(0, |at| at.seq.0)
-    }
-
-    async fn session(&self, id: u128, seconds: i64) -> String {
-        let request = json!({"ttl": format!("{seconds}s")});
-        let permit = self.permit(id, Guard::default(), request).await;
-        let opened = self.service.open_session(permit, self.deadline()).await;
-        opened.expect("session").session
-    }
-
-    async fn refresh(&self, id: u128, session: &str) -> Result<Option<u64>, Failure> {
-        let session = session.to_owned();
-        let permit = self
-            .permit(id, Guard::default(), RefreshSessionRequest { session })
-            .await;
-        let refreshed = self.service.refresh_session(permit, self.deadline()).await;
-        refreshed.map(|response| response.base.map(|base| base.seq))
     }
 
     async fn entry(&self, id: &str) -> Entry {
@@ -515,7 +498,9 @@ async fn one_commit_applies_its_updates_in_order() {
     ]);
     let made = world.update(EDITOR, 0, updates).await.expect("commit");
     assert_eq!(made.commit.as_ref().map(|at| at.seq), Some(2));
-    assert_eq!(made.snapshot, None);
+    // It did not follow the base directly, so the writer has not seen commit 1.
+    let read = Token::decode(&made.snapshot.expect("snapshot")).expect("token");
+    assert_eq!((read.base, read.own), (Seq(0), vec![Seq(2)]));
     assert_eq!(
         made.assigned_ids,
         ["northwind", "empty"].map(|slug| made.entries[slug].clone())
@@ -567,22 +552,15 @@ async fn one_commit_applies_its_updates_in_order() {
 #[tokio::test(start_paused = true)]
 async fn a_retry_returns_the_first_result() {
     let world = world().await;
-    let session = world.session(EDITOR, 60).await;
     let request =
-        |slug: &str| json!({"session": session, "idempotency_key": "w-1", "updates": create(slug)});
+        |slug: &str| json!({"base": {"seq": 1}, "idempotency_key": "w-1", "updates": create(slug)});
     let first = world.commit(EDITOR, request("page")).await.expect("commit");
     assert!(first.snapshot.is_some());
-    // Later commits, a refresh and the end of the session do not change the answer.
+    // Later commits do not change the answer.
     world
         .update(EDITOR, 2, create("other"))
         .await
         .expect("commit");
-    assert_eq!(world.refresh(EDITOR, &session).await, Ok(Some(3)));
-    assert_eq!(
-        world.commit(EDITOR, request("page")).await,
-        Ok(first.clone())
-    );
-    tokio::time::sleep(Duration::from_secs(61)).await;
     assert_eq!(world.commit(EDITOR, request("page")).await, Ok(first));
     assert_eq!(world.head().await, 3);
     let changed = world.commit(EDITOR, request("changed")).await;
@@ -610,33 +588,25 @@ async fn the_second_writer_of_an_entry_is_refused() {
     let made = world.update(EDITOR, 1, create("page")).await.expect("page");
     let id = &made.entries["page"];
     let edit = |year: u64| json!([{"set_properties": {"entry": {"name": "page"}, "patch": {"year": year}}}]);
-    let [first, second] = [
-        world.session(EDITOR, 60).await,
-        world.session(EDITOR, 60).await,
-    ];
+    let read_at = |seq: u64| json!({"base": {"seq": seq}});
     let write = async |context: Value, updates: Value| {
         let mut request = context;
         request["idempotency_key"] = next_id().to_string().into();
         request["updates"] = updates;
         world.commit(EDITOR, request).await
     };
-    let won = write(json!({"session": first}), edit(1))
-        .await
-        .expect("winner");
-    let lost = write(json!({"session": second}), edit(2))
-        .await
-        .expect_err("loser");
+    let won = write(read_at(2), edit(1)).await.expect("winner");
+    let lost = write(read_at(2), edit(2)).await.expect_err("loser");
     let detail = lost.detail();
     assert_eq!(lost.kind(), ErrorKind::WriteConflict);
     assert_eq!(detail.entry.as_ref(), Some(id));
     assert_eq!((detail.changed_at, detail.base), (Some(3), Some(2)));
 
-    assert_eq!(world.refresh(EDITOR, &second).await, Ok(Some(3)));
-    write(json!({"session": second}), edit(2))
+    write(read_at(3), edit(2))
         .await
-        .expect("after refresh");
+        .expect("after reading again");
 
-    // The first session has seen its own commit, but not the one of the second.
+    // The first writer has seen its own commit, but not the one of the second.
     let stale = write(json!({"snapshot": won.snapshot}), edit(3)).await;
     assert_eq!(
         stale.expect_err("unseen commit").detail().changed_at,
@@ -648,7 +618,6 @@ async fn the_second_writer_of_an_entry_is_refused() {
 #[tokio::test(start_paused = true)]
 async fn a_snapshot_carries_the_own_commits_its_writer_saw() {
     let world = world().await;
-    let session = world.session(EDITOR, 60).await;
     let edit = |context: Value, year: u64| {
         let mut request = context;
         request["idempotency_key"] = year.to_string().into();
@@ -656,43 +625,40 @@ async fn a_snapshot_carries_the_own_commits_its_writer_saw() {
             json!([{"set_properties": {"entry": {"name": "page"}, "patch": {"year": year}}}]);
         world.commit(EDITOR, request)
     };
-    let start = json!({"session": session, "idempotency_key": "0", "updates": create("page")});
+    let start = json!({"base": {"seq": 1}, "idempotency_key": "0", "updates": create("page")});
     let made = world.commit(EDITOR, start).await.expect("create");
-    // The bare session says nothing about having read the first commit.
-    let blind = edit(json!({"session": session}), 1).await;
-    assert_eq!(kind(blind), ErrorKind::WriteConflict);
+    // Someone commits something else in between, which the writer never sees.
+    let other = json!({"base": {"seq": 2}, "idempotency_key": "other", "updates":
+        [{"put": {"slug": "other", "kind": "Page", "access_label": "public"}}]});
+    world.commit(GUEST, other).await.expect("other page");
     let second = edit(json!({"snapshot": made.snapshot}), 2)
         .await
         .expect("second");
     let third = edit(json!({"snapshot": second.snapshot}), 3)
         .await
         .expect("third");
-    let stale = edit(json!({"snapshot": second.snapshot}), 4).await;
-    assert_eq!(kind(stale), ErrorKind::WriteConflict);
+    for stale in [
+        json!({"snapshot": second.snapshot}),
+        json!({"base": {"seq": 3}}),
+    ] {
+        let stale = edit(stale, 4).await;
+        assert_eq!(kind(stale), ErrorKind::WriteConflict);
+    }
 
     let forged = edit(json!({"snapshot": "bm9wZQ"}), 5).await;
     assert_eq!(kind(forged), ErrorKind::InvalidCursor);
+    // Claiming to have made the other commit would hide a conflict with it.
+    let mut claimed = Token::decode(&third.snapshot.clone().expect("snapshot")).expect("token");
+    assert_eq!(claimed.own, [Seq(4), Seq(5)]);
+    claimed.own.insert(0, Seq(3));
+    let forged = edit(json!({"snapshot": claimed.encode()}), 5).await;
+    assert_eq!(kind(forged), ErrorKind::PermissionDenied);
     let request =
         json!({"snapshot": third.snapshot, "idempotency_key": "x", "updates": create("x")});
     assert_eq!(
         kind(world.commit(GUEST, request).await),
         ErrorKind::PermissionDenied
     );
-
-    world.refresh(EDITOR, &session).await.expect("refresh");
-    let moved = edit(json!({"snapshot": third.snapshot}), 6).await;
-    assert_eq!(kind(moved), ErrorKind::PreconditionFailed);
-    let close = CloseSessionRequest {
-        session: session.clone(),
-    };
-    let permit = world.permit(EDITOR, Guard::default(), close).await;
-    world
-        .service
-        .close_session(permit, world.deadline())
-        .await
-        .expect("close");
-    let closed = edit(json!({"session": session}), 7).await;
-    assert_eq!(kind(closed), ErrorKind::SessionExpired);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1035,13 +1001,12 @@ async fn concurrent_increments_are_never_lost() {
     let made = world.update(EDITOR, 1, create("page")).await.expect("page");
     let id = &made.entries["page"];
     let increment = async || {
-        let session = world.session(EDITOR, 60).await;
         for _ in 0..3 {
             loop {
-                world.refresh(EDITOR, &session).await.expect("refresh");
+                let base = world.head().await;
                 let year = world.entry(id).await.properties.get("year").cloned();
                 let next = year.and_then(|year| year.as_u64()).unwrap_or(0) + 1;
-                let write = json!({"session": session, "idempotency_key": next_id().to_string(),
+                let write = json!({"base": {"seq": base}, "idempotency_key": next_id().to_string(),
                     "updates": [{"set_properties": {"entry": {"entry_id": id},
                         "patch": {"year": next}}}]});
                 match world.commit(EDITOR, write).await {
@@ -1790,31 +1755,35 @@ async fn random_writers_conflict_exactly_when_they_missed_a_change() {
     let world = world().await;
     let slugs = ["a", "b", "c"];
     world.update(EDITOR, 1, pages(&slugs)).await.expect("pages");
-    let mut sessions = Vec::new();
-    for _ in 0..3 {
-        sessions.push((world.session(EDITOR, 3_600).await, 2));
-    }
+    // What each writer sends, and what that says it has read: a base and own commits.
+    let start = (json!({"base": {"seq": 2}}), 2, BTreeSet::new());
+    let mut writers = vec![start; 3];
     let mut changed = [2; 3];
     let mut next = random(11);
     let mut conflicts = 0;
     for step in 0..80_u32 {
-        let (session, base) = &mut sessions[next(3)];
+        let writer = &mut writers[next(3)];
         if next(4) == 0 {
-            let head = world.refresh(EDITOR, session).await.expect("refresh");
-            *base = head.expect("position");
+            let head = world.head().await;
+            *writer = (json!({"base": {"seq": head}}), head, BTreeSet::new());
             continue;
         }
+        let (context, base, own) = writer;
         // One or two pages in one commit: a conflict on either refuses both.
         let written: BTreeSet<_> = (0..=next(2)).map(|_| next(3)).collect();
         let edit = |page: &usize| json!({"set_properties": {"entry": {"name": slugs[*page]}, "patch": {"year": step}}});
         let updates: Value = written.iter().map(edit).collect();
-        let request = json!({"session": session, "idempotency_key": step.to_string(),
-            "updates": updates});
-        let missed = written.iter().any(|page| changed[*page] > *base);
+        let mut request = context.clone();
+        request["idempotency_key"] = step.to_string().into();
+        request["updates"] = updates;
+        let missed = |page: &usize| changed[*page] > *base && !own.contains(&changed[*page]);
+        let missed = written.iter().any(missed);
         match world.commit(EDITOR, request).await {
             Ok(made) => {
                 assert!(!missed, "step {step} overwrote an unseen change");
                 let seq = made.commit.expect("commit").seq;
+                *context = json!({"snapshot": made.snapshot});
+                own.insert(seq);
                 written.iter().for_each(|page| changed[*page] = seq);
             }
             Err(refused) => {
@@ -1984,11 +1953,9 @@ async fn random_creations_never_share_a_name() {
 #[tokio::test(start_paused = true)]
 async fn a_misstated_upload_does_not_block_the_right_one() {
     let world = world().await;
-    let session = world.session(EDITOR, 60).await;
     let body = b"the right bytes";
     let put = async |size: usize| {
         let start = PutBlobStart {
-            session: session.clone(),
             sha256: format!("sha256:{}", hex(&Sha256::digest(body))),
             size: size as u64,
         };
@@ -2074,10 +2041,8 @@ async fn uploaded_files_are_looked_up_together() {
 #[tokio::test(start_paused = true)]
 async fn an_upload_needs_a_current_grant() {
     let world = world().await;
-    let session = world.session(EDITOR, 60).await;
     let body = b"late bytes";
     let start = PutBlobStart {
-        session,
         sha256: format!("sha256:{}", hex(&Sha256::digest(body))),
         size: body.len() as u64,
     };
@@ -2157,39 +2122,31 @@ async fn a_search_for_quotes_ends_at_the_deadline() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_session_that_cannot_be_is_refused_plainly() {
+async fn an_upload_waits_for_a_day() {
     let world = world().await;
-    for session in ["s-17", &Uuid::from_u128(5).to_string()] {
-        let request =
-            json!({"session": session, "idempotency_key": "x", "updates": create("page")});
-        assert_eq!(
-            kind(world.commit(EDITOR, request).await),
-            ErrorKind::SessionExpired
-        );
-        assert_eq!(
-            kind(world.refresh(EDITOR, session).await),
-            ErrorKind::SessionExpired
-        );
-    }
-    let open = async |seconds: u64| {
-        let ttl = Duration::from_secs(seconds).into();
-        let request = OpenSessionRequest { ttl: Some(ttl) };
-        let permit = world.permit(EDITOR, Guard::default(), request).await;
-        world.service.open_session(permit, world.deadline()).await
+    let body = b"bytes that nobody names";
+    let start = PutBlobStart {
+        sha256: format!("sha256:{}", hex(&Sha256::digest(body))),
+        size: body.len() as u64,
     };
-    // The longest one ends with the year 9999, and its answer can be written as JSON.
-    let last = 253_402_300_799 - 1;
-    let opened = open(last).await.expect("a long session");
-    let expires = serde_json::to_value(&opened).expect("JSON")["expires_at"].take();
-    assert!(
-        expires
-            .as_str()
-            .is_some_and(|text| text.starts_with("9999-")),
-        "{expires}"
-    );
-    for seconds in [last + 10, u64::MAX >> 1] {
-        assert_eq!(kind(open(seconds).await), ErrorKind::InvalidUpdate);
-    }
+    let permit = world.permit(EDITOR, commit::upload_guard(), start).await;
+    let stream = tuskdb_blob::traits::bytes(body.to_vec());
+    let stored = world.service.put_blob(permit, stream, world.deadline());
+    let held = stored.await.expect("upload").held_until.expect("time");
+    assert_eq!(held.seconds, 24 * 3_600);
+
+    let key = BlobKey {
+        tenant: TENANT,
+        sha256: Sha256::digest(body).into(),
+    };
+    let claim = async || {
+        let lease = Duration::from_secs(60);
+        world.store.claim_blob(key, lease, world.deadline()).await
+    };
+    tokio::time::sleep(Duration::from_secs(24 * 3_600 - 1)).await;
+    assert_eq!(claim().await, Ok(false));
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(claim().await, Ok(true));
 }
 
 #[tokio::test(start_paused = true)]

@@ -14,7 +14,7 @@ use tuskdb_files::path::Codec;
 
 use crate::audit;
 use crate::deployment::Deployment;
-use crate::scenario::{Cast, a_tenant_is_set_up, base64, once, open_session, text, write};
+use crate::scenario::{Cast, a_tenant_is_set_up, base64, once, text, write};
 
 const PARTNERS: &str = "/entries/energy/batteries/works_with=northwind-energy/";
 
@@ -431,16 +431,13 @@ async fn sources_are_found_by_what_was_extracted(shell: &Shell<'_, impl Metadata
     ]});
     let captured = tusk.call(&cast.connector, "capture", once(files)).await;
     let captured = captured.expect("two files");
-    let session = open_session(tusk, &cast.extractor).await;
     let mut made = Vec::new();
     for (file, extracted) in [
         (0, json!({"author": "Northwind", "year": 2026})),
         (1, json!({"from": "cto@northwind.com"})),
     ] {
         let body = extracted.to_string();
-        let body = tusk
-            .upload(&cast.extractor, &session, body.as_bytes())
-            .await;
+        let body = tusk.upload(&cast.extractor, body.as_bytes()).await;
         made.push(json!({"put_representation": {
             "revision": captured["files"][file]["revision"], "producer": "transducer",
             "producer_version": "1", "config_hash": "0", "text": body, "extracted": extracted}}));

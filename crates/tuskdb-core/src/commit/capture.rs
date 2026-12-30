@@ -276,7 +276,6 @@ where
         let record = CommitRecord {
             principal: caller.principal.id,
             credential: caller.credential,
-            session: None,
             base: head,
             seen_own: Vec::new(),
             catalog: catalog.version,

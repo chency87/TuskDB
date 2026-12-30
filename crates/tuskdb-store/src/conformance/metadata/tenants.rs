@@ -2,7 +2,6 @@
 //! IDs, idempotency keys and consumer names. Every read sees only its own tenant.
 
 use std::sync::Arc;
-use std::time::Duration;
 
 use tuskdb_common::clock::Clock;
 use tuskdb_common::model::{Caller, ConflictKey, Deadline, Name, Seq, Snapshot, TenantId};
@@ -14,7 +13,7 @@ use crate::model::{
     CatalogVersion, Entry, EntryRef, PageRequest, Row, RowChange, StoredOutcome, Tenant,
     TenantState, VersionedRow,
 };
-use crate::traits::{CommitTx, Read, StoreError};
+use crate::traits::{CommitTx, Read};
 
 use super::{
     AUTHOR, CREDENTIAL, PAGE, Provider, SOURCE, access, at, caller, catalog, direct, end, name,
@@ -96,14 +95,6 @@ pub async fn check_tenants(store: &impl Provider, clock: &impl Clock) {
     }
     let left = [put(Row::Entry(marked(LEFT))), put(Row::Alias(only(), PAGE))];
     commit(store, LEFT, 3, &left, d).await;
-    let session = store
-        .open_session(&member(LEFT), Duration::from_secs(60), d)
-        .await
-        .expect("left session");
-    assert_eq!(
-        store.session(&member(RIGHT), session.id, d).await,
-        Err(StoreError::SessionExpired)
-    );
     let consumer = ConsumerName(name("index"));
     for (tenant, position) in [(LEFT, 3), (RIGHT, 1)] {
         assert_eq!(
@@ -202,7 +193,6 @@ pub(super) async fn lifecycle(store: &impl Provider, d: Deadline) {
         snapshot: &snapshot,
         caller: &member(MANAGED),
     };
-    let mut lease = None;
     for state in [
         TenantState::Active,
         TenantState::Suspended,
@@ -234,19 +224,6 @@ pub(super) async fn lifecycle(store: &impl Provider, d: Deadline) {
 
         let row = store.access(MANAGED, AUTHOR, CREDENTIAL, d).await;
         assert_eq!(row, Ok(open.then(access)));
-        let hour = Duration::from_secs(3_600);
-        let opened = store.open_session(read.caller, hour, d).await;
-        assert_eq!(
-            opened.as_ref().err(),
-            (!open).then_some(&StoreError::Denied)
-        );
-        lease = lease.or(opened.ok());
-        let id = lease
-            .as_ref()
-            .expect("opened while the tenant was active")
-            .id;
-        let moved = store.refresh_session(read.caller, id, d).await;
-        assert_eq!(moved.err(), (!open).then_some(StoreError::Denied));
         let entry = store.entry(read, PAGE, d).await;
         assert_eq!(entry.map(|entry| entry.is_some()).unwrap_or(false), open);
         let mut tx = store.begin(MANAGED, d).await.expect("begin");
@@ -292,11 +269,6 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
     const COUNTED: TenantId = TenantId(Uuid::from_u128(37));
     let caller = member(COUNTED);
     commit(store, COUNTED, 1, &setup(), d).await;
-    let lease = Duration::from_secs(60);
-    let session = store
-        .open_session(&caller, lease, d)
-        .await
-        .expect("session");
     let early = Entry {
         id: SOURCE,
         slug: name("early"),
@@ -307,12 +279,10 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
         next.version = CatalogVersion(n);
         let mut tx = store.begin(COUNTED, d).await.expect("begin");
         assert_eq!(tx.lock_head().await, Ok(Seq(n - 1)));
-        tx.lock_session(&caller, session.id).await.expect("session");
         let mut record = record(n);
         record.catalog = tx.catalog().await.expect("catalog").version;
         assert_eq!(record.catalog, CatalogVersion(n - 1));
-        record.session = Some(session.id);
-        record.base = session.base;
+        record.base = Seq(1);
         record.seen_own = (2..n).map(Seq).collect();
         let mut changes = vec![
             RowChange::Catalog(Arc::new(next)),
@@ -325,8 +295,8 @@ pub(super) async fn positions_are_numbers(store: &impl Provider, d: Deadline) {
     }
     let latest = store.catalog(COUNTED, d).await.expect("catalog");
     assert_eq!(latest.version, CatalogVersion(12));
-    let own = store.own_commits(COUNTED, session.id, Seq(1), d).await;
-    assert_eq!(own, Ok((2..=12).map(Seq).collect()));
+    let own: Vec<_> = (2..=12).map(Seq).collect();
+    assert_eq!(store.wrote(&caller, &own, d).await, Ok(true));
     // Commits 4 to 9 lie between the own ones, but this reader has not seen them.
     let seen = Snapshot {
         tenant: COUNTED,

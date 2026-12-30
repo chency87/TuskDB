@@ -1,19 +1,17 @@
 //! The parts of a deployment on a simulated clock, for tests that need hours or weeks to
-//! pass. Tokio's paused clock drives timers, lease expiry and retention together. Everything
+//! pass. Tokio's paused clock drives timers and stored times together. Everything
 //! else is what a deployment runs: SQLite, blobs in a local directory and API keys.
 
 use std::num::NonZeroUsize;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use tuskdb_blob::object::{InvalidLocation, ObjectBlobs};
 use tuskdb_blob::stages::Verified;
 use tuskdb_common::clock::Clock;
-use tuskdb_common::model::{Deadline, SessionId};
+use tuskdb_common::model::Deadline;
 use tuskdb_store::sqlite::SqliteStore;
 use tuskdb_store::traits::StoreError;
-use uuid::Uuid;
 
 /// A timeline whose absolute origin is supplied by the simulation.
 #[derive(Clone, Copy, Debug)]
@@ -52,20 +50,14 @@ const POOL_SIZE: NonZeroUsize = NonZeroUsize::new(8).expect("nonzero pool size")
 const WRITER_WAIT: Duration = Duration::from_secs(10);
 
 /// Create metadata for one run in a single SQLite file under `root`, which should be a
-/// fresh directory. Session IDs are deterministic.
+/// fresh directory.
 ///
 /// # Errors
 ///
 /// Returns Unavailable if `root` cannot be used.
-pub async fn metadata(
-    root: &Path,
-    clock: SimClock,
-) -> Result<SqliteStore<SimClock, impl Fn() -> SessionId + Send + Sync + 'static + use<>>, StoreError>
-{
-    let ids = AtomicU64::new(1);
-    let next = move || SessionId(Uuid::from_u128(ids.fetch_add(1, Ordering::Relaxed).into()));
+pub async fn metadata(root: &Path, clock: SimClock) -> Result<SqliteStore<SimClock>, StoreError> {
     let path = root.join("metadata.sqlite");
-    SqliteStore::open(path, clock, next, POOL_SIZE, WRITER_WAIT).await
+    SqliteStore::open(path, clock, POOL_SIZE, WRITER_WAIT).await
 }
 
 /// Open the blobs of one run in a directory under `root`, with digest verification.

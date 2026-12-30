@@ -1,5 +1,5 @@
-//! Large uploads. The bytes are tied to a session and mean nothing until a commit or a
-//! capture names them.
+//! Large uploads. The bytes mean nothing until a commit or a capture names them, and are kept
+//! for a while to wait for it.
 
 use tuskdb_blob::traits::{BlobError, BlobStore, ByteStream};
 use tuskdb_common::clock::Clock;
@@ -12,7 +12,7 @@ use super::service::{Service, authorize};
 use crate::Metadata;
 use crate::failure::{Failure, Reply};
 use crate::guard::Permit;
-use crate::wire::{address, invalid, session, sha256};
+use crate::wire::{address, invalid, sha256, timestamp};
 
 impl<M: Metadata, B: BlobStore, C: Clock, G> Service<M, B, C, G>
 where
@@ -24,16 +24,15 @@ where
     ///
     /// # Arguments
     ///
-    /// * `permit` - The first frame: a session, and the hash and size of all bytes.
+    /// * `permit` - The first frame: the hash and size of all bytes.
     /// * `body` - The bytes of the other frames.
     /// * `d` - The request's deadline.
     ///
     /// # Errors
     ///
     /// Returns PermissionDenied for a caller whose grants let it neither write nor add
-    /// representations, InvalidUpdate if the bytes are not those the first frame named, and
-    /// SessionExpired for a session that is over. An upload that fails leaves nothing
-    /// readable.
+    /// representations, and InvalidUpdate if the bytes are not those the first frame named. An
+    /// upload that fails leaves nothing readable.
     pub fn put_blob(
         &self,
         permit: Permit<PutBlobStart>,
@@ -51,11 +50,10 @@ where
                 tenant: caller.tenant,
                 sha256: sha256(&start.sha256)?,
             };
-            let session = session(&start.session)?;
-            let session = self.store.session(&caller, session, d).await?;
+            let until = self.clock.wall_time() + self.limits.upload_hold;
             let size = start.size;
             let id = UploadId((self.ids)());
-            let id = self.store.hold_upload(key, id, session.expires, d).await;
+            let id = self.store.hold_upload(key, id, until, d).await;
             let id = id.map_err(held)?;
             let stored = self.blobs.put_if_absent(&key, body, size, d).await;
             stored.map_err(|error| match error {
@@ -68,6 +66,7 @@ where
                 sha256: address(&key.sha256),
                 size,
                 upload: id.0.to_string(),
+                held_until: Some(timestamp(until)?),
             })
         }
     }

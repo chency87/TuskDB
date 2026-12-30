@@ -3,31 +3,12 @@ syntax = "proto3";
 package tuskdb.v1;
 
 import "google/api/annotations.proto";
-import "google/protobuf/duration.proto";
 import "google/protobuf/struct.proto";
 import "google/protobuf/timestamp.proto";
 import "tuskdb/v1/types.proto";
 
 // Tenant and principal come from the authenticated transport.
 service CommitService {
-  rpc OpenSession(OpenSessionRequest) returns (OpenSessionResponse) {
-    option (google.api.http) = {
-      post: "/v1/open_session"
-      body: "*"
-    };
-  }
-  rpc RefreshSession(RefreshSessionRequest) returns (RefreshSessionResponse) {
-    option (google.api.http) = {
-      post: "/v1/refresh_session"
-      body: "*"
-    };
-  }
-  rpc CloseSession(CloseSessionRequest) returns (CloseSessionResponse) {
-    option (google.api.http) = {
-      post: "/v1/close_session"
-      body: "*"
-    };
-  }
   rpc PutBlob(stream PutBlobRequest) returns (PutBlobResponse) {
     option (google.api.http) = {
       post: "/v1/put_blob"
@@ -48,35 +29,13 @@ service CommitService {
   }
 }
 
-message OpenSessionRequest {
-  google.protobuf.Duration ttl = 1;
-}
-
-message OpenSessionResponse {
-  string session = 1;
-  CommitRef base = 2;
-  google.protobuf.Timestamp expires_at = 3;
-}
-
-message RefreshSessionRequest {
-  string session = 1;
-}
-
-message RefreshSessionResponse {
-  CommitRef base = 1;
-}
-
-message CloseSessionRequest {
-  string session = 1;
-}
-
-message CloseSessionResponse {}
-
 message CommitRequest {
+  reserved 1;
+  reserved "session";
+  // What the writer had read. A commit that changed the same things since then conflicts.
   oneof context {
-    string session = 1;
     CommitSelector base = 2;
-    // The opaque snapshot the writer read: its session, base and exact own commits.
+    // An opaque snapshot: a base, and the writer's own commits after it.
     string snapshot = 7;
   }
   repeated Precondition preconditions = 3;
@@ -177,9 +136,9 @@ message CommitResponse {
   repeated UnmergeResult unmerged = 9;
 }
 
-// The session holds the bytes until it expires or a commit names them.
 message PutBlobStart {
-  string session = 1;
+  reserved 1;
+  reserved "session";
   // Hash and size of the whole upload. An upload that differs is refused.
   string sha256 = 2;
   uint64 size = 3;
@@ -197,6 +156,9 @@ message PutBlobResponse {
   // Names these bytes in a commit or a capture. A hash never does, because a reader who
   // lost access may still know it.
   string upload = 3;
+  // The bytes are kept at least this long for a commit or a capture to name them, and for
+  // good once one does. Uploading them again extends the time.
+  google.protobuf.Timestamp held_until = 4;
 }
 
 message CaptureFile {

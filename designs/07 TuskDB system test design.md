@@ -53,7 +53,7 @@ Read the figure top down: the test driver acts as the upper layer, writes go thr
 | --- | --- | --- |
 | W1 Capture and representation | Raw bytes become a source revision; an extractor in the upper layer inserts the text it extracted | Commit engine, storage, feed, query service |
 | W2 Write and cite | An agent writes a page and cites a checked span of a source | Query service (lookup\_quote), commit engine, projections |
-| W3 Concurrent writers | Sessions race on the same entries; conflicts roll back; retries are idempotent | Commit engine, metadata DB |
+| W3 Concurrent writers | Writers race on the same entries; conflicts roll back; retries are idempotent | Commit engine, metadata DB |
 | W4 Source update and impact | A new revision re-anchors citations and flags blocks whose anchors no longer match exactly | Re-anchoring worker, feed, commit engine |
 | W5 Identity | Aliases, merge as redirect, revert, cycle and strong-relation rules | Commit engine |
 | W6 Read paths agree | File paths and entry queries agree at one snapshot. History uses the requested commit and search reports index progress. All enforce current access. File saves use the commit engine | Query service, policy, projections, file adapters, commit engine |
@@ -105,7 +105,7 @@ Each invariant has a checker that reads the stores and returns violations; an em
 | --- | --- | --- |
 | I1 Referenced blobs exist | Collect every blob hash a committed row names (entry bodies, snapshot revisions, representation inputs, outputs and layouts), except blobs retired by an erasure, body blobs of redacted versions, and raw blobs of reference-only revisions, which are never stored, and check each object exists in storage, (later: or in ops.blob\_inline for an inline blob) | Any named blob is missing |
 | I2 Change feed complete and ordered | Verify a continuous sequence from 1 to the tenant head and one outbox row per retained commit. Replay with retries and compare applied commit IDs after deduplication | Gap, missing logical item, duplicate effect or out-of-order application |
-| I3 Head moves only through valid commits | Elle on the recorded history; plus the write-conflict query below | A lost update, or a commit that changed an entry another session changed after its base |
+| I3 Head moves only through valid commits | Elle on the recorded history; plus the write-conflict query below | A lost update, or a commit on top of a change that its writer had not read |
 | I4 Citations true when made | Recheck each unredacted anchor against its representation with the recorded matcher. For each unredacted entry version, independently validate its map, slice the body and recompute normalized hashes. Compare each edge against the map at the same commit. | Quote mismatch, invalid range or hash, current edge without a matching block, stale edge without a differing hash or dropped edge with a mapped ID |
 | I5 Names unambiguous | Live slugs and aliases are unique in their shared namespace. Redirect chains are acyclic | Any query below returns a row |
 | I6 No dangling strong relations | Live strong relations from a live entry whose target’s current version is not in state live | Any row |
@@ -123,7 +123,7 @@ WHERE c.seq > 1 AND NOT EXISTS (
 SELECT h.tenant_id FROM hist.heads h
 WHERE h.head_seq <> COALESCE((SELECT max(seq) FROM hist.commits c WHERE c.tenant_id = h.tenant_id), 0);
 
--- I3: a commit replaced an entry version that another session wrote after this commit's base
+-- I3: a commit replaced an entry version that an unseen commit wrote after this commit's base
 SELECT c.tenant_id, c.seq, v.entry_id
 FROM hist.commits c
 JOIN kb.entry_versions v ON v.tenant_id = c.tenant_id AND v.to_seq = c.seq
@@ -148,7 +148,7 @@ SELECT * FROM walk WHERE cur = origin;
 
 ```
 
-The I3 example checks whole-entry replacements. Apply the same base and session test to the relevant relation, block and name keys, including name reuse across the slug and alias tables. For later block writes, compare overlapping keys only. It relies on each commit recording the base its check used, in `hist.commits.base_seq`.
+The I3 example checks whole-entry replacements. Apply the same base and own-commit test to the relevant relation, block and name keys, including name reuse across the slug and alias tables. For later block writes, compare overlapping keys only. It relies on each commit recording the base its check used, in `hist.commits.base_seq`.
 
 ## 6. End-to-end workflow test cases
 
@@ -183,7 +183,7 @@ Checkers: I1, I2, I7.
 
 | Step | Call | Expected |
 | --- | --- | --- |
-| 1 | ingest-agent: open\_session() | Session s-17, base c42 |
+| 1 | ingest-agent: query() | The listing names c42 and returns a snapshot |
 | 2 | lookup\_quote(src\_9f, r1, “target 450 Wh/kg cells by 2028”) | A proposal naming `src_9f`, r1, `rep_42` and the quote’s selectors on page 4 |
 | 3 | put\_blob(body); commit: put northwind-battery-roadmap (Summary) with `b7` at `[0, 42)`, about → northwind-energy, cite b7 with the proposal | c43; one entry version from\_seq 43; anchor A1 exact on r1; derivation edge (roadmap, b7, A1); outbox seq 43 |
 | 4 | Read the entry via the core API, /entries/northwind-battery-roadmap.md and /entries/outgoing:about=northwind-energy/ with min\_commit c43 | The core read returns the sentence and map. The file shows `^b7` with its citation; the directory lists the roadmap |
@@ -221,20 +221,20 @@ Checkers: I1, I2, I4, I8.
 
 | Step | Call | Expected |
 | --- | --- | --- |
-| 1 | ingest-agent refreshes s-17 and gardener-agent opens s-21, both at base c43 | Two sessions, same base |
-| 2 | s-21 commits a property change on northwind-energy | c44 |
-| 3 | s-17 commits a change to northwind-energy | 409 write conflict naming northwind-energy and c44; nothing written to history; head still c44. (Later: the refused updates kept as a rejected submission, readable with rejections and under /history/northwind-energy/rejected/, with no seq and no outbox row) |
-| 4 | s-17 refreshes (base c44), re-reads, commits again | c45 |
-| 5 | s-17 commits a second batch that changes northwind-energy again, sending the snapshot returned with c45 | c46: c45 is in the writer’s snapshot, so it is not a conflict |
-| 6 | s-17 retries step 5 with the same idempotency key | The response names c46; no c47 |
+| 1 | ingest-agent and gardener-agent read the page at c43 | Two writers, same base |
+| 2 | gardener-agent commits a property change on northwind-energy | c44 |
+| 3 | ingest-agent commits a change to northwind-energy | 409 write conflict naming northwind-energy and c44; nothing written to history; head still c44. (Later: the refused updates kept as a rejected submission, readable with rejections and under /history/northwind-energy/rejected/, with no seq and no outbox row) |
+| 4 | ingest-agent re-reads at c44, commits again | c45 |
+| 5 | ingest-agent commits a second batch that changes northwind-energy again, sending the snapshot returned with c45 | c46: c45 is in the writer’s snapshot, so it is not a conflict |
+| 6 | ingest-agent retries step 5 with the same idempotency key | The response names c46; no c47 |
 
-On a separate copy at c43, one session changes the range of `b7` without changing the body blob. A second session at the same base attempts to cite `b7`. Expect 409 `write_conflict` with no new edge or outbox row.
+On a separate copy at c43, one writer changes the range of `b7` without changing the body blob. A second one at the same base attempts to cite `b7`. Expect 409 `write_conflict` with no new edge or outbox row.
 
-On another copy, remove two different `works_with` relations in concurrent sessions, each checking `entry-at` on the other endpoint. Both commits can succeed because neither changes an entry version. Repeat with both sessions removing the same relation. The second commit must return `409 write_conflict`. Separately, change an entry checked by `entry-at` without touching the second writer’s update keys. The second commit must return `409 precondition_failed`.
+On another copy, remove two different `works_with` relations in concurrent commits, each checking `entry-at` on the other endpoint. Both commits can succeed because neither changes an entry version. Repeat with both removing the same relation. The second commit must return `409 write_conflict`. Separately, change an entry checked by `entry-at` without touching the second writer’s update keys. The second commit must return `409 precondition_failed`.
 
-Force two requests with the same key to miss the first lookup. Let one commit before the other acquires the head lock. Identical requests return the same IDs with one outbox item. Change the second map and expect `idempotency_mismatch` without the winner’s IDs. The same key from another principal is a new request. Two agents share one session at base c43: the first commits a change to northwind-energy; the second, sending a snapshot without that commit, gets 409 `write_conflict`. Retry after session expiry and check that current authorization still applies. Race refresh against a new write staged at the old base. A refresh that wins must cause `precondition_failed`. A write with an explicit base must detect intervening writes even when both session IDs are null.
+Force two requests with the same key to miss the first lookup. Let one commit before the other acquires the head lock. Identical requests return the same IDs with one outbox item. Change the second map and expect `idempotency_mismatch` without the winner’s IDs. The same key from another principal is a new request. Two agents share one account and read c43: the first commits a change to northwind-energy; the second, sending a snapshot without that commit, gets 409 `write_conflict`. Retry much later and check that current authorization still applies. Send a snapshot with own commits from another account, and expect `permission_denied`. Send one that names someone else’s commit as its own, and expect the same.
 
-Block-level writes (later): two sessions at one base each change a different block of northwind-energy with put-block, and both commit; when they change the same block, or one of them puts the whole body, the second gets 409.
+Block-level writes (later): two writers at one base each change a different block of northwind-energy with put-block, and both commit; when they change the same block, or one of them puts the whole body, the second gets 409.
 
 Checkers: I2, I3 (Elle and the write-conflict query), I4 and a check that every 409 left nothing in hist.commits or the outbox (later: and exactly one rejected submission).
 
@@ -261,7 +261,7 @@ Checkers: I2, I4, I7.
 | --- | --- | --- |
 | 1 | add-alias “Northwind” → northwind-energy | c51; resolve(“Northwind”) returns ent\_nw |
 | 2 | merge northwind-bank into northwind-energy | c52: a live redirect ent\_nb → ent\_nw; ent\_nb’s version in state redirected; its relations and aliases now on ent\_nw, and northwind-bank is an alias of ent\_nw, so links to northwind-bank resolve to ent\_nw; I6 still holds |
-| 3 | A second session, base before c52, merges northwind-bank into another entry | 409 write conflict on ent\_nb |
+| 3 | A second writer, base before c52, merges northwind-bank into another entry | 409 write conflict on ent\_nb |
 | 4 | revert c52 | c53: redirect closed; ent\_nb live again with its relations, aliases and slug; the response lists the commits after c52 that touched ent\_nw |
 
 Negative cases:
@@ -287,9 +287,9 @@ Checkers: I5, I6.
 | 4 | bob lists `/entries/kind=Entity/` and requests the corresponding structured entry query. Later, repeat in SQL | Neither the confidential entry nor any count or relation that includes it appears |
 | 5 | Compare `/history/northwind-energy/` with `history` at c52 and after c54 through FUSE (later also the S3 gateway) | At c52 include earlier bank commits. After the revert the bank has separate history. The API returns newest first. Compare filenames by commit, independent of shell sort order. Each visible file matches its historical rendering under current access, erasure and redaction rules |
 | 6 | ls “/search/solid state cells/” through FUSE, and search with the same text through MCP | The same entries in the same order, named by rank; bob’s listing holds nothing he may not read; the folder is read-only, and refused under /@c43/ |
-| 7 | Through a mount, append a paragraph ending ^b8 with a footnote definition that quotes page 4 of src\_9f r2, and save | One commit by the mount’s session with put and cite; the anchor is exact; the map includes `b8` and the stored body contains neither the marker nor the citation markup; the file read back shows the citation as a rendered footnote. A definition whose quote is not in r2 fails the close with quote\_not\_found and writes nothing. Saving the file without the cited ^b8 paragraph lands and records the citation as dropped |
-| 8 | (Later) A pinned mount lists /entries/kind=Entity/ before and after another session commits a new entity, then writes to /.tuskdb/refresh | The two listings are identical; after the refresh the new entity appears. A follow mount shows it at the next listing |
-| 9 | Through a mount, read northwind-energy.md; another session commits a change to it; list a directory, so the mount’s session moves on; then save the file | The close fails with a conflict that names the other commit: the save carried entry-at on the version that was read |
+| 7 | Through a mount, append a paragraph ending ^b8 with a footnote definition that quotes page 4 of src\_9f r2, and save | One commit with put and cite; the anchor is exact; the map includes `b8` and the stored body contains neither the marker nor the citation markup; the file read back shows the citation as a rendered footnote. A definition whose quote is not in r2 fails the close with quote\_not\_found and writes nothing. Saving the file without the cited ^b8 paragraph lands and records the citation as dropped |
+| 8 | (Later) A pinned mount lists /entries/kind=Entity/ before and after someone else commits a new entity, then writes to /.tuskdb/refresh | The two listings are identical; after the refresh the new entity appears. A follow mount shows it at the next listing |
+| 9 | Through a mount, read northwind-energy.md; someone else commits a change to it; list a directory, so the mount moves on; then save the file | The close fails with a conflict that names the other commit: the save carried entry-at on the version that was read |
 | 10 | Save an entry from an editor that writes a temporary file and renames it over the original, and from one that writes the file twice | One commit with put in each case; no new entry, no move, no empty commit |
 | 11 | Steps 6, 7 and 9 again through MCP and HTTP ls, read\_file and write\_file, with no mount | The same results |
 | 12 | embedder-agent commits put-embeddings for the blocks of the roadmap in test-space; search with a query vector in that space | The nearest blocks in order of distance, filtered by the reader’s grants inside the search; a vector of the wrong dimension is refused |
@@ -332,7 +332,7 @@ Steps 7 to 17 run on a copy of the tenant taken at c54, so W7 and W8 continue fr
 
 Insert a vector and replace it in a later commit without changing the target text. Read and export at each commit and replay the two projection events after the replacement. Each must receive its own vector. Redact one entry version that shares its bytes and target hash with another version and verify only authorized, unredacted uses remain.
 
-Freeze a session listing, then commit and refresh that session. Pass the original snapshot to a separate member read after refresh and verify that it uses the original overlay. Continue paging the original snapshot with its original overlay. Revoke a grant while a listing is open. The next page, open, search or feed batch must enforce the revocation. Repeat for a relabel and redaction. Hold one search index below `min_commit` while the other catches up. Expect `not_yet_applied` on timeout.
+List with a snapshot that has own commits, then commit again. Pass the original snapshot to a separate member read and verify that it does not see the new commit. Continue paging with the original cursor. Revoke a grant while a listing is open. The next page, open, search or feed batch must enforce the revocation. Repeat for a relabel and redaction. Hold one search index below `min_commit` while the other catches up. Expect `not_yet_applied` on timeout.
 
 Checkers: I3, I4, I5, I8, I9.
 
@@ -356,7 +356,7 @@ On a separate copy, have two principals use the name `analytics`. Acknowledging 
 | --- | --- | --- |
 | 1 | Erase src\_b7 (its bytes a1b2 are shared with src\_9f r1) | Commit by process:erasure; src\_b7’s anchors redacted (no quote or selectors; IDs and edges kept); a1b2 and `rep_42` remain readable through `src_9f` r1 only. Even historical reads through `src_b7` return `not_found` |
 | 2 | Erase src\_9f | The blobs a1b2 and c3d4 and their text and layout outputs are retired in the erasure commit, so no read returns them, and are deleted by the next collection; anchor references cleared before deleting the last unshared representation rows with foreign keys enabled. Anchors A1 and A7 remain redacted; the source.erased event names northwind-battery-roadmap b7; reading r1 or r2 at any commit returns `not_found`, and the provenance of b7 no longer lists them |
-| 3 | Session s-30 uploads a blob, never commits, and expires | The blob is collected once its session has expired and no other holder (another session’s put\_blob of the same bytes) is still open |
+| 3 | An agent uploads a blob and never commits | The blob is collected a day later, unless someone uploaded the same bytes again meanwhile |
 | 4 | gardener-agent commits a new body for northwind-battery-roadmap without the cited text; then redact its earlier versions | Commit by process:erasure; those versions read as redacted at every commit, with no body, properties or block map; identity, relations and derivation edges stay; entry.redacted is emitted and search no longer returns the old text; the body blobs are retired, and deleted by the next collection |
 | 5 | (Later) Steps 1 and 2 again on a deployment with a KeyManager | The key of a1b2 is kept in step 1; both keys are destroyed in step 2, so the bytes and their text outputs are unreadable at once |
 
@@ -375,7 +375,7 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | Fault | Injected at | Expected outcome | Checkers |
 | --- | --- | --- | --- |
 | Commit engine dies after the database commit, before replying | Between COMMIT and the response | Client times out; the retry with the same idempotency key returns the original commit | I2, I3 |
-| Commit engine dies after put\_blob, before commit | After the blob write | No commit; the blob is collected after its session expires | I1 |
+| Commit engine dies after put\_blob, before commit | After the blob write | No commit; the blob is collected once its hold has passed | I1 |
 | Object storage unavailable | Storage provider | Metadata reads, queries and SQL work; captures and new bodies fail cleanly; no row names a missing blob | I1 |
 | A stored blob is changed or cut short | In the blob directory | A read of the whole blob gives `internal`, never the damaged bytes; the log names the blob | I1 |
 | A feed stream breaks | Mid-stream | Consumers resume from their cursors | I2 |
@@ -391,7 +391,7 @@ The workflows of section 6 run again with faults injected at every step; a run p
 | Single binary killed during a commit | Inside the SQLite transaction | After the restart that commit landed once or not at all; seq has no gap | I2, I3 |
 | The database is restored to an earlier point | The whole node | Commits after that point are gone. A consumer whose last commit is gone gets feed\_truncated and rebuilds | I2 |
 
-**Isolation, checked with Elle.** The workload driver records many concurrent sessions over a few hot entries, treating each property as a register and each entry’s set of relations as a list. Under the default rule Elle must find no lost update, no dirty or aborted read and no read older than min\_commit; write skew may appear unless the writers listed the entries they read, in which case the history must be serializable.
+**Isolation, checked with Elle.** The workload driver records many concurrent writers over a few hot entries, treating each property as a register and each entry’s set of relations as a list. Under the default rule Elle must find no lost update, no dirty or aborted read and no read older than min\_commit; write skew may appear unless the writers listed the entries they read, in which case the history must be serializable.
 
 **Simulation budget.** Every change runs 1,000 seeds of each workflow with random faults; the nightly run uses 100,000. A failing seed is saved with its trace and added to the regression set.
 
@@ -403,7 +403,7 @@ These run on every change, before any system test, and catch most faults where t
 | --- | --- | --- |
 | Common-library properties | For random inputs: a quote lookup\_quote finds is accepted by the commit’s re-check; preconditions combine as specified; each listed value round-trips through lookup, equivalent filter orders yield one normalized query; policy hides a relation or count unless both ends are visible; the same body and map yield identical slices and hashes in the commit engine, query service and projections | Disagreement between the query service, commit engine and re-anchoring; leaks through derived data |
 | BlobStore conformance | Read after acknowledged write; bytes returned exactly as put; no partially written blob ever visible; delete then get fails cleanly | A blob store that shows a partial write |
-| Metadata store conformance | Every driver (SQLite, DuckDB and PostgreSQL) gives the same result for every method of the store traits: a serial order of a tenant’s commits, snapshot reads at a commit and at a session’s base, unique names, versioned block maps on shared blobs, the outbox in commit order | A driver that shows half a commit, or orders two commits differently |
+| Metadata store conformance | Every driver (SQLite, DuckDB and PostgreSQL) gives the same result for every method of the store traits: a serial order of a tenant’s commits, snapshot reads at a commit and with own later commits, unique names, versioned block maps on shared blobs, the outbox in commit order | A driver that shows half a commit, or orders two commits differently |
 | Embedded recovery | Run the [same metadata suite](../crates/tuskdb-store/src/conformance/metadata.rs) on fresh SQLite and DuckDB files. Reopen after acknowledged writes and after erasure. Force a second SQL insert to fail and check both writes rolled back | Partial commits, lost cursors or recovered content after redaction |
 | Embedded history access | Reopen a database whose tenant holds an unreadable historical payload. A lookup for a different version must succeed. Confirm the bad payload fails when explicitly selected. Vary retained versions independently of live rows and measure first read, peak memory and page latency | Replaying every change on open or decoding unrelated history |
 | Projection conformance (step 12) | Replay a map-only edit with a shared blob. Check that moved or removed block hits and vectors match a snapshot rebuild. Applying a commit twice equals applying it once; incremental apply equals a rebuild at the same commit | Drift between a live index and a rebuild (I8) |
@@ -430,9 +430,9 @@ These run on every change, before any system test, and catch most faults where t
 | A reader is granted Summary pages, and Entity pages labelled confidential | Confidential entities and ordinary summaries appear in reads, listings and counts, and confidential summaries do not |
 | SQL endpoint: an INSERT, or a SELECT on hist or ops tables | Refused; only kb\_v1 and sys\_v1 are readable |
 | A principal whose credential allows only writing representations commits a put, a relation or a cite | Refused |
-| A tenant is suspended, or a key revoked, after a request passed the gate | `open_session` and `refresh_session` are refused with permission\_denied, like a commit |
+| A tenant is suspended, or a key revoked, after a request passed the gate | `put_blob` and `commit` are refused with permission\_denied |
 | An account gets 1,000 keys | Issuing the last one writes one row, and checking a key takes as long as with one |
-| A revoked credential, mid-session | The next call is refused; earlier commits still name it |
+| A credential revoked while an agent works | The next call is refused; earlier commits still name it |
 | A reader without a grant on a source’s label asks for the provenance of a block that cites it | That citation is not shown: no quote, no source and no count |
 | An entry is relabelled from internal to confidential; bob reads it at an earlier commit and under /history/ | Refused: every read uses the entry’s current label |
 | An entry moves to a kind that bob has no grant on; bob reads a version from before the move | Refused: every read uses the entry’s current kind |
@@ -443,8 +443,8 @@ These run on every change, before any system test, and catch most faults where t
 | Measure | Method | Pass mark |
 | --- | --- | --- |
 | Namespace pages | Measure first-page, direct member open and full walk separately on uneven and multi-valued layouts. Compare short paths and explicit steps under identical snapshots and grants | Equal membership and counts, bounded traversal, one selection statement per page. Report latency and duplicate appearances separately |
-| Commit ceiling per tenant | Concurrency 1 to 512 on one tenant and spread over many tenants, on SQLite, whose single writer serves every tenant, and on PostgreSQL; lock hold time p50 and p99; the measurements that decide whether group commit is ever needed | Measured and recorded; the sizing’s 4 commits per second sustained with 500 open sessions |
-| Pooling | 500 sessions on one server | No more connections in use than the pool’s size; reads keep their latency while writers queue |
+| Commit ceiling per tenant | Concurrency 1 to 512 on one tenant and spread over many tenants, on SQLite, whose single writer serves every tenant, and on PostgreSQL; lock hold time p50 and p99; the measurements that decide whether group commit is ever needed | Measured and recorded; the sizing’s 4 commits per second sustained from 500 agents |
+| Pooling | 500 clients on one server | No more connections in use than the pool’s size; reads keep their latency while writers queue |
 | Rate limit | One tenant exceeds the deployment’s rate limit while another reads | The first gets rate\_limited with a retry-after hint; the second’s latency stays within its target |
 | Bulk import | 100,000 captures in batches of 1,000 while agents commit on the same tenant | 100 capture commits; the test’s extractor inserts representations 100 per commit, about 1,000 more. The agents’ commit latency during the import is measured and recorded; pacing a bulk load is the importer’s job |
 | Read latency per protocol, projection lag | Fixed read mix at rising load | Targets still open in the architecture |

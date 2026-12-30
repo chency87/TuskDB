@@ -51,7 +51,8 @@ impl Batch {
             touched: HashSet::new(),
             replacements: HashSet::new(),
         };
-        let mut seen = HashSet::with_capacity(batch.changes.len());
+        // Each row, and whether an earlier version of it is live.
+        let mut rows = HashMap::with_capacity(batch.changes.len());
         let mut erased = HashSet::new();
         let mut redacted = HashSet::new();
         let mut catalog_changed = false;
@@ -119,13 +120,13 @@ impl Batch {
                     continue;
                 }
             };
-            if !seen.insert(key.clone()) {
-                return Err(broken());
-            }
             let old = match known.remove(&key) {
                 Some(version) => Some(version),
                 None => current(db, &key)?,
             };
+            if rows.insert(key.clone(), old.is_some()).is_some() {
+                return Err(broken());
+            }
             if key.append_only() && (old.is_some() || matches!(change, RowChange::Delete(_))) {
                 return Err(broken());
             }
@@ -180,10 +181,11 @@ impl Batch {
             }
             let source = match row.as_ref() {
                 Row::Entry(entry) => {
-                    if entry.body.is_none() && !entry.blocks.is_empty() {
+                    let unmapped = entry.body.is_none() && !entry.blocks.is_empty();
+                    if unmapped || erased.contains(&entry.id) {
                         return Err(broken());
                     }
-                    entry.id
+                    continue;
                 }
                 Row::Comparison(comparison) => {
                     captured.check_comparison(db, &comparison.key)?;
@@ -202,7 +204,7 @@ impl Batch {
                         return Err(broken());
                     }
                     // An erased source gets no new citations. Those it has still change state.
-                    if current(db, &row.key())?.is_some() {
+                    if rows.get(&row.key()) == Some(&true) {
                         continue;
                     }
                     citation.source
@@ -238,22 +240,22 @@ impl Batch {
         event: &ChangeEvent,
     ) -> Result<()> {
         let seq = event.at.seq.0.to_string();
-        let session = record
-            .session
-            .map(|id| id.0.to_string())
-            .unwrap_or_default();
         db.execute(
-            "INSERT INTO commits (tenant_id, seq, commit_id, session_id, principal, credential,
-                payload)
-             VALUES (?1, CAST(?2 AS BIGINT), ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO commits (tenant_id, seq, commit_id, principal, payload)
+             VALUES (?1, CAST(?2 AS BIGINT), ?3, ?4, ?5)",
             &[
                 &seq,
                 &event.at.id.0.to_string(),
-                &session,
                 &record.principal.0.to_string(),
-                &record.credential.0.to_string(),
                 &json(record)?,
             ],
+        )?;
+        // The commit has the answer to a retry in its record, so the key only points there.
+        let key = &record.outcome.key;
+        db.execute(
+            "INSERT INTO outcomes (tenant_id, requester, request_key, seq, payload)
+             VALUES (?1, ?2, ?3, CAST(?4 AS BIGINT), '')",
+            &[&key.requester.0.to_string(), key.name.as_str(), &seq],
         )?;
         for (ordinal, change) in self.changes.iter().enumerate() {
             let key = save_change(db, change, event.at)?;

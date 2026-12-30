@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tuskdb_common::model::{
     AnchorId, BlobKey, BlockId, CommitRef, CredentialId, EntryId, MappedBlock, Name, Origin,
-    PrincipalId, RelationId, RelationType, RepresentationId, Seq, SessionId, TenantId,
+    PrincipalId, RelationId, RelationType, RepresentationId, Seq, TenantId,
 };
 use tuskdb_security::policy::{Account, IssuedCredential};
 use uuid::Uuid;
@@ -57,8 +57,6 @@ pub struct CommitRecord {
     pub principal: PrincipalId,
     /// Credential used for this commit.
     pub credential: CredentialId,
-    /// Optional session whose overlay includes the commit.
-    pub session: Option<SessionId>,
     /// Base used for conflict checks.
     pub base: Seq,
     /// Own commits after the base that the writer had read, in ascending order. The
@@ -72,23 +70,6 @@ pub struct CommitRecord {
     pub message: Option<String>,
     /// Replay binding and result.
     pub outcome: StoredOutcome,
-}
-
-/// A single lease tied to both principal and credential.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
-pub struct SessionRow {
-    /// Server-assigned identity.
-    pub id: SessionId,
-    /// Tenant boundary.
-    pub tenant: TenantId,
-    /// Owning account or process.
-    pub principal: PrincipalId,
-    /// The original credential must still be presented.
-    pub credential: CredentialId,
-    /// Head at open or last refresh.
-    pub base: Seq,
-    /// Exclusive expiry on the provider wall clock.
-    pub expires: SystemTime,
 }
 
 /// Tenant catalog revision. The empty catalog starts at zero.
@@ -739,7 +720,7 @@ pub(crate) fn touches(
 }
 
 #[cfg(any(feature = "sqlite", feature = "duckdb", feature = "postgres"))]
-pub(crate) use lifecycle::{BlobRecord, BlobState, check_live};
+pub(crate) use lifecycle::{BlobRecord, BlobState};
 
 #[cfg(any(feature = "sqlite", feature = "duckdb", feature = "postgres"))]
 mod lifecycle {
@@ -747,17 +728,7 @@ mod lifecycle {
 
     use serde::{Deserialize, Serialize};
 
-    use super::SessionRow;
     use crate::traits::StoreError;
-
-    /// Reject a lease at or past its expiration instant.
-    pub(crate) fn check_live(row: &SessionRow, now: SystemTime) -> Result<(), StoreError> {
-        if row.expires <= now {
-            Err(StoreError::SessionExpired)
-        } else {
-            Ok(())
-        }
-    }
 
     /// Tenant-local blob metadata. Blob bytes remain in the object store.
     #[derive(Clone, Copy, Serialize, Deserialize)]

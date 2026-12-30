@@ -126,15 +126,14 @@ Application code depends on the [metadata traits](crates/tuskdb-store/src/traits
 [feed ports](crates/tuskdb-store/src/feed.rs) and [blob interface](crates/tuskdb-blob/src/traits.rs).
 Permission rules and credential checks live in one crate,
 [tuskdb-security](crates/tuskdb-security/src/lib.rs).
-The composition root enables a Cargo feature, checks what a blob backend guarantees
-and supplies a clock and a source of fresh session IDs. No backend is selected
-by default in any of these crates.
+The composition root enables a Cargo feature and supplies a clock. No backend is
+selected by default in any of these crates.
 
 | Driver | Constructor | Test command |
 | --- | --- | --- |
-| SQLite | `SqliteStore::open(file_path, clock, next_session, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features sqlite` |
-| DuckDB | `DuckDbStore::open(file_path, clock, next_session, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features duckdb` |
-| PostgreSQL | `PostgresStore::open(config, clock, next_session, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features postgres` |
+| SQLite | `SqliteStore::open(file_path, clock, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features sqlite` |
+| DuckDB | `DuckDbStore::open(file_path, clock, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features duckdb` |
+| PostgreSQL | `PostgresStore::open(config, clock, pool_size, writer_wait).await` | `cargo test --locked -p tuskdb-store --features postgres` |
 
 All three are drivers under one metadata implementation, with the same
 [schema](crates/tuskdb-store/src/sql/schema.sql) and statements. One database holds

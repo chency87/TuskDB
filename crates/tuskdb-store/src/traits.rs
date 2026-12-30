@@ -9,7 +9,7 @@ use thiserror::Error;
 use tuskdb_common::clock::Timeout;
 use tuskdb_common::model::{
     BlobKey, Caller, CommitId, CommitRef, ConflictKey, CredentialId, Deadline, EntryId, Name,
-    PrincipalId, RelationType, Seq, SessionId, Snapshot, TenantId, UploadId,
+    PrincipalId, RelationType, Seq, Snapshot, TenantId, UploadId,
 };
 use tuskdb_common::query::EntryQuery;
 use tuskdb_security::policy::{Access, Denied};
@@ -17,8 +17,8 @@ use tuskdb_security::policy::{Access, Denied};
 use crate::model::{
     AnchorInput, AnchorScope, Catalog, Citation, CommitRecord, ComparisonKey, CountedValue,
     Described, EntryRef, FieldName, IdempotencyKey, Listing, Page, PageRequest, Relation,
-    Representation, RepresentationKey, Resolved, Revision, RowChange, RowKey, SessionRow,
-    StoredOutcome, Tenant, Texts, VersionedRow,
+    Representation, RepresentationKey, Resolved, Revision, RowChange, RowKey, StoredOutcome,
+    Tenant, Texts, VersionedRow,
 };
 
 /// Failures exposed to services independently of backend technology.
@@ -33,9 +33,6 @@ pub enum StoreError {
     /// A row or transaction invariant failed.
     #[error("metadata constraint violation")]
     Constraint,
-    /// Missing, expired or closed session.
-    #[error("session expired")]
-    SessionExpired,
     /// A caller cannot access this scope.
     #[error("access denied")]
     Denied,
@@ -63,7 +60,7 @@ impl From<Denied> for StoreError {
     }
 }
 
-/// Writer port. Session operations verify the entire owner tuple, including credential.
+/// Writer port.
 ///
 /// The application owns the transaction. For example, check an uncertain write
 /// under the same lock used to publish a new outcome.
@@ -86,7 +83,7 @@ pub trait MetadataStore: Send + Sync + 'static {
     type Tx: CommitTx;
     /// Start a tenant transaction. Acquire serialization through lock_head.
     fn begin(&self, tenant: TenantId, d: Deadline) -> impl Operation<Self::Tx>;
-    /// Look up an acknowledged outcome, including a no-op, before staging.
+    /// Look up an acknowledged outcome, including a no-op, before preparing the write.
     fn prior_outcome(
         &self,
         tenant: TenantId,
@@ -100,26 +97,6 @@ pub trait MetadataStore: Send + Sync + 'static {
         id: CommitId,
         d: Deadline,
     ) -> impl Operation<Option<CommitRef>>;
-    /// Allocate a fresh lease at head, and remove a few expired ones of the tenant. Reject
-    /// zero or unrepresentable lifetimes, and a caller whose tenant is not active or whose
-    /// access was withdrawn.
-    fn open_session(
-        &self,
-        caller: &Caller,
-        ttl: Duration,
-        d: Deadline,
-    ) -> impl Operation<SessionRow>;
-    /// Validate the lease without moving its base.
-    fn session(&self, caller: &Caller, id: SessionId, d: Deadline) -> impl Operation<SessionRow>;
-    /// Move a live lease to head. Never revive a closed or expired lease.
-    fn refresh_session(
-        &self,
-        caller: &Caller,
-        id: SessionId,
-        d: Deadline,
-    ) -> impl Operation<SessionRow>;
-    /// Remove a lease for its owner. One that is not there counts as closed.
-    fn close_session(&self, caller: &Caller, id: SessionId, d: Deadline) -> impl Operation<()>;
     /// Record uploads, or extend their holds, all or none. MissingBlob means that a
     /// deletion of one has started.
     fn hold_blobs(
@@ -145,8 +122,9 @@ pub trait MetadataStore: Send + Sync + 'static {
         ids: &[UploadId],
         d: Deadline,
     ) -> impl Operation<Vec<Option<BlobKey>>>;
-    /// Claim an expired pending or a retired object for deletion, for `lease`. A claim is exclusive until its lease lapses; then any collector, in any
-    /// process, may claim the object again to finish an abandoned deletion.
+    /// Claim an object for deletion, for `lease`: a retired one, or a pending one whose hold has
+    /// passed. A claim is exclusive until its lease lapses. Then any collector, in any process,
+    /// may claim the object again to finish an abandoned deletion.
     fn claim_blob(&self, key: BlobKey, lease: Duration, d: Deadline) -> impl Operation<bool>;
     /// Forget a claimed record after physical deletion. Reject an unclaimed key.
     fn finish_delete(&self, key: BlobKey, d: Deadline) -> impl Operation<()>;
@@ -163,11 +141,9 @@ pub trait CommitTx: Send + Sized {
     fn lock_head(&mut self) -> impl Operation<Seq>;
     /// Check both outcome namespaces again under serialization.
     fn prior_outcome(&mut self, key: &IdempotencyKey) -> impl Operation<Option<StoredOutcome>>;
-    /// Hold the live lease against refresh and close until the transaction finishes.
-    fn lock_session(&mut self, caller: &Caller, id: SessionId) -> impl Operation<SessionRow>;
     /// Return the latest conflicting sequence per key after base. Only the own commits
-    /// in the writer's snapshot are excluded; any other commit, including an unseen
-    /// commit of the same session, conflicts.
+    /// in the writer's snapshot are excluded; any other commit, including one of
+    /// the writer that the snapshot does not name, conflicts.
     fn changed_after(
         &mut self,
         keys: &[ConflictKey],
@@ -239,7 +215,8 @@ pub trait CatalogStore: Send + Sync + 'static {
 /// A pinned data selection and the identity whose current access must be checked on each page.
 #[derive(Clone, Copy, Debug)]
 pub struct Read<'a> {
-    /// Resolved base and frozen session overlay.
+    /// A base in this tenant's history and later commits that the caller wrote. The store
+    /// takes it as given, so whoever reads it from a request checks that first.
     pub snapshot: &'a Snapshot,
     /// Authenticated caller.
     pub caller: &'a Caller,
@@ -250,14 +227,8 @@ pub struct Read<'a> {
 pub trait SnapshotStore: Send + Sync + 'static {
     /// Latest complete commit or None for an empty tenant.
     fn applied_head(&self, tenant: TenantId, d: Deadline) -> impl Operation<Option<CommitRef>>;
-    /// Ordered writes by this session strictly after the supplied base.
-    fn own_commits(
-        &self,
-        tenant: TenantId,
-        session: SessionId,
-        after: Seq,
-        d: Deadline,
-    ) -> impl Operation<Vec<Seq>>;
+    /// Whether the caller's account made all of these commits.
+    fn wrote(&self, caller: &Caller, commits: &[Seq], d: Deadline) -> impl Operation<bool>;
     /// Follow names and redirects at the selected snapshot. A hidden entry on the way ends
     /// the search.
     fn resolve(
