@@ -21,7 +21,7 @@ jobs:
     env:
       TUSKDB_TEST_POSTGRES_URL: postgres://postgres:postgres@localhost:5432/postgres
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - run: rustup toolchain install stable --profile minimal --component clippy,rustfmt
       - run: cargo fmt --all --check
       - run: python3 tools/check-workspace.py
@@ -53,7 +53,7 @@ jobs:
       run:
         working-directory: contracts
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           fetch-depth: 0
       - run: npx --yes @bufbuild/buf@1.76.0 format --diff --exit-code proto
